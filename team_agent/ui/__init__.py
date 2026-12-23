@@ -1,9 +1,257 @@
-from ..contracts import Context, Failure, Request, Result
+"""N3: web (shop/ERP/mail), gui.local, and Xvfb UI observe, screenshot, and act."""
+from dataclasses import dataclass, field
+import json
+import shlex
+from weakref import WeakKeyDictionary
+from ..contracts import Act, Context, Failure, Observe, Request, Result, Shot
+from .validation import is_disallowed_target_or_value, parse_target, redact, safe_screenshot_path
+
+_VALID_CODES = frozenset(
+    {"INVALID_INPUT", "UNAVAILABLE", "AMBIGUOUS", "TIMEOUT",
+     "STATE_CHANGED", "UNKNOWN_EFFECT", "VERIFY_FAILED", "INTERNAL"}
+)
+
+
+@dataclass
+class _UiSession:
+    operations: dict[str, str] = field(default_factory=dict)
+    pending_targets: dict[str, Act] = field(default_factory=dict)
+    last_seq: dict[str, int] = field(default_factory=dict)
+
+
+_SESSIONS: WeakKeyDictionary[object, _UiSession] = WeakKeyDictionary()
+
+
+def _session_for(ctx: object) -> _UiSession:
+    try:
+        sess = _SESSIONS.get(ctx)
+        if sess is None:
+            sess = _UiSession()
+            _SESSIONS[ctx] = sess
+        return sess
+    except TypeError:
+        return _UiSession()
+
+
+def _fail(call_id: str, code: str, message: str, *, retryable: bool = False, evidence: list[str] | None = None) -> Result:
+    err_code = code if code in _VALID_CODES else "INTERNAL"
+    if err_code == "UNKNOWN_EFFECT":
+        retryable = False
+    clean_ev = [redact(e) for e in (evidence or []) if isinstance(e, str) and e.strip()]
+    return Result(
+        version="2.1", call_id=call_id, success=False, data={}, evidence=clean_ev,
+        error=Failure(code=err_code, message=redact(message) or err_code, retryable=retryable),
+    )
+
+
+class _DriverTimeout(Exception):
+    pass
+
+
+class _DriverError(Exception):
+    def __init__(self, message: str, code: str = "UNAVAILABLE", payload: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.payload = payload or {}
+
+
+async def _exec_driver(ctx: Context, payload: dict, timeout_ms: int) -> dict:
+    driver_cmd = getattr(ctx, "ui_driver", "python3 /tmp/team_ui_driver.py")
+    cmd = f"{driver_cmd} {shlex.quote(json.dumps(payload, separators=(',', ':'), ensure_ascii=True))}"
+    try:
+        exit_code, stdout, stderr = await ctx.exec(cmd, timeout_ms)
+    except TimeoutError as exc:
+        raise _DriverTimeout(str(exc) or "driver timeout") from exc
+    try:
+        parsed = json.loads(stdout)
+    except (TypeError, ValueError) as exc:
+        detail = stderr.strip() or "invalid driver json"
+        raise _DriverError(f"{detail} (exit={exit_code})", code="UNAVAILABLE") from exc
+    if not isinstance(parsed, dict):
+        raise _DriverError("driver response must be a JSON object", code="UNAVAILABLE")
+    if exit_code != 0 or parsed.get("error"):
+        err = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
+        code = err.get("code") if err.get("code") in _VALID_CODES else "UNAVAILABLE"
+        msg = err.get("message") or stderr.strip() or f"driver failed (exit={exit_code})"
+        raise _DriverError(str(msg), code=code, payload=parsed)
+    return parsed
+
+
+def _check_target_match(data: dict, target: str, record_id: str) -> str | None:
+    if target == "current":
+        return None
+    if data.get("window_changed") is True:
+        return "active window changed away from target"
+    active = data.get("active_target")
+    if isinstance(active, str) and active and active not in (target, record_id):
+        return f"active target mismatch: expected {target!r}, got {active!r}"
+    resp_rec = data.get("record_id")
+    if isinstance(resp_rec, str) and record_id and resp_rec != record_id:
+        return f"record mismatch: expected {record_id!r}, got {resp_rec!r}"
+    return None
+
+
+def _validate_observe(data: dict, target: str, record_id: str, session: _UiSession) -> tuple[str, list[dict], str]:
+    if data.get("stale") is True or data.get("fresh") is False:
+        raise _DriverError("stale observation rejected", code="STATE_CHANGED", payload=data)
+    seq = data.get("seq")
+    if type(seq) is int:
+        if target in session.last_seq and seq < session.last_seq[target]:
+            raise _DriverError("stale observation sequence", code="STATE_CHANGED", payload=data)
+        session.last_seq[target] = seq
+    mismatch = _check_target_match(data, target, record_id)
+    if mismatch:
+        raise _DriverError(mismatch, code="STATE_CHANGED", payload=data)
+    state = data.get("state")
+    if not isinstance(state, str) or not state.strip():
+        raise _DriverError("missing observed state", code="VERIFY_FAILED", payload=data)
+    elements = data.get("elements")
+    if not isinstance(elements, list):
+        raise _DriverError("missing observed elements list", code="VERIFY_FAILED", payload=data)
+    clean_elements = []
+    for el in elements:
+        if (not isinstance(el, dict)
+                or not isinstance(el.get("id"), str) or not el["id"]
+                or not isinstance(el.get("role"), str) or not el["role"]
+                or not isinstance(el.get("text"), str)):
+            raise _DriverError("invalid element in observation", code="VERIFY_FAILED", payload=data)
+        clean_elements.append(el)
+    ev = str(data.get("evidence") or f"observed {target} state={state}")
+    return state, clean_elements, ev
+
+
+def _base_payload(op: str, target: str, channel: str, record_id: str, element_id: str, display: str | None) -> dict:
+    payload = {"op": op, "channel": channel, "target": target, "record_id": record_id, "element_id": element_id}
+    if display is not None:
+        payload["display"] = display
+    return payload
 
 
 async def handle(req: Request, ctx: Context) -> Result:
-    """Replace this stub with the ui implementation."""
+    a = req.args
+    if not isinstance(a, (Observe, Shot, Act)):
+        raise ValueError("ui tool required")
+    if ctx is None or not callable(getattr(ctx, "exec", None)):
+        return _fail(req.call_id, "UNAVAILABLE", "ui handler requires ctx.exec", retryable=False)
+
+    allowed_hosts = getattr(ctx, "allowed_hosts", None)
+    if is_disallowed_target_or_value(a.target, allowed_hosts) or (
+        isinstance(a, Act) and is_disallowed_target_or_value(a.value, allowed_hosts)
+    ):
+        return _fail(req.call_id, "INVALID_INPUT", "disallowed external URL or secret path", retryable=False)
+
+    channel, record_id, element_id, display = parse_target(a.target)
+    allowed_channels = getattr(ctx, "allowed_channels", None)
+    if allowed_channels is not None and channel not in allowed_channels:
+        return _fail(req.call_id, "INVALID_INPUT", f"channel {channel!r} not permitted", retryable=False)
+
+    session = _session_for(ctx)
+    obs_payload = _base_payload("observe", a.target, channel, record_id, element_id, display)
+
+    if isinstance(a, Observe):
+        try:
+            raw = await _exec_driver(ctx, obs_payload, req.timeout_ms)
+            state, elements, ev = _validate_observe(raw, a.target, record_id, session)
+        except _DriverTimeout as exc:
+            return _fail(req.call_id, "TIMEOUT", str(exc), retryable=True)
+        except _DriverError as exc:
+            return _fail(req.call_id, exc.code, str(exc), retryable=(exc.code in ("TIMEOUT", "STATE_CHANGED", "UNAVAILABLE")))
+
+        pending_act = session.pending_targets.get(a.target)
+        if pending_act is not None and state == pending_act.expected_after:
+            session.operations[pending_act.operation_id] = "completed"
+            session.pending_targets.pop(a.target, None)
+        return Result(
+            version="2.1", call_id=req.call_id, success=True,
+            data={"state": state, "elements": elements}, evidence=[redact(ev)], error=None,
+        )
+
+    if isinstance(a, Shot):
+        shot_payload = _base_payload("screenshot", a.target, channel, record_id, element_id, display)
+        try:
+            raw = await _exec_driver(ctx, shot_payload, req.timeout_ms)
+        except _DriverTimeout as exc:
+            return _fail(req.call_id, "TIMEOUT", str(exc), retryable=True)
+        except _DriverError as exc:
+            return _fail(req.call_id, exc.code, str(exc), retryable=(exc.code in ("TIMEOUT", "STATE_CHANGED", "UNAVAILABLE")))
+
+        mismatch = _check_target_match(raw, a.target, record_id)
+        if mismatch:
+            return _fail(req.call_id, "STATE_CHANGED", mismatch, retryable=True)
+        path = safe_screenshot_path(raw.get("path"))
+        w, h = raw.get("width"), raw.get("height")
+        if path is None or type(w) is not int or type(h) is not int or w <= 0 or h <= 0:
+            return _fail(req.call_id, "VERIFY_FAILED", "invalid screenshot metadata", retryable=False)
+        ev = str(raw.get("evidence") or f"screenshot {channel} {path} ({w}x{h})")
+        return Result(
+            version="2.1", call_id=req.call_id, success=True,
+            data={"path": path, "width": w, "height": h}, evidence=[redact(ev)], error=None,
+        )
+
+    # Act: verify preconditions before single-shot dispatch, then read back independently.
+    if a.expected_before == a.expected_after:
+        return _fail(req.call_id, "INVALID_INPUT", "expected_before and expected_after must differ", retryable=False)
+    if a.operation_id in session.operations:
+        return _fail(req.call_id, "INVALID_INPUT", f"duplicate operation_id {a.operation_id!r}", retryable=False)
+    if a.target in session.pending_targets:
+        return _fail(req.call_id, "UNKNOWN_EFFECT", "pending operation on target requires fresh observe", retryable=False)
+
+    try:
+        pre_raw = await _exec_driver(ctx, obs_payload, req.timeout_ms)
+        pre_state, pre_elements, _ = _validate_observe(pre_raw, a.target, record_id, session)
+    except _DriverTimeout as exc:
+        return _fail(req.call_id, "TIMEOUT", f"pre-act observe timeout: {exc}", retryable=False)
+    except _DriverError as exc:
+        return _fail(req.call_id, exc.code, str(exc), retryable=False)
+
+    if pre_state == a.expected_after:
+        return _fail(req.call_id, "STATE_CHANGED", f"target already in expected_after state {pre_state!r}", retryable=False)
+    if pre_state != a.expected_before:
+        return _fail(req.call_id, "STATE_CHANGED", f"expected {a.expected_before!r}, observed {pre_state!r}", retryable=False)
+    if element_id and pre_elements:
+        matches = [el for el in pre_elements if el["id"] == element_id]
+        if not matches:
+            return _fail(req.call_id, "STATE_CHANGED", f"element {element_id!r} not found on {a.target!r}", retryable=False)
+        if matches[0].get("enabled") is False or matches[0].get("visible") is False:
+            return _fail(req.call_id, "STATE_CHANGED", f"element {element_id!r} not interactable", retryable=False)
+
+    session.operations[a.operation_id] = "dispatched"
+    session.pending_targets[a.target] = a
+    act_payload = _base_payload("act", a.target, channel, record_id, element_id, display) | {
+        "action": a.action, "value": a.value,
+        "expected_before": a.expected_before, "expected_after": a.expected_after,
+        "operation_id": a.operation_id,
+    }
+    try:
+        await _exec_driver(ctx, act_payload, req.timeout_ms)
+    except _DriverTimeout as exc:
+        return _fail(req.call_id, "UNKNOWN_EFFECT", f"lost reply on ui.act: {exc}", retryable=False,
+                     evidence=[f"dispatched {a.operation_id} on {a.target}; reply lost"])
+    except _DriverError as exc:
+        if exc.payload.get("dispatched") is False:
+            session.pending_targets.pop(a.target, None)
+            return _fail(req.call_id, exc.code, str(exc), retryable=False)
+        return _fail(req.call_id, "UNKNOWN_EFFECT", f"uncertain ui.act result: {exc}", retryable=False,
+                     evidence=[f"dispatched {a.operation_id} on {a.target}; effect unconfirmed"])
+
+    try:
+        post_raw = await _exec_driver(ctx, obs_payload, req.timeout_ms)
+        post_state, _, post_ev = _validate_observe(post_raw, a.target, record_id, session)
+    except (_DriverTimeout, _DriverError) as exc:
+        return _fail(req.call_id, "UNKNOWN_EFFECT", f"post-act readback failed: {exc}", retryable=False,
+                     evidence=[f"dispatched {a.operation_id} on {a.target}; readback unconfirmed"])
+
+    if post_state != a.expected_after:
+        if post_state == a.expected_before:
+            session.pending_targets.pop(a.target, None)
+        return _fail(req.call_id, "VERIFY_FAILED",
+                     f"post-act state {post_state!r} != expected {a.expected_after!r}",
+                     retryable=False, evidence=[post_ev])
+
+    session.operations[a.operation_id] = "completed"
+    session.pending_targets.pop(a.target, None)
     return Result(
-        version="2.1", call_id=req.call_id, success=False, data={}, evidence=[],
-        error=Failure(code="UNAVAILABLE", message="ui handler pending", retryable=False),
+        version="2.1", call_id=req.call_id, success=True,
+        data={"state": post_state, "operation_id": a.operation_id, "verified": True},
+        evidence=[redact(post_ev)], error=None,
     )
