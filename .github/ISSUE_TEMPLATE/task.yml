@@ -1,0 +1,24 @@
+name: Task
+description: Giao việc có người phụ trách và tiêu chí nghiệm thu
+title: "[Task] "
+body:
+  - type: input
+    id: owner
+    attributes:
+      label: Người phụ trách và nhánh
+      description: "Ví dụ N2 — feat/data; không cần ghi GitHub handle."
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Phạm vi công việc
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Tiêu chí nghiệm thu
+      description: Liệt kê điều kiện có thể kiểm tra để đóng task.
+    validations:
+      required: true
