@@ -1,1 +1,2 @@
-pydantic>=2.10,<3
+# Local dev floor aligned with harbor==0.27.0 (requires pydantic>=2.14.0).
+pydantic>=2.14,<3
