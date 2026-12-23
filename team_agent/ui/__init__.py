@@ -1,11 +1,14 @@
 """N3: web (shop/ERP/mail), gui.local, and Xvfb UI observe, screenshot, and act."""
 from dataclasses import dataclass, field
 import json
+from pathlib import Path
 import shlex
 from weakref import WeakKeyDictionary
 from ..contracts import Act, Context, Failure, Observe, Request, Result, Shot
 from .validation import is_disallowed_target_or_value, parse_target, redact, safe_screenshot_path
 
+DRIVER_PATH = Path(__file__).with_name("driver.py")
+_DRIVER_SOURCE = DRIVER_PATH.read_text(encoding="utf-8")
 _VALID_CODES = frozenset(
     {"INVALID_INPUT", "UNAVAILABLE", "AMBIGUOUS", "TIMEOUT",
      "STATE_CHANGED", "UNKNOWN_EFFECT", "VERIFY_FAILED", "INTERNAL"}
@@ -56,8 +59,13 @@ class _DriverError(Exception):
 
 
 async def _exec_driver(ctx: Context, payload: dict, timeout_ms: int) -> dict:
-    driver_cmd = getattr(ctx, "ui_driver", "python3 /tmp/team_ui_driver.py")
-    cmd = f"{driver_cmd} {shlex.quote(json.dumps(payload, separators=(',', ':'), ensure_ascii=True))}"
+    arg = shlex.quote(json.dumps(payload | {"timeout_ms": timeout_ms}, separators=(",", ":"), ensure_ascii=True))
+    driver_cmd = getattr(ctx, "ui_driver", None)
+    if driver_cmd:
+        cmd = f"{driver_cmd} {arg}"
+    else:
+        py_bin = shlex.quote(str(getattr(ctx, "ui_python", "python3")))
+        cmd = f"{py_bin} -c {shlex.quote(_DRIVER_SOURCE)} {arg}"
     try:
         exit_code, stdout, stderr = await ctx.exec(cmd, timeout_ms)
     except TimeoutError as exc:
@@ -120,10 +128,16 @@ def _validate_observe(data: dict, target: str, record_id: str, session: _UiSessi
     return state, clean_elements, ev
 
 
-def _base_payload(op: str, target: str, channel: str, record_id: str, element_id: str, display: str | None) -> dict:
-    payload = {"op": op, "channel": channel, "target": target, "record_id": record_id, "element_id": element_id}
+def _base_payload(op: str, target: str, channel: str, record_id: str, element_id: str,
+                  display: str | None, allowed_channels, allowed_hosts) -> dict:
+    payload: dict = {"op": op, "channel": channel, "target": target,
+                     "record_id": record_id, "element_id": element_id}
     if display is not None:
         payload["display"] = display
+    if allowed_channels is not None:
+        payload["allowed_channels"] = sorted(allowed_channels)
+    if allowed_hosts is not None:
+        payload["allowed_hosts"] = sorted(allowed_hosts)
     return payload
 
 
@@ -146,7 +160,8 @@ async def handle(req: Request, ctx: Context) -> Result:
         return _fail(req.call_id, "INVALID_INPUT", f"channel {channel!r} not permitted", retryable=False)
 
     session = _session_for(ctx)
-    obs_payload = _base_payload("observe", a.target, channel, record_id, element_id, display)
+    obs_payload = _base_payload("observe", a.target, channel, record_id, element_id,
+                                display, allowed_channels, allowed_hosts)
 
     if isinstance(a, Observe):
         try:
@@ -167,7 +182,8 @@ async def handle(req: Request, ctx: Context) -> Result:
         )
 
     if isinstance(a, Shot):
-        shot_payload = _base_payload("screenshot", a.target, channel, record_id, element_id, display)
+        shot_payload = _base_payload("screenshot", a.target, channel, record_id, element_id,
+                                     display, allowed_channels, allowed_hosts)
         try:
             raw = await _exec_driver(ctx, shot_payload, req.timeout_ms)
         except _DriverTimeout as exc:
@@ -210,14 +226,15 @@ async def handle(req: Request, ctx: Context) -> Result:
         return _fail(req.call_id, "STATE_CHANGED", f"expected {a.expected_before!r}, observed {pre_state!r}", retryable=False)
     if element_id and pre_elements:
         matches = [el for el in pre_elements if el["id"] == element_id]
-        if not matches:
+        if not matches and channel not in ("xvfb", "gui.local"):
             return _fail(req.call_id, "STATE_CHANGED", f"element {element_id!r} not found on {a.target!r}", retryable=False)
-        if matches[0].get("enabled") is False or matches[0].get("visible") is False:
+        if matches and (matches[0].get("enabled") is False or matches[0].get("visible") is False):
             return _fail(req.call_id, "STATE_CHANGED", f"element {element_id!r} not interactable", retryable=False)
 
     session.operations[a.operation_id] = "dispatched"
     session.pending_targets[a.target] = a
-    act_payload = _base_payload("act", a.target, channel, record_id, element_id, display) | {
+    act_payload = _base_payload("act", a.target, channel, record_id, element_id,
+                                display, allowed_channels, allowed_hosts) | {
         "action": a.action, "value": a.value,
         "expected_before": a.expected_before, "expected_after": a.expected_after,
         "operation_id": a.operation_id,
@@ -240,6 +257,11 @@ async def handle(req: Request, ctx: Context) -> Result:
     except (_DriverTimeout, _DriverError) as exc:
         return _fail(req.call_id, "UNKNOWN_EFFECT", f"post-act readback failed: {exc}", retryable=False,
                      evidence=[f"dispatched {a.operation_id} on {a.target}; readback unconfirmed"])
+
+    if (channel in ("xvfb", "gui.local") and a.expected_after == "screen_changed"
+            and pre_raw.get("screen_hash") and post_raw.get("screen_hash")
+            and post_raw["screen_hash"] != pre_raw["screen_hash"]):
+        post_state = "screen_changed"
 
     if post_state != a.expected_after:
         if post_state == a.expected_before:

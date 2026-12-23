@@ -1,0 +1,488 @@
+"""Repo-owned container UI driver for web (shop/ERP/mail), gui.local, and Xvfb."""
+from html.parser import HTMLParser
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+_LOCAL_SUFFIXES = (".local", ".internal", ".test", ".localhost")
+_ALLOWED_GUI_ACTIONS = frozenset({"click", "double_click", "drag", "type", "key", "scroll", "wait"})
+
+
+def _fail(code: str, message: str, *, dispatched: bool = False) -> dict:
+    return {"error": {"code": code, "message": message}, "dispatched": dispatched}
+
+
+def _is_allowed_url(url: str, allowed_hosts: list[str] | None) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme not in ("http", "https") or not host:
+        return False
+    if allowed_hosts is not None:
+        return host in {h.lower() for h in allowed_hosts}
+    if host in {"localhost", "127.0.0.1", "0.0.0.0"}:
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return "." not in host or host.endswith(_LOCAL_SUFFIXES)
+
+
+def _png_size(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
+        return None
+    w, h = struct.unpack(">II", data[16:24])
+    return (w, h) if w > 0 and h > 0 else None
+
+
+def _save_png(data: bytes, prefix: str) -> tuple[str, int, int] | None:
+    dims = _png_size(data)
+    if dims is None:
+        return None
+    tmp_dir = os.environ.get("TEAM_UI_TMP_DIR", "/tmp")
+    if not tmp_dir.startswith(("/tmp", "/app")):
+        return None
+    os.makedirs(tmp_dir, exist_ok=True)
+    path = f"{tmp_dir.rstrip('/')}/{prefix}_{uuid.uuid4().hex[:10]}.png"
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return path, dims[0], dims[1]
+
+
+def _parse_xy(value: str) -> tuple[int, int] | None:
+    raw = value.strip()
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if type(obj.get("x")) is int and type(obj.get("y")) is int:
+                return obj["x"], obj["y"]
+        except ValueError:
+            return None
+    m = re.match(r"^(-?\d+)\s*[,x ]\s*(-?\d+)$", raw)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _parse_drag(value: str) -> tuple[int, int, int, int] | None:
+    raw = value.strip()
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            keys = ("x1", "y1", "x2", "y2")
+            if all(type(obj.get(k)) is int for k in keys):
+                return tuple(obj[k] for k in keys)  # type: ignore[return-value]
+        except ValueError:
+            return None
+    m = re.match(r"^(-?\d+)\s*,\s*(-?\d+)\s*(?:->|:)\s*(-?\d+)\s*,\s*(-?\d+)$", raw)
+    return tuple(int(g) for g in m.groups()) if m else None
+
+
+def _build_gui_action(action: str, value: str) -> dict | None:
+    if action not in _ALLOWED_GUI_ACTIONS:
+        return None
+    if action in ("click", "double_click"):
+        xy = _parse_xy(value)
+        return {"action": action, "x": xy[0], "y": xy[1]} if xy else None
+    if action == "drag":
+        coords = _parse_drag(value)
+        if not coords:
+            return None
+        return {"action": "drag", "x1": coords[0], "y1": coords[1], "x2": coords[2], "y2": coords[3]}
+    if action == "type":
+        return {"action": "type", "text": value}
+    if action == "key":
+        return {"action": "key", "key": value.strip()} if value.strip() else None
+    if action == "scroll":
+        raw = value.strip()
+        if raw.startswith("{"):
+            try:
+                obj = json.loads(raw)
+                return {"action": "scroll", **obj}
+            except ValueError:
+                return None
+        direction = "up" if raw.startswith("-") or raw.lower().startswith("up") else "down"
+        nums = re.findall(r"\d+", raw)
+        return {"action": "scroll", "direction": direction, "amount": int(nums[0]) if nums else 3}
+    ms = int(value) if value.strip().isdigit() else 500
+    return {"action": "wait", "ms": max(1, min(ms, 10000))}
+
+
+class _DomParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.elements = []
+        self.texts = []
+        self.state = None
+        self.title = ""
+        self._in_title = False
+        self._cur = None
+        self._cur_text = []
+
+    def handle_starttag(self, tag, attrs):
+        ad = dict(attrs)
+        if tag == "title":
+            self._in_title = True
+        if self.state is None and ad.get("data-state"):
+            self.state = ad["data-state"]
+        role = ad.get("role") or {"a": "link", "button": "button", "input": "input",
+                                  "select": "select", "textarea": "input"}.get(tag)
+        if role:
+            eid = ad.get("id") or ad.get("name") or ad.get("data-id") or f"{role}-{len(self.elements)+1}"
+            self._cur = {"id": str(eid), "role": str(role), "text": str(ad.get("value") or ad.get("aria-label") or "")}
+            if ad.get("disabled") is not None:
+                self._cur["enabled"] = False
+            self._cur_text = []
+
+    def handle_data(self, data):
+        s = data.strip()
+        if not s:
+            return
+        if self._in_title:
+            self.title += (" " if self.title else "") + s
+        if self._cur is not None:
+            self._cur_text.append(s)
+        elif len(self.texts) < 20:
+            self.texts.append(s)
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+        if self._cur is not None and tag in ("a", "button", "input", "select", "textarea"):
+            if self._cur_text:
+                self._cur["text"] = " ".join(self._cur_text)
+            self.elements.append(self._cur)
+            self._cur = None
+            self._cur_text = []
+
+
+def _http_req(url: str, *, method: str = "GET", headers: dict | None = None,
+              body: bytes | None = None, timeout: float = 10.0) -> tuple[int, str, bytes]:
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.headers.get("Content-Type", ""), resp.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers.get("Content-Type", "") if exc.headers else "", exc.read()
+
+
+def _web_url(payload: dict) -> str:
+    rec = payload.get("record_id", "")
+    if rec.startswith(("http://", "https://")):
+        return rec
+    env_urls = os.environ.get("TEAM_WEB_BASE_URLS")
+    bases = json.loads(env_urls) if env_urls else {}
+    ch = payload["channel"]
+    base = bases.get(ch) or (f"http://{ch}.local:8080" if ch in ("shop", "erp", "mail") else "http://localhost:8080")
+    path = "/" if rec in ("", "current") else (rec if rec.startswith("/") else f"/{rec}")
+    return f"{base.rstrip('/')}{path}"
+
+
+def _handle_web(payload: dict, timeout: float) -> dict:
+    op = payload["op"]
+    if op == "screenshot":
+        if not any(shutil.which(b) for b in ("chromium", "chromium-browser", "google-chrome")):
+            return _fail("UNAVAILABLE", "web screenshot requires chromium/playwright; use ui.observe")
+        return _fail("UNAVAILABLE", "headless web screenshot driver not configured")
+
+    url = _web_url(payload)
+    if not _is_allowed_url(url, payload.get("allowed_hosts")):
+        return _fail("INVALID_INPUT", "disallowed web target host")
+
+    sess_file = os.environ.get("TEAM_SESSION_FILE", "/app/.session")
+    headers = {}
+    if os.path.isfile(sess_file):
+        with open(sess_file, encoding="utf-8") as fh:
+            cookie = fh.read().strip()
+        if cookie:
+            headers["Cookie"] = cookie
+
+    if op == "observe":
+        try:
+            status, ctype, raw = _http_req(url, headers=headers, timeout=timeout)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return _fail("UNAVAILABLE", f"web observe failed: {type(exc).__name__}")
+        if status in (401, 403):
+            return _fail("UNAVAILABLE", f"web auth rejected (HTTP {status})")
+        if status >= 400:
+            return _fail("UNAVAILABLE", f"web HTTP {status}")
+        text = raw.decode("utf-8", errors="replace")
+        if "json" in ctype.lower() or text.lstrip().startswith("{"):
+            try:
+                doc = json.loads(text)
+                if isinstance(doc, dict) and isinstance(doc.get("state"), str):
+                    return {
+                        "state": doc["state"],
+                        "elements": doc.get("elements") if isinstance(doc.get("elements"), list) else [],
+                        "record_id": str(doc.get("record_id", payload["record_id"])),
+                        "evidence": f"web json observe HTTP {status}",
+                    }
+            except ValueError:
+                pass
+        parser = _DomParser()
+        parser.feed(text)
+        state = parser.state or parser.title or (" | ".join(parser.texts[:3]) or f"http:{status}")
+        return {
+            "state": state[:200],
+            "elements": parser.elements,
+            "record_id": payload["record_id"],
+            "evidence": f"web html observe HTTP {status}",
+        }
+
+    # act on web via HTTP form/JSON POST (never retries)
+    val = payload.get("value", "")
+    method, post_url, body_bytes = "POST", url, None
+    post_headers = dict(headers)
+    if val.strip().startswith("{"):
+        try:
+            spec = json.loads(val)
+        except ValueError:
+            return _fail("INVALID_INPUT", "invalid web act JSON value")
+        method = str(spec.get("method", "POST")).upper()
+        if method not in ("POST", "PUT", "PATCH"):
+            return _fail("INVALID_INPUT", f"disallowed web act method {method}")
+        if spec.get("path"):
+            p = str(spec["path"])
+            post_url = p if p.startswith(("http://", "https://")) else urllib.parse.urljoin(url, p)
+        if not _is_allowed_url(post_url, payload.get("allowed_hosts")):
+            return _fail("INVALID_INPUT", "disallowed web act URL")
+        if "json" in spec:
+            body_bytes = json.dumps(spec["json"]).encode("utf-8")
+            post_headers["Content-Type"] = "application/json"
+        elif "data" in spec:
+            body_bytes = urllib.parse.urlencode(spec["data"]).encode("utf-8")
+            post_headers["Content-Type"] = "application/x-www-form-urlencoded"
+    else:
+        body_bytes = urllib.parse.urlencode({"action": payload["action"], "value": val,
+                                             "operation_id": payload["operation_id"]}).encode("utf-8")
+        post_headers["Content-Type"] = "application/x-www-form-urlencoded"
+
+    try:
+        status, _, _ = _http_req(post_url, method=method, headers=post_headers, body=body_bytes, timeout=timeout)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return _fail("UNKNOWN_EFFECT", f"web act transport error: {type(exc).__name__}", dispatched=True)
+    if status >= 500:
+        return _fail("UNKNOWN_EFFECT", f"web act HTTP {status}", dispatched=True)
+    if status in (409, 412):
+        return _fail("STATE_CHANGED", f"web act conflict HTTP {status}", dispatched=False)
+    if status >= 400:
+        return _fail("VERIFY_FAILED", f"web act rejected HTTP {status}", dispatched=False)
+    return {"ok": True, "evidence": f"web {method} HTTP {status}"}
+
+
+def _handle_gui_local(payload: dict, timeout: float) -> dict:
+    base = os.environ.get("TEAM_GUI_BASE_URL", "http://gui.local:8000").rstrip("/")
+    if not _is_allowed_url(base, payload.get("allowed_hosts")):
+        return _fail("INVALID_INPUT", "disallowed gui.local base URL")
+    tok_file = os.environ.get("TEAM_GUI_TOKEN_FILE", "/app/.gui_token")
+    if not os.path.isfile(tok_file):
+        return _fail("UNAVAILABLE", "missing /app/.gui_token")
+    with open(tok_file, encoding="utf-8") as fh:
+        token = fh.read().strip()
+    if not token:
+        return _fail("UNAVAILABLE", "empty gui token")
+    auth = {"Authorization": f"Bearer {token}"}
+
+    op = payload["op"]
+    if op in ("observe", "screenshot"):
+        try:
+            status, _, raw = _http_req(f"{base}/v1/screenshot", headers=auth, timeout=timeout)
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return _fail("UNAVAILABLE", f"gui.local screenshot failed: {type(exc).__name__}")
+        if status != 200:
+            return _fail("UNAVAILABLE", f"gui.local screenshot HTTP {status}")
+        dims = _png_size(raw)
+        if not dims:
+            return _fail("VERIFY_FAILED", "gui.local returned invalid PNG")
+        sha = hashlib.sha256(raw).hexdigest()[:12]
+        if op == "screenshot":
+            saved = _save_png(raw, "ui_gui")
+            if not saved:
+                return _fail("VERIFY_FAILED", "cannot save gui.local screenshot")
+            path, w, h = saved
+            return {"path": path, "width": w, "height": h, "screen_hash": sha,
+                    "evidence": f"gui.local screenshot {w}x{h} sha={sha}"}
+        return {
+            "state": f"gui.local|screen:{sha}",
+            "screen_hash": sha,
+            "elements": [{"id": "desktop", "role": "window", "text": f"gui.local {dims[0]}x{dims[1]}"}],
+            "record_id": payload["record_id"],
+            "evidence": f"gui.local screen {dims[0]}x{dims[1]} sha={sha}",
+        }
+
+    body = _build_gui_action(payload["action"], payload.get("value", ""))
+    if body is None:
+        return _fail("INVALID_INPUT", f"invalid gui.local action/value for {payload['action']}")
+    try:
+        status, _, _ = _http_req(
+            f"{base}/v1/action", method="POST",
+            headers={**auth, "Content-Type": "application/json"},
+            body=json.dumps(body).encode("utf-8"), timeout=timeout,
+        )
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return _fail("UNKNOWN_EFFECT", f"gui.local action error: {type(exc).__name__}", dispatched=True)
+    if status >= 500:
+        return _fail("UNKNOWN_EFFECT", f"gui.local action HTTP {status}", dispatched=True)
+    if status >= 400:
+        return _fail("VERIFY_FAILED", f"gui.local action rejected HTTP {status}", dispatched=False)
+    return {"ok": True, "evidence": f"gui.local {body['action']} HTTP {status}"}
+
+
+def _run_cmd(argv: list[str], env: dict, timeout: float) -> subprocess.CompletedProcess:
+    return subprocess.run(argv, env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def _xvfb_window(xdotool: str, env: dict, timeout: float) -> tuple[str, str] | None:
+    try:
+        r1 = _run_cmd([xdotool, "getactivewindow"], env, timeout)
+        if r1.returncode != 0 or not r1.stdout.strip():
+            return None
+        wid = r1.stdout.strip().splitlines()[0]
+        r2 = _run_cmd([xdotool, "getwindowname", wid], env, timeout)
+        wname = r2.stdout.strip() if r2.returncode == 0 else wid
+        return wid, wname or wid
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+
+
+def _xvfb_shot(env: dict, timeout: float, *, keep: bool = True) -> tuple[str, int, int, str] | None:
+    imp, scrot = shutil.which("import"), shutil.which("scrot")
+    tool = imp or scrot
+    if not tool:
+        return None
+    tmp_dir = os.environ.get("TEAM_UI_TMP_DIR", "/tmp")
+    if not tmp_dir.startswith(("/tmp", "/app")):
+        return None
+    os.makedirs(tmp_dir, exist_ok=True)
+    out = f"{tmp_dir.rstrip('/')}/ui_xvfb_{uuid.uuid4().hex[:10]}.png"
+    argv = [tool, "-window", "root", out] if tool == imp else [tool, out]
+    try:
+        r = _run_cmd(argv, env, timeout)
+        if r.returncode != 0 or not os.path.isfile(out):
+            return None
+        with open(out, "rb") as fh:
+            raw = fh.read()
+    finally:
+        if not keep and os.path.isfile(out):
+            try:
+                os.remove(out)
+            except OSError:
+                pass
+    dims = _png_size(raw)
+    if dims is None:
+        return None
+    return out, dims[0], dims[1], hashlib.sha256(raw).hexdigest()[:12]
+
+
+def _handle_xvfb(payload: dict, timeout: float) -> dict:
+    xdotool = shutil.which("xdotool")
+    if not xdotool:
+        return _fail("UNAVAILABLE", "missing xdotool for xvfb")
+    env = dict(os.environ)
+    env["DISPLAY"] = payload.get("display") or ":99"
+    op = payload["op"]
+
+    win = _xvfb_window(xdotool, env, timeout)
+    if win is None:
+        return _fail("UNAVAILABLE", f"no active window on DISPLAY={env['DISPLAY']}")
+    wid, wname = win
+
+    if op == "screenshot":
+        shot = _xvfb_shot(env, timeout, keep=True)
+        if not shot:
+            return _fail("UNAVAILABLE", "xvfb screenshot requires import or scrot")
+        path, w, h, sha = shot
+        return {"path": path, "width": w, "height": h, "active_target": wname,
+                "evidence": f"xvfb {env['DISPLAY']} {wname} {w}x{h} sha={sha}"}
+
+    if op == "observe":
+        sha = ""
+        if shutil.which("import") or shutil.which("scrot"):
+            shot = _xvfb_shot(env, timeout, keep=False)
+            if shot:
+                sha = shot[3]
+        state = f"window:{wname}|screen:{sha}" if sha else f"window:{wname}"
+        return {
+            "state": state,
+            "screen_hash": sha,
+            "active_target": wname,
+            "elements": [{"id": wid, "role": "window", "text": wname}],
+            "evidence": f"xvfb {env['DISPLAY']} window={wname}" + (f" sha={sha}" if sha else ""),
+        }
+
+    # act via xdotool
+    action, val = payload["action"], payload.get("value", "")
+    cmds: list[list[str]] = []
+    if action in ("click", "double_click"):
+        if val.strip():
+            xy = _parse_xy(val)
+            if not xy:
+                return _fail("INVALID_INPUT", f"invalid xvfb coordinates for {action}")
+            cmds.append([xdotool, "mousemove", "--sync", str(xy[0]), str(xy[1])])
+        if action == "click":
+            cmds.append([xdotool, "click", "1"])
+        else:
+            cmds.append([xdotool, "click", "--repeat", "2", "--delay", "80", "1"])
+    elif action == "drag":
+        coords = _parse_drag(val)
+        if not coords:
+            return _fail("INVALID_INPUT", "invalid xvfb drag coordinates")
+        cmds.append([xdotool, "mousemove", "--sync", str(coords[0]), str(coords[1]),
+                     "mousedown", "1", "mousemove", "--sync", str(coords[2]), str(coords[3]), "mouseup", "1"])
+    elif action == "type":
+        cmds.append([xdotool, "type", "--delay", "20", "--", val])
+    elif action == "key":
+        if not val.strip():
+            return _fail("INVALID_INPUT", "empty xvfb key value")
+        cmds.append([xdotool, "key", "--", val.strip()])
+    elif action == "scroll":
+        btn = "4" if val.strip().startswith("-") or val.strip().lower().startswith("up") else "5"
+        cmds.append([xdotool, "click", btn])
+    elif action == "wait":
+        ms = int(val) if val.strip().isdigit() else 500
+        time.sleep(max(1, min(ms, 10000)) / 1000.0)
+    else:
+        return _fail("INVALID_INPUT", f"unsupported xvfb action {action}")
+
+    try:
+        for argv in cmds:
+            r = _run_cmd(argv, env, timeout)
+            if r.returncode != 0:
+                return _fail("UNKNOWN_EFFECT", f"xdotool exited {r.returncode}", dispatched=True)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return _fail("UNKNOWN_EFFECT", f"xvfb act failed: {type(exc).__name__}", dispatched=True)
+    return {"ok": True, "evidence": f"xvfb {action} on {wname}"}
+
+
+def run(payload: dict) -> dict:
+    ch = payload.get("channel")
+    allowed_channels = payload.get("allowed_channels")
+    if allowed_channels is not None and ch not in allowed_channels:
+        return _fail("INVALID_INPUT", f"channel {ch!r} not allowed")
+    timeout = max(0.2, min(float(payload.get("timeout_ms", 10000)) / 1000.0, 60.0))
+    if ch in ("web", "shop", "erp", "mail"):
+        return _handle_web(payload, timeout)
+    if ch == "gui.local":
+        return _handle_gui_local(payload, timeout)
+    if ch == "xvfb":
+        return _handle_xvfb(payload, timeout)
+    return _fail("INVALID_INPUT", f"unknown channel {ch!r}")
+
+
+if __name__ == "__main__":
+    try:
+        data = json.loads(sys.argv[1])
+        out = run(data)
+    except Exception as exc:  # fail closed on unexpected driver error
+        out = _fail("INTERNAL", f"driver error: {type(exc).__name__}")
+    print(json.dumps(out))
+    sys.exit(1 if out.get("error") else 0)
