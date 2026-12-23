@@ -1,0 +1,17 @@
+.env*
+api-keys.json
+.venv/
+__pycache__/
+*.pyc
+jobs/
+*.zip
+*.log
+.shared-memory/
+.claude/
+.codex/
+vnptai-track2-kit*/
+tasks/
+.session
+trajectory.json
+*.pem
+*.key
