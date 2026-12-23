@@ -1,12 +1,74 @@
-"""N4 owns verdicts. N2 and N3 supply independent readbacks."""
+"""N4 owns verdicts. N2 and N3 supply independent readbacks.
+
+Both sides need their own trustworthy source. Observed is re-read from the
+artifact through ctx.exec (readback.re_read). Expected must cite a source the
+task granted: an `instruction:` excerpt, or a /app|/tmp source path distinct
+from the output artifact. Paths are existence-checked through ctx.exec, so an
+expected dict the planner invented cannot reach PASS. A missing or unverifiable
+source is reported through a.uncertain, which the contract's compare() turns
+into BLOCKED, so the verdict never contradicts the pinned comparison. Only an
+explicit ctx=None (identified synthetic fixture: demo, contract tests) keeps
+claimed values on both sides."""
+import re
+
+from .readback import re_read
+
 from ..contracts import Result, Verify
 from ..data.validation import compare
+
+PATH = re.compile(r"^(/app|/tmp)/[A-Za-z0-9._][A-Za-z0-9._/-]*$")
+
+
+def _source_kind(entry, artifact):
+    text = entry.strip()
+    if text.startswith("instruction:") and len(text) > len("instruction:"):
+        return "instruction"
+    if PATH.match(text) and ".." not in text and text != artifact:
+        return "path"
+    return None
+
+
+async def _blocked_uncertain(a, ctx):
+    """Uncertain entries that must keep this verify from passing. Empty means go."""
+    kinds = [_source_kind(e, a.artifact) for e in a.evidence]
+    if not any(kinds):
+        return ["expected has no independent source"]
+    out = []
+    for entry, kind in zip(a.evidence, kinds):
+        if kind != "path":
+            continue
+        text = entry.strip()
+        try:
+            code, _, _ = await ctx.exec(f"test -f -- '{text}'", 5000)
+        except Exception:  # noqa: BLE001 - an unverifiable source cannot PASS
+            out.append(f"expected source check failed: {text}")
+            continue
+        if code != 0:
+            out.append(f"expected source missing: {text}")
+    return out
 
 
 async def handle(req, ctx):
     if not isinstance(req.args, Verify):
         raise ValueError("qa.verify required")
-    verdict, issues = compare(req.args)
+    a = req.args
+    if ctx is None:
+        verdict, issues = compare(a)
+        return _result(req, a, verdict, issues)
+    blocked = await _blocked_uncertain(a, ctx)
+    note = await re_read(a, ctx, req.timeout_ms)
+    if note:
+        blocked.append(note)
+    if blocked:
+        a.uncertain = [*a.uncertain, *blocked]
+    try:
+        verdict, issues = compare(a)
+    except ValueError:
+        verdict, issues = "BLOCKED", ["unreadable readback"]
+    return _result(req, a, verdict, issues)
+
+
+def _result(req, a, verdict, issues):
     return Result(version=req.version, call_id=req.call_id, success=True,
                   data=dict(verdict=verdict, issues=issues), error=None,
-                  evidence=req.args.evidence or ["no observation supplied"])
+                  evidence=a.evidence or ["no observation supplied"])
