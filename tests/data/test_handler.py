@@ -1,39 +1,87 @@
 import csv
+import base64
 import os
+import re
+import shlex
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
+import zlib
 from pathlib import Path
 
 from team_agent import data
 from team_agent.contracts import Request, check
 
 
+class TaskContainerContext:
+    def __init__(self, task_root):
+        self.task_root = task_root
+
+    async def exec(self, command, timeout_ms):
+        parts = shlex.split(command)
+        if len(parts) != 4 or parts[:2] != ["python3", "-c"]:
+            raise AssertionError("unexpected task container command")
+        match = re.search(r"b85decode\('([^']+)'\)", parts[2])
+        if match is None:
+            raise AssertionError("compressed worker source is missing")
+        source = zlib.decompress(base64.b85decode(match.group(1))).decode("utf-8")
+        root_assignment = '_FS_ROOT = Path("/")'
+        if source.count(root_assignment) != 1:
+            raise AssertionError("worker root assignment changed")
+        source = source.replace(
+            root_assignment,
+            f"_FS_ROOT = Path({str(self.task_root)!r})",
+            1,
+        )
+        packed = base64.b85encode(zlib.compress(source.encode("utf-8"), 9)).decode("ascii")
+        bootstrap = "import base64,zlib; exec(zlib.decompress(base64.b85decode({})))".format(
+            repr(packed))
+        process = subprocess.run(
+            [sys.executable, "-c", bootstrap, parts[3]],
+            capture_output=True,
+            text=True,
+            timeout=timeout_ms / 1000,
+            check=False,
+        )
+        return process.returncode, process.stdout, process.stderr
+
+
+class LostReplyContext(TaskContainerContext):
+    async def exec(self, command, timeout_ms):
+        await super().exec(command, timeout_ms)
+        raise TimeoutError("simulated lost response")
+
+
 class DataHandlerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        (self.root / "app" / "files").mkdir(parents=True)
-        (self.root / "app" / "output").mkdir(parents=True)
-        self.old_root = data._FS_ROOT
-        data._FS_ROOT = self.root
+        self.task_root = self.root / "task"
+        (self.task_root / "app" / "files").mkdir(parents=True)
+        (self.task_root / "app" / "output").mkdir(parents=True)
+        self.host_root = self.root / "host"
+        host_output = self.host_root / "app" / "output"
+        host_output.mkdir(parents=True)
+        (host_output / "result.csv").write_text("host data\n", encoding="utf-8")
+        self.ctx = TaskContainerContext(self.task_root)
 
     async def asyncTearDown(self):
-        data._FS_ROOT = self.old_root
         self.temp.cleanup()
 
     async def call(self, tool, **args):
         req = Request(version="2.1", call_id="test", timeout_ms=5000,
                       args={"tool": tool, **args})
-        return check(req, await data.handle(req, None))
+        return check(req, await data.handle(req, self.ctx))
 
     def write_csv(self, name, text):
-        path = self.root / "app" / "files" / name
+        path = self.task_root / "app" / "files" / name
         path.write_text(text, encoding="utf-8", newline="")
         return f"/app/files/{name}"
 
     def write_workbook(self, name="two.xlsx"):
-        path = self.root / "app" / "files" / name
+        path = self.task_root / "app" / "files" / name
         files = {
             "xl/workbook.xml": b"""<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="First" sheetId="1" r:id="rId1"/><sheet name="Keep" sheetId="2" r:id="rId2"/></sheets></workbook>""",
             "xl/_rels/workbook.xml.rels": b"""<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>""",
@@ -62,19 +110,19 @@ class DataHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(malformed.error.code, "INVALID_INPUT")
 
     async def test_rejects_symlink_escapes(self):
-        outside = self.root / "outside"
+        outside = self.task_root / "outside"
         outside.mkdir()
         escaped = outside / "secret.csv"
         escaped.write_text("secret\nvalue\n", encoding="utf-8")
-        link = self.root / "app" / "files" / "link.csv"
+        link = self.task_root / "app" / "files" / "link.csv"
         try:
             os.symlink(escaped, link)
         except (OSError, NotImplementedError):
             self.skipTest("symlink creation is not permitted")
         result = await self.call("data.inspect", path="/app/files/link.csv")
         self.assertEqual(result.error.code, "INVALID_INPUT")
-        output = self.root / "app" / "output"
-        output.rename(self.root / "app" / "output-real")
+        output = self.task_root / "app" / "output"
+        output.rename(self.task_root / "app" / "output-real")
         try:
             os.symlink(outside, output, target_is_directory=True)
         except (OSError, NotImplementedError):
@@ -91,9 +139,32 @@ class DataHandlerTests(unittest.IsolatedAsyncioTestCase):
             content={"header": ["id", "value"], "rows": [[1, "a"], [1, "a"]]},
         )
         self.assertTrue(result.success)
-        with (self.root / "app" / "output" / "result.csv").open(
+        with (self.task_root / "app" / "output" / "result.csv").open(
                 encoding="utf-8", newline="") as stream:
             self.assertEqual(list(csv.reader(stream)), [["id", "value"], ["1", "a"], ["1", "a"]])
+        self.assertEqual(
+            (self.host_root / "app" / "output" / "result.csv").read_text(encoding="utf-8"),
+            "host data\n",
+        )
+
+    async def test_missing_container_fails_closed(self):
+        req = Request(version="2.1", call_id="missing", timeout_ms=5000,
+                      args={"tool": "data.inspect", "path": "/app/files/missing.csv"})
+        result = await data.handle(req, None)
+        self.assertEqual(result.error.code, "UNAVAILABLE")
+
+    async def test_lost_write_reply_returns_unknown_effect(self):
+        req = Request(
+            version="2.1",
+            call_id="lost",
+            timeout_ms=5000,
+            args={"tool": "data.write", "path": "/app/output/result.csv",
+                  "content": {"header": ["id"], "rows": [[1]]}},
+        )
+        result = await data.handle(req, LostReplyContext(self.task_root))
+        self.assertEqual(result.error.code, "UNKNOWN_EFFECT")
+        self.assertFalse(result.error.retryable)
+        self.assertTrue((self.task_root / "app" / "output" / "result.csv").exists())
 
     async def test_xlsx_edit_preserves_other_sheet_and_verifies_output(self):
         source = self.write_workbook()
@@ -103,7 +174,7 @@ class DataHandlerTests(unittest.IsolatedAsyncioTestCase):
             content={"cells": [{"sheet": "First", "address": "B2", "value": 7}]},
         )
         self.assertTrue(result.success, result.error)
-        output = self.root / "app" / "output" / "result.xlsx"
+        output = self.task_root / "app" / "output" / "result.xlsx"
         with zipfile.ZipFile(output) as archive:
             self.assertEqual(archive.read("xl/worksheets/sheet2.xml"), before)
             updated_sheet = archive.read("xl/worksheets/sheet1.xml")
@@ -114,7 +185,7 @@ class DataHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(inspected.data["sample"][1], ["apple", 7])
 
     async def test_rejects_zip_traversal_in_workbook(self):
-        path = self.root / "app" / "files" / "unsafe.xlsx"
+        path = self.task_root / "app" / "files" / "unsafe.xlsx"
         with zipfile.ZipFile(path, "w") as archive:
             archive.writestr("../escape.txt", "not extracted")
         result = await self.call("data.inspect", path="/app/files/unsafe.xlsx")

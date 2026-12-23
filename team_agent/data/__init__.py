@@ -1,4 +1,5 @@
 """Bounded file and tabular operations for the v2.1 data tools."""
+import base64
 import csv
 import hashlib
 import io
@@ -8,13 +9,21 @@ import os
 from pathlib import Path, PurePosixPath
 import posixpath
 import re
+import shlex
 import sqlite3
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 from ..contracts import Context, Failure, Request, Result
 
+_CONTRACT_IMPORT = "from ..contracts import Context, Failure, Request, Result"
+_WORKER_CONTRACTS = """
+from types import SimpleNamespace as _SimpleNamespace
+Context = Request = object
+Failure = Result = lambda **values: _SimpleNamespace(**values)
+"""
 _FS_ROOT = Path("/")
 _MAX_FILE = 20 * 1024 * 1024
 _MAX_ZIP = 40 * 1024 * 1024
@@ -487,7 +496,7 @@ def _run(args):
     raise DataError("INVALID_INPUT", "unsupported engine")
 
 
-async def handle(req: Request, ctx: Context) -> Result:
+async def _handle_local(req: Request, ctx: Context) -> Result:
     args = req.args
     mutated = False
     try:
@@ -581,3 +590,93 @@ def _cell_readback(cell, archive):
     if kind == "b":
         return value.text == "1"
     return _number(value.text)
+
+
+def _worker_command(req):
+    source = Path(__file__).read_text(encoding="utf-8")
+    if _CONTRACT_IMPORT not in source:
+        raise RuntimeError("data worker contract import changed")
+    source = source.replace(_CONTRACT_IMPORT, _WORKER_CONTRACTS, 1)
+    entry = """
+import asyncio as _asyncio
+import json as _json
+import sys as _sys
+from types import SimpleNamespace as _SimpleNamespace
+
+_payload = _json.loads(_sys.argv[1])
+_request = _SimpleNamespace(
+    version=_payload["version"],
+    call_id=_payload["call_id"],
+    args=_SimpleNamespace(**_payload["args"]),
+)
+_result = _asyncio.run(_handle_local(_request, None))
+print(_json.dumps({
+    "version": _result.version,
+    "call_id": _result.call_id,
+    "success": _result.success,
+    "data": _result.data,
+    "evidence": _result.evidence,
+    "error": vars(_result.error) if _result.error is not None else None,
+}, ensure_ascii=False, allow_nan=False))
+"""
+    payload = json.dumps({
+        "version": req.version,
+        "call_id": req.call_id,
+        "args": req.args.model_dump(mode="json"),
+    }, ensure_ascii=False, allow_nan=False)
+    packed_source = base64.b85encode(zlib.compress((source + entry).encode("utf-8"), 9)).decode("ascii")
+    bootstrap = "import base64,zlib; exec(zlib.decompress(base64.b85decode({})))".format(
+        repr(packed_source))
+    return "python3 -c {} {}".format(shlex.quote(bootstrap), shlex.quote(payload))
+
+
+def _transport_failure(req, code, message):
+    return Result(
+        version=req.version,
+        call_id=req.call_id,
+        success=False,
+        data={},
+        evidence=[],
+        error=Failure(code=code, message=message, retryable=False),
+    )
+
+
+def _reject_json_constant(value):
+    raise ValueError(f"invalid JSON number: {value}")
+
+
+async def handle(req: Request, ctx: Context) -> Result:
+    execute = getattr(ctx, "exec", None)
+    if execute is None:
+        return _transport_failure(req, "UNAVAILABLE", "task container execution is unavailable")
+
+    write = req.args.tool == "data.write"
+    try:
+        exit_code, stdout, stderr = await execute(_worker_command(req), req.timeout_ms)
+        if type(exit_code) is not int or not isinstance(stdout, str) or not isinstance(stderr, str):
+            raise ValueError("task container returned an invalid execution result")
+        if exit_code != 0:
+            if write:
+                return _transport_failure(req, "UNKNOWN_EFFECT",
+                                          "task container failed after dispatch; read output before retrying")
+            return _transport_failure(req, "INTERNAL", "task container data operation failed")
+        response = json.loads(stdout, parse_constant=_reject_json_constant)
+        result = Result.model_validate(response)
+        if result.call_id != req.call_id or result.version != req.version:
+            raise ValueError("task container returned a mismatched response")
+        return result
+    except TimeoutError:
+        if write:
+            return _transport_failure(req, "UNKNOWN_EFFECT",
+                                      "task container timed out after dispatch; read output before retrying")
+        return _transport_failure(req, "TIMEOUT", "task container data operation timed out")
+    except OSError as exc:
+        if write:
+            return _transport_failure(req, "UNKNOWN_EFFECT",
+                                      f"task container failed after dispatch; read output before retrying: {exc}")
+        return _transport_failure(req, "UNAVAILABLE", f"task container execution failed: {exc}")
+    except (ValueError, TypeError) as exc:
+        if write:
+            return _transport_failure(req, "UNKNOWN_EFFECT",
+                                      f"write result is unknown; read output before retrying: {exc}")
+        return _transport_failure(req, "INTERNAL", f"invalid task container response: {exc}")
