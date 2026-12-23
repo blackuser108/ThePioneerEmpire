@@ -1,0 +1,6 @@
+# Python 3.12 test scaffold only. Local versions and SPDX identifiers.
+pydantic==2.14.3  # MIT
+pydantic-core==2.50.4  # MIT
+annotated-types==0.8.0  # MIT
+typing-extensions==4.16.0  # PSF-2.0
+typing-inspection==0.4.5  # MIT

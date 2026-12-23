@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!requirements-check.txt
+!README.md
+!demo.py
+!test_*.py
+!team_agent/
+!team_agent/**/*.py
+!evaluation/
+!evaluation/**/*.py
+**/.env*
+**/*keys*.json
+**/__pycache__/
