@@ -1,0 +1,5 @@
+# Python 3.12 harness runtime pins (matches kit/pyproject.toml harbor==0.27.0).
+# Direct SPDX licenses noted; verify full transitive tree in Linux via `python -m pip inspect`.
+-r requirements-check.txt
+harbor==0.27.0  # Apache-2.0
+openai>=2.0  # Apache-2.0

@@ -1,6 +1,8 @@
+# Allowlist-first build context.
 **
 !Dockerfile
 !requirements-check.txt
+!requirements-runtime.txt
 !README.md
 !demo.py
 !test_*.py
@@ -8,6 +10,33 @@
 !team_agent/**/*.py
 !evaluation/
 !evaluation/**/*.py
+!tests/
+!tests/**/*.py
+!tests/**/*.json
+!tests/**/*.csv
+!tests/**/*.txt
+
+# Explicit exclusions: secrets, kit, graph, VCS, local tooling, jobs, archives, caches.
 **/.env*
 **/*keys*.json
+**/api-keys.json
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/.session
+**/.gui_token
+**/.git/
+**/.github/
+**/.shared-memory/
+**/.claude/
+**/.codex/
+**/vnptai-track2-kit*/
+**/kit/
+**/tasks/
+**/jobs/
+**/batch_*.zip
+**/*.zip
+**/graphify-out/
 **/__pycache__/
+**/*.pyc
