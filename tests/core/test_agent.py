@@ -1,0 +1,225 @@
+import asyncio
+import base64
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import ANY, patch
+
+from team_agent.agent import TeamAgent, run_task
+from team_agent.contracts import Result
+from team_agent.core import Core
+from team_agent.core.budget import QuotaExceeded, TokenBudget
+
+
+def response(response_id, *, content=None, calls=(), tokens=10):
+    return SimpleNamespace(
+        id=response_id,
+        model="fake-model",
+        usage=SimpleNamespace(total_tokens=tokens),
+        choices=[SimpleNamespace(
+            finish_reason="tool_calls" if calls else "stop",
+            message=SimpleNamespace(content=content, tool_calls=list(calls)),
+        )],
+    )
+
+
+def call(call_id, name, arguments):
+    return SimpleNamespace(
+        id=call_id, type="function",
+        function=SimpleNamespace(name=name, arguments=json.dumps(arguments)),
+    )
+
+
+class FakeGateway:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    async def create(self, **kwargs):
+        self.requests.append(kwargs)
+        value = self.responses.pop(0)
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+
+class FakeEnvironment:
+    async def exec(self, command, timeout_ms):
+        self.command = command
+        image = b"\x89PNG\r\n\x1a\nsynthetic"
+        return 0, json.dumps({
+            "mime": "image/png",
+            "data": base64.b64encode(image).decode("ascii"),
+        }), ""
+
+
+def make_routes(written):
+    async def document(req, ctx):
+        text = await ctx.infer("Read total", [req.args.path], req.timeout_ms)
+        return Result(version=req.version, call_id=req.call_id, success=True,
+                      data={"values": json.loads(text), "uncertain": []},
+                      evidence=["synthetic image extraction"], error=None)
+
+    async def process(req, ctx):
+        return Result(version=req.version, call_id=req.call_id, success=True,
+                      data={"result": {"total": sum(req.args.params["items"])}},
+                      evidence=["deterministic sum"], error=None)
+
+    async def write(req, ctx):
+        written.append(req.args.path)
+        return Result(version=req.version, call_id=req.call_id, success=True,
+                      data={"path": req.args.path, "verified": True},
+                      evidence=["readback"], error=None)
+
+    async def verify(req, ctx):
+        equal = req.args.expected == req.args.observed
+        return Result(version=req.version, call_id=req.call_id, success=True,
+                      data={"verdict": "PASS" if equal else "REPAIR",
+                            "issues": [] if equal else ["mismatch"]},
+                      evidence=["comparison"], error=None)
+    return {"doc": document, "data": route_data(process, write), "qa": verify}
+
+
+class AgentTests(unittest.IsolatedAsyncioTestCase):
+    def make_agent(self, model, logs_dir, routes):
+        agent = TeamAgent.__new__(TeamAgent)
+        agent.model_connection = model
+        agent.model_name = "fake-model"
+        agent.logs_dir = logs_dir
+        agent._new_core = lambda adapter, trajectory: Core(
+            adapter, routes, trajectory=trajectory,
+        )
+        return agent
+
+    def d4_gateway(self, suffix=""):
+        return FakeGateway([
+            response(f"{suffix}r1", calls=[call("tc-doc", "doc_extract", {
+                "path": "/app/files/invoice.png", "fields": ["total"],
+            })]),
+            response(f"{suffix}vision", content='{"total":42}'),
+            response(f"{suffix}r2", calls=[call("tc-sum", "data_run", {
+                "engine": "python", "task": "sum", "inputs": [],
+                "params": {"items": [42]},
+            })]),
+            response(f"{suffix}r3", calls=[call("tc-write", "data_write", {
+                "path": "/app/output/result.csv",
+                "content": {"header": ["total"], "rows": [[42]]},
+            })]),
+            response(f"{suffix}r4", calls=[call("tc-qa", "qa_verify", {
+                "artifact": "/app/output/result.csv",
+                "expected": {"total": 42}, "observed": {"total": 42},
+                "evidence": ["fresh file readback"], "uncertain": [],
+            })]),
+            response(f"{suffix}r5", content="Done"),
+        ])
+
+    async def test_team_agent_runs_d4_and_writes_trajectory(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = self.d4_gateway()
+            written = []
+            agent = self.make_agent(gateway, logs, make_routes(written))
+            environment = FakeEnvironment()
+            result = await agent.run(
+                "Extract invoice total and save CSV.", environment, SimpleNamespace(logs_dir=logs),
+            )
+
+            self.assertEqual(result, "PASS")
+            self.assertEqual(written, ["/app/output/result.csv"])
+            self.assertFalse(gateway.requests[0]["stream"])
+            self.assertEqual(gateway.requests[0]["model"], "fake-model")
+            self.assertIn({"role": "tool", "tool_call_id": "tc-doc", "content": ANY},
+                          gateway.requests[2]["messages"])
+            image_url = gateway.requests[1]["messages"][1]["content"][1]["image_url"]["url"]
+            self.assertTrue(image_url.startswith("data:image/png;base64,"))
+            self.assertTrue(environment.command.startswith("python3 -c "))
+            trajectory = json.loads((Path(logs) / "trajectory.json").read_text(encoding="utf-8"))
+            self.assertEqual(trajectory["version"], "2.1")
+            self.assertEqual(sum(item["type"] == "model" for item in trajectory["events"]), 6)
+            recorded_image = trajectory["events"][1]["messages"][1]["content"][1]["image_url"]["url"]
+            self.assertEqual(recorded_image, "[IMAGE DATA OMITTED]")
+
+    async def test_two_runs_have_separate_history_and_trajectory(self):
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            jobs = []
+            for suffix in ("a", "b"):
+                logs = Path(root) / suffix
+                logs.mkdir()
+                written = []
+                agent = self.make_agent(self.d4_gateway(suffix), logs, make_routes(written))
+                jobs.append(agent.run(suffix, FakeEnvironment(), SimpleNamespace()))
+            outcomes = await asyncio.gather(*jobs)
+            self.assertEqual(outcomes, ["PASS", "PASS"])
+            for name in ("a", "b"):
+                record = json.loads((Path(root) / name / "trajectory.json").read_text(encoding="utf-8"))
+                ids = [event["response_id"] for event in record["events"] if event["type"] == "model"]
+                self.assertTrue(ids[0].startswith(name))
+                self.assertEqual(len(set(event["sequence"] for event in record["events"])),
+                                 len(record["events"]))
+
+    async def test_unknown_tool_effect_blocks_later_writes(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                response("r1", calls=[call("tc-run", "data_run", {
+                    "engine": "python", "task": "change", "inputs": [],
+                    "params": {"items": [1]},
+                })]),
+                response("r2", calls=[call("tc-write", "data_write", {
+                    "path": "/app/output/no.csv", "content": {"header": ["x"], "rows": []},
+                })]),
+                response("r3", content="I cannot confirm completion."),
+            ])
+            writes = []
+
+            async def fail(req, ctx):
+                raise RuntimeError("lost tool reply")
+
+            async def write(req, ctx):
+                writes.append(req.args.path)
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"path": req.args.path, "verified": True},
+                              evidence=["readback"], error=None)
+
+            agent = self.make_agent(gateway, logs, {"data": route_data(fail, write)})
+            status = await agent.run("Do a change.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "BLOCKED")
+            self.assertEqual(writes, [])
+            record = json.loads((Path(logs) / "trajectory.json").read_text(encoding="utf-8"))
+            self.assertIn("UNKNOWN_EFFECT", json.dumps(record))
+
+    async def test_model_timeout_is_recorded_and_stops(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            agent = self.make_agent(FakeGateway([TimeoutError("gateway timed out")]), logs, {})
+            status = await agent.run("Test.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "BLOCKED")
+            record = json.loads((Path(logs) / "trajectory.json").read_text(encoding="utf-8"))
+            self.assertTrue(any(item["type"] == "model_error" for item in record["events"]))
+            self.assertEqual(record["events"][-1]["status"], "BLOCKED")
+
+    async def test_run_task_helper_and_token_quota(self):
+        async def plan(core, issues):
+            return {"artifact": "x", "expected": {"n": 1}, "observed": {"n": 1},
+                    "evidence": ["fresh"], "uncertain": []}
+
+        async def qa(req, ctx):
+            return Result(version=req.version, call_id=req.call_id, success=True,
+                          data={"verdict": "PASS", "issues": []},
+                          evidence=["comparison"], error=None)
+
+        self.assertEqual(await run_task(None, plan, {"qa": qa}), "PASS")
+        budget = TokenBudget(limit=10, context_limit=10)
+        with self.assertRaises(QuotaExceeded):
+            budget.reserve([{"role": "user", "content": "x" * 100}], 8)
+
+
+def route_data(process, write):
+    async def handler(req, ctx):
+        return await (process if req.args.tool == "data.run" else write)(req, ctx)
+    return handler
+
+
+if __name__ == "__main__":
+    unittest.main()
