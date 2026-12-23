@@ -77,6 +77,13 @@ class QaTests(unittest.IsolatedAsyncioTestCase):
         res = await call("qa.verify", ctx=ctx, **verify_args())
         self.assertEqual(res.data["verdict"], "BLOCKED")
 
+    async def test_none_readback_blocks(self):
+        """Regression: ctx.infer returning None must block, not crash (E-verify)."""
+        ctx = Reback([None])
+        res = await call("qa.verify", ctx=ctx, **verify_args())
+        self.assertEqual(res.data["verdict"], "BLOCKED")
+        self.assertIn("unreadable readback", res.data["issues"])
+
     async def test_empty_evidence_still_blocked(self):
         ctx = Reback(['{"rows": 3}'])
         res = await call("qa.verify", ctx=ctx, **verify_args(evidence=["   "]))

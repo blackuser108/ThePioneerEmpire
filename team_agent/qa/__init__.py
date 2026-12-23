@@ -37,7 +37,7 @@ async def re_read(a, ctx, timeout_ms):
     try:
         values = json.loads(reply)
         json.dumps(values, allow_nan=False)
-    except ValueError:
+    except (ValueError, TypeError):
         a.observed = {}
         return "unreadable readback"
     if not isinstance(values, dict):
