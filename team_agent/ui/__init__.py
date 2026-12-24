@@ -317,7 +317,8 @@ async def handle(req: Request, ctx: Context) -> Result:
         post_blob = str(post_raw.get("text") or "") + " | " + " | ".join(
             str(el.get("text", "")) for el in (post_raw.get("elements") or []) if isinstance(el, dict)
         )
-        if a.expected_after in post_blob and a.expected_after not in pre_blob:
+        if (a.expected_after == "screen_changed" and post_blob != pre_blob) or (
+                a.expected_after in post_blob and a.expected_after not in pre_blob):
             post_state = a.expected_after
     receipt = None
     if reply_id and post_state != a.expected_after and dispatch.get("readback"):

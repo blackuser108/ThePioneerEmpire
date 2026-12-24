@@ -347,7 +347,7 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         try:
             redirect = urllib.parse.urljoin(post_url, location)
             parts, before = urllib.parse.urlsplit(redirect), urllib.parse.urlsplit(url)
-            same = parts.path == before.path and (not before.query or parts.query == before.query)
+            same = parts.path == before.path
             inbox = payload["channel"] == "mail" and parts.path == "/mail"
             if (_is_allowed_url(redirect, payload) and parts.netloc == before.netloc
                     and (same or inbox) and not re.search(r"token|session|secret|passw|csrf", parts.query, re.I)):
