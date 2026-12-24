@@ -3,8 +3,8 @@
 Both sides need their own trustworthy source. Observed is re-read from the
 artifact through ctx.exec (readback.re_read). Expected must cite a source the
 task granted: an `instruction:` excerpt, or a /app|/tmp source path distinct
-from the output artifact. Paths are existence-checked through ctx.exec, so an
-expected dict the planner invented cannot reach PASS. A missing or unverifiable
+from the output artifact. Paths are existence-checked through ctx.exec, which establishes
+provenance but does not prove the correctness of a transformation. A missing or unverifiable
 source is reported through a.uncertain, which the contract's compare() turns
 into BLOCKED, so the verdict never contradicts the pinned comparison. Only an
 explicit ctx=None (identified synthetic fixture: demo, contract tests) keeps
@@ -35,11 +35,21 @@ async def _blocked_uncertain(a, ctx):
         return ["expected has no independent source"]
     out = []
     for entry, kind in zip(a.evidence, kinds):
+        if kind == "instruction":
+            excerpt = entry.strip().partition(":")[2].strip()
+            if not excerpt or excerpt not in getattr(ctx, "instruction", excerpt):
+                out.append("unverified instruction excerpt")
+            continue
         if kind != "path":
             continue
         text = entry.strip()
+        if (not text.startswith("/app/") or text.startswith("/app/output/") or "/." in text
+                or "//" in text or "api-keys.json" in text
+                or text not in getattr(ctx, "sources", {text})):
+            out.append("not an independent input")
+            continue
         try:
-            code, _, _ = await ctx.exec(f"test -f -- '{text}'", 5000)
+            code, _, _ = await ctx.exec(f"test -f '{text}'", 5000)
         except Exception:  # noqa: BLE001 - an unverifiable source cannot PASS
             out.append(f"expected source check failed: {text}")
             continue

@@ -52,7 +52,10 @@ class Core:
         except TimeoutError:
             res = self._failure(req, a, "deadline", timeout=True)
         except Exception as exc:
-            res = self._failure(req, a, f"{type(exc).__name__}: {exc}")
+            if type(exc).__name__ in {"APIConnectionError", "APITimeoutError", "RateLimitError",
+                                     "InternalServerError", "ServiceUnavailableError", "QuotaExceeded"}:
+                raise
+            res = self._failure(req, a, type(exc).__name__)
         else:
             try:
                 res = check(req, res)

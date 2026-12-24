@@ -26,7 +26,7 @@ root = Path("/app/output")
 path = root
 for part in Path(sys.argv[1]).parts:
     path = path / part
-    if path.is_symlink():
+    if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
         raise ValueError("symlink")
 if root.resolve() != root or not path.resolve().is_relative_to(root):
     raise ValueError("outside output")
@@ -87,12 +87,34 @@ def file_command(artifact, header):
     return shlex.join(["python3", "-I", "-c", _READER, str(p), "1" if header else "0"])
 
 
+async def _verify_copy(a, ctx, source, timeout_ms):
+    from ..contracts import Request, check
+    from ..data import handle
+    if source not in a.evidence or set(a.expected) != {"sha256"} or a.mode != "exact":
+        return "copy requires source evidence and an exact digest"
+    for path in (source, a.artifact):
+        req = Request(version="2.1", call_id="copy-readback", timeout_ms=timeout_ms,
+                      args={"tool": "data.run", "engine": "linux", "task": "verify copy",
+                            "inputs": [path], "params": {"operation": "sha256"}})
+        result = check(req, await handle(req, ctx))
+        if not result.success:
+            return "copy unavailable"
+        digest = result.data["result"]["sha256"]
+        if path == source and digest != a.expected["sha256"]:
+            return "source digest mismatch"
+        a.observed = {"sha256": digest}
+    return None
+
+
 async def re_read(a, ctx, timeout_ms):
     """Only an explicit None context is allowed to use test fixture data."""
     if ctx is None:
         return None
     a.observed = {}
     try:
+        source = getattr(ctx, "copies", {}).get(a.artifact)
+        if source:
+            return await _verify_copy(a, ctx, source, timeout_ms)
         ui = a.artifact.startswith("ui:")
         if ui:
             target = a.artifact[3:].strip()

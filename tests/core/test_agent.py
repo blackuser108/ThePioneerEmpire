@@ -48,7 +48,7 @@ class FakeGateway:
 
 
 class FakeEnvironment:
-    async def exec(self, command, timeout_ms):
+    async def exec(self, command, timeout_sec):
         self.command = command
         image = b"\x89PNG\r\n\x1a\nsynthetic"
         return 0, json.dumps({
@@ -87,7 +87,7 @@ def make_routes(written):
 class AgentTests(unittest.IsolatedAsyncioTestCase):
     def make_agent(self, model, logs_dir, routes):
         agent = TeamAgent.__new__(TeamAgent)
-        agent.model_connection = model
+        agent._connection = lambda: model
         agent.model_name = "fake-model"
         agent.logs_dir = logs_dir
         agent._new_core = lambda adapter, trajectory: Core(

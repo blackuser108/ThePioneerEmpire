@@ -8,7 +8,7 @@ import tempfile
 
 _SECRET = re.compile(
     r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+|"
-    r"((?:api[_-]?key|authorization|token|password)\s*[:=]\s*)[^\s,;]+"
+    r"((?:api[_-]?key|authorization|token|password|cookie|session|llmVirtualKey)\s*[:=]\s*)[^\s,;]+"
 )
 
 
@@ -17,7 +17,7 @@ def _clean(value):
         return _SECRET.sub(lambda match: (match.group(1) or match.group(2)) + "[REDACTED]", value)
     if isinstance(value, dict):
         return {
-            key: "[REDACTED]" if re.search(r"(?i)(api[_-]?key|authorization|password|secret)", key)
+            key: "[REDACTED]" if re.search(r"(?i)(api[_-]?key|authorization|password|secret|cookie|session|llmVirtualKey|^token$|gui_token)", key)
             else _clean(item)
             for key, item in value.items()
         }
