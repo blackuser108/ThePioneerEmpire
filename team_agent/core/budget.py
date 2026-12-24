@@ -6,7 +6,7 @@ class QuotaExceeded(RuntimeError):
 
 
 class TokenBudget:
-    def __init__(self, limit=160_000, context_limit=64_000):
+    def __init__(self, limit=400_000, context_limit=64_000):
         if type(limit) is not int or limit <= 0:
             raise ValueError("token quota must be a positive integer")
         if type(context_limit) is not int or context_limit <= 0:
