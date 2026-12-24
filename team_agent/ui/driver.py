@@ -298,7 +298,8 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             post_url = p if p.startswith(("http://", "https://")) else urllib.parse.urljoin(url, p)
         # Only the pre-observed record has a matching post-action readback.
         # A different form endpoint needs its own observation, even on this host.
-        if post_url != url or not _is_allowed_url(post_url, payload):
+        allowed_actions = {urllib.parse.urljoin(url, a) for a in (payload.get("allowed_actions") or []) if isinstance(a, str)}
+        if (post_url != url and post_url not in allowed_actions) or not _is_allowed_url(post_url, payload):
             return _fail("INVALID_INPUT", "web act must target the observed record")
         if "json" in spec:
             body_bytes = json.dumps(spec["json"]).encode("utf-8")

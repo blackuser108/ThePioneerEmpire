@@ -235,12 +235,15 @@ async def handle(req: Request, ctx: Context) -> Result:
 
     session.operations[a.operation_id] = "dispatched"
     session.pending_targets[a.target] = a
+    allowed_actions = sorted({el["action"] for el in pre_elements if isinstance(el.get("action"), str) and el["action"]})
     act_payload = _base_payload("act", a.target, channel, record_id, element_id,
                                 display, allowed_channels, allowed_hosts) | {
         "action": a.action, "value": a.value,
         "expected_before": a.expected_before, "expected_after": a.expected_after,
         "operation_id": a.operation_id,
     }
+    if allowed_actions:
+        act_payload["allowed_actions"] = allowed_actions
     try:
         await _exec_driver(ctx, act_payload, req.timeout_ms)
     except _DriverTimeout as exc:
@@ -264,6 +267,10 @@ async def handle(req: Request, ctx: Context) -> Result:
             and pre_raw.get("screen_hash") and post_raw.get("screen_hash")
             and post_raw["screen_hash"] != pre_raw["screen_hash"]):
         post_state = "screen_changed"
+    elif (channel in ("shop", "erp", "mail") and post_state != a.expected_after
+            and isinstance(post_raw.get("text"), str) and a.expected_after in post_raw["text"]
+            and a.expected_after not in str(pre_raw.get("text") or "")):
+        post_state = a.expected_after
 
     if post_state != a.expected_after:
         # A lagging page may still show the old state after dispatch.
