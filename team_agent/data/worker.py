@@ -823,6 +823,8 @@ def _re_sub(pattern, repl, text):
 
 
 def _json_loads(text):
+    if isinstance(text, (dict, list)):
+        return text
     return json.loads(text)
 
 
@@ -953,11 +955,14 @@ def _run(args):
             raise DataError("INVALID_INPUT", "transform requires params.code (Python code string assigning result)")
         if operation in ("read", "") and len(args.inputs) == 1 and args.inputs[0].lower().endswith(".xlsx"):
             path = _path(args.inputs[0])
+            _track_source(path)
             archive, _, sheets = _xlsx(path)
             try:
                 return {"sheets": {name: {"rows": data[2][:_MAX_ROWS]} for name, data in sheets.items()}}
             finally:
                 archive.close()
+        if operation == "read" and len(args.inputs) == 1 and args.inputs[0].lower().endswith((".json", ".txt", ".log", ".md")):
+            return {"value": _transform_input(args.inputs[0])}
         if operation == "sum":
             items = params.get("items")
             if not isinstance(items, list) or any(type(value) not in (int, float) for value in items):

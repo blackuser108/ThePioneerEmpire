@@ -70,6 +70,8 @@ class Core:
                 "result": res.model_dump(mode="json"),
                 "elapsed_ms": int((monotonic() - started) * 1000),
             })
+        if isinstance(a, Act) and res.error and res.error.code in ("INVALID_INPUT", "STATE_CHANGED"):
+            self.operations.discard(a.operation_id)
         if res.error and res.error.code == "UNKNOWN_EFFECT":
             if self.pending is None:
                 self.pending = a

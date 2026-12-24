@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import math
 import json
+import os
 import shlex
 import time
 
@@ -140,13 +141,17 @@ class HarborAdapter:
             kwargs["tool_choice"] = tool_choice
         started = time.monotonic()
         create = self.model_connection.chat.completions.create
+        allowed_env = [m.strip() for m in os.environ.get("VNPTAI_MODELS", "").split(",") if m.strip()]
+        fallbacks = [m for m in allowed_env if m != self.model and m in MODELS]
+        fallbacks.sort(key=lambda m: 0 if m.endswith("/v-pro") else (1 if m.endswith("/v-swift") else 2))
         for attempt, delay in enumerate((3.0, 7.0, 14.0, 22.0, 32.0, 42.0, None)):
             left = self.remaining_ms()
             if left <= 0:
                 raise TimeoutError("task deadline exhausted")
-            kwargs["timeout"] = left / 1000
+            req_timeout = min(120.0, left / 1000)
+            kwargs["timeout"] = req_timeout
             try:
-                async with asyncio.timeout(left / 1000):
+                async with asyncio.timeout(req_timeout + 5.0):
                     response = await _await(create(**kwargs))
                 break
             except asyncio.CancelledError as exc:
@@ -164,9 +169,11 @@ class HarborAdapter:
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                 })
                 retryable = (name == "RateLimitError") or (
-                    attempt < 2 and name in {"APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
+                    attempt < 4 and name in {"APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
                 )
                 if retryable and delay is not None:
+                    if name == "RateLimitError" and attempt >= 2 and fallbacks:
+                        kwargs["model"] = fallbacks[(attempt - 2) % len(fallbacks)]
                     wait = delay
                     hdrs = getattr(getattr(exc, "response", None), "headers", None)
                     if name == "RateLimitError" and hdrs and hdrs.get("retry-after"):

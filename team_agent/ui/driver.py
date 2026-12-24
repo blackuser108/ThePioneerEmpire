@@ -373,7 +373,7 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             return _fail("INVALID_INPUT", "invalid web act JSON value")
         method = str(spec.get("method", "POST")).upper()
         if method not in ("POST", "PUT", "PATCH"):
-            return _fail("INVALID_INPUT", f"disallowed web act method {method}")
+            return _fail("INVALID_INPUT", f"disallowed web act method {method}; for GET forms/links use ui_observe with query params instead of ui_act")
         if spec.get("path"):
             p = str(spec["path"])
             if any(part.startswith(".") for part in urllib.parse.unquote(urllib.parse.urlsplit(p).path).split("/")):

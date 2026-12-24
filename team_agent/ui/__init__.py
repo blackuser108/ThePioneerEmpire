@@ -372,6 +372,8 @@ async def handle(req: Request, ctx: Context) -> Result:
     session.last_post_actions.pop(a.target, None)
     session.last_post_state.pop(a.target, None)
     res_data = {"state": post_state, "operation_id": a.operation_id, "verified": True}
+    if post_state == "screen_changed" and isinstance(post_raw.get("state"), str) and post_raw["state"].strip():
+        res_data["page_state"] = redact(post_raw["state"])[:200]
     if "api_response" in dispatch and dispatch["api_response"]:
         res_data["api_response"] = redact(str(dispatch["api_response"]))[:1500]
     if dispatch.get("readback") and str(post_raw.get("evidence", "")).startswith("web POST HTTP 200"):
