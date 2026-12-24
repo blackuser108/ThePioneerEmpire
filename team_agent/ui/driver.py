@@ -230,7 +230,11 @@ def _http_req(url: str, *, method: str = "GET", headers: dict | None = None,
         with exc:
             if (exc.code == 303 and method == "POST") or (exc.code in (301, 302, 303, 307) and method == "GET"):
                 return exc.code, exc.headers.get("Location", ""), b""
-            return exc.code, "", b""
+            try:
+                err_body = exc.read(1024)
+            except OSError:
+                err_body = b""
+            return exc.code, "", err_body
 
 
 def _web_url(payload: dict) -> str:
@@ -362,7 +366,7 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         post_headers["Content-Type"] = "application/x-www-form-urlencoded"
 
     try:
-        status, location, _ = _http_req(post_url, method=method, headers=post_headers, body=body_bytes, timeout=timeout)
+        status, location, resp_body = _http_req(post_url, method=method, headers=post_headers, body=body_bytes, timeout=timeout)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return _fail("UNKNOWN_EFFECT", f"web act transport error: {type(exc).__name__}", dispatched=True)
     if status == 303 and method == "POST" and location:
@@ -388,7 +392,10 @@ def _handle_web(payload: dict, timeout: float) -> dict:
     if status in (409, 412):
         return _fail("STATE_CHANGED", f"web act conflict HTTP {status}", dispatched=False)
     if status >= 400:
-        return _fail("VERIFY_FAILED", f"web act rejected HTTP {status}", dispatched=False)
+        detail = re.sub(r"<[^>]+>", " ", resp_body.decode("utf-8", errors="replace"))
+        detail = " ".join(detail.split())[:260]
+        msg = f"web act rejected HTTP {status}: {detail}" if detail else f"web act rejected HTTP {status}"
+        return _fail("VERIFY_FAILED", msg, dispatched=False)
     return {"ok": True, "evidence": f"web {method} HTTP {status}"}
 
 
