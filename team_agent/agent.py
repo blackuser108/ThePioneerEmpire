@@ -200,7 +200,7 @@ class TeamAgent(BaseAgent):
         allowed = [item.strip() for item in os.environ.get("VNPTAI_MODELS", "").split(",") if item.strip()]
         if not allowed:
             raise RuntimeError("VNPTAI_MODELS is required; use only models supplied by the kit")
-        configured = getattr(self._connection(), "model_id", None) or self.model_name or allowed[0]
+        configured = os.environ.get("TEAM_MODEL", "").strip() or getattr(self._connection(), "model_id", None) or self.model_name or allowed[0]
         if isinstance(configured, str) and configured.startswith("openai/"):
             configured = configured[len("openai/"):]
         if configured not in allowed:
