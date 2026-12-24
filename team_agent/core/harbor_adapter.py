@@ -169,11 +169,11 @@ class HarborAdapter:
         allowed_env = [m.strip() for m in os.environ.get("VNPTAI_MODELS", "").split(",") if m.strip()]
         fallbacks = [m for m in allowed_env if m != self.model and m in MODELS]
         fallbacks.sort(key=lambda m: 0 if m.endswith("/v-pro") else (1 if m.endswith("/v-flash") else 2))
-        for attempt, delay in enumerate((3.0, 7.0, 14.0, 22.0, 32.0, 42.0, None)):
+        for attempt, delay in enumerate((2.0, 6.0, 12.0, 20.0, 30.0, 40.0, None)):
             left = self.remaining_ms()
             if left <= 0:
                 raise TimeoutError("task deadline exhausted")
-            req_timeout = min(70.0 if attempt == 0 else 85.0, left / 1000)
+            req_timeout = min(45.0 if attempt == 0 else 55.0, left / 1000)
             kwargs["timeout"] = req_timeout
             if str(kwargs.get("model", "")).endswith("/v-pro"):
                 kwargs["reasoning_effort"] = "low"
@@ -201,7 +201,9 @@ class HarborAdapter:
                     attempt < 4 and name in {"APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
                 )
                 if retryable and delay is not None:
-                    if name in ("RateLimitError", "APITimeoutError") and attempt >= 1 and fallbacks:
+                    if name == "APITimeoutError" and fallbacks:
+                        kwargs["model"] = fallbacks[attempt % len(fallbacks)]
+                    elif name == "RateLimitError" and attempt >= 1 and fallbacks:
                         kwargs["model"] = fallbacks[(attempt - 1) % len(fallbacks)]
                     wait = delay
                     hdrs = getattr(getattr(exc, "response", None), "headers", None)

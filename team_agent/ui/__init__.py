@@ -317,6 +317,7 @@ async def handle(req: Request, ctx: Context) -> Result:
     except _DriverError as exc:
         if exc.payload.get("dispatched") is False:
             session.pending_targets.pop(a.target, None)
+            session.operations.pop(a.operation_id, None)
             if reply_id:
                 session.replied.discard(reply_id)
             return _fail(req.call_id, exc.code, str(exc), retryable=False)
@@ -349,6 +350,7 @@ async def handle(req: Request, ctx: Context) -> Result:
             post_state = "screen_changed"
         else:
             session.pending_targets.pop(a.target, None)
+            session.operations.pop(a.operation_id, None)
             return _fail(
                 req.call_id, "VERIFY_FAILED",
                 f"screen unchanged after GUI {a.action} (still {post_state!r}); verify coordinates/focus or take a fresh screenshot",
