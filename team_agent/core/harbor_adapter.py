@@ -173,7 +173,7 @@ class HarborAdapter:
             left = self.remaining_ms()
             if left <= 0:
                 raise TimeoutError("task deadline exhausted")
-            req_timeout = min(75.0, left / 1000)
+            req_timeout = min(32.0, left / 1000)
             kwargs["timeout"] = req_timeout
             if str(kwargs.get("model", "")).endswith("/v-pro"):
                 kwargs["reasoning_effort"] = "low"

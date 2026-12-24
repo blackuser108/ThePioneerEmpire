@@ -245,7 +245,13 @@ async def handle(req: Request, ctx: Context) -> Result:
              or a.expected_before.startswith(pre_state + " | ")
              or (pre_text.startswith(pre_state + " | ") and len(a.expected_before) >= 6 and a.expected_before in pre_text))
     )
-    if pre_state != a.expected_before and not (last_post_st and a.expected_before == last_post_st) and not web_text_match:
+    gui_window_match = (
+        channel in ("gui.local", "xvfb")
+        and "|screen:" in pre_state
+        and "|screen:" in a.expected_before
+        and pre_state.partition("|screen:")[0] == a.expected_before.partition("|screen:")[0]
+    )
+    if pre_state != a.expected_before and not (last_post_st and a.expected_before == last_post_st) and not web_text_match and not gui_window_match:
         return _fail(req.call_id, "STATE_CHANGED", f"expected {a.expected_before!r}, observed {pre_state!r}", retryable=False)
     if element_id and pre_elements:
         matches = [el for el in pre_elements if el["id"] == element_id]
