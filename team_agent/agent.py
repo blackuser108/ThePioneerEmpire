@@ -321,7 +321,7 @@ class TeamAgent(BaseAgent):
                     if tool is None or external_name not in {item["function"]["name"] for item in tools}:
                         raise ValueError(f"unsupported tool: {external_name}")
                     state.profile.guard(tool, args)
-                    if tool == "ui.act" and args.get("target") not in state.observed:
+                    if tool == "ui.act" and args.get("target") not in state.observed and str(args.get("target") or "").partition("#")[0] not in state.observed:
                         raise ValueError("observe this target first")
                     if tool in ("ui.act", "data.write") and adapter.remaining_ms() < 60000:
                         raise ValueError("readback only near deadline")
