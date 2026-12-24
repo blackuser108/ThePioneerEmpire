@@ -5,7 +5,8 @@ from ..ui.validation import parse_target
 
 _OUTPUT = re.compile(r"/app/output/[\w./-]+\.(?:json|csv|xlsx|txt|png|pdf|jpg|jpeg|docx)\b", re.I)
 _HOST = re.compile(r"\b(shop|mail|erp|gui)\.local\b", re.I)
-_COPY_DIR = re.compile(r"(/app/output/(?:[\w-]+/)+)<[^/<>]+>")
+_COPY_DIR = re.compile(r"(/app/output/(?:[\w-]+/)+)<[^/<>]+>(?!\s*/)")
+_OUT_DIR = re.compile(r"(/app/output/(?:[\w-]+/)+)")
 
 
 def _safe_path(path):
@@ -20,6 +21,7 @@ class TaskProfile:
     outputs: frozenset[str]
     forbid_files: bool
     copy_dirs: frozenset[str] = frozenset()
+    output_dirs: frozenset[str] = frozenset()
     mutations: frozenset[str] = frozenset()
 
     @classmethod
@@ -29,13 +31,21 @@ class TaskProfile:
         if ":99" in text:
             channels.add("xvfb")
         outputs = frozenset(_OUTPUT.findall(instruction))
-        dirs = frozenset(_COPY_DIR.findall(instruction))
-        forbid = bool(channels and not outputs and not dirs and "/app/output/" in text
+        raw_copy = {m.group(1) for m in _COPY_DIR.finditer(instruction)
+                    if "tương đối" not in m.group(0).lower() and "..." not in m.group(0)}
+        all_dirs = set(_OUT_DIR.findall(instruction))
+        # Exclude parent dirs of explicit single-file outputs unless the dir itself is referenced with a trailing slash
+        explicit_parents = {o.rpartition("/")[0] + "/" for o in outputs}
+        out_dirs = {d for d in all_dirs if d not in raw_copy and (d not in explicit_parents or (d + "`") in instruction or (d + " ") in instruction or (d + "<") in instruction or (d + ")") in instruction)}
+        dirs = frozenset(raw_copy)
+        forbid = bool(channels and not outputs and not dirs and not out_dirs and "/app/output/" in text
                       and re.search(r"không (?:cần |được )?(?:ghi|tạo|nộp|xuất)|do not (?:write|create)", text))
         mutations = channels & {"erp", "xvfb", "gui.local"}
         if "mail" in channels and re.search(r"trả lời|gửi thư|reply|send email", text):
             mutations.add("mail")
-        return cls(frozenset(channels), outputs, forbid, dirs, frozenset(mutations))
+        if "shop" in channels and re.search(r"cập nhật|đổi giá|lập phiếu|điều chỉnh|nhập kho|đóng đơn|duyệt|từ chối|hủy đơn", text):
+            mutations.add("shop")
+        return cls(frozenset(channels), outputs, forbid, dirs, frozenset(out_dirs), frozenset(mutations))
 
     def guard(self, tool, args):
         if tool == "data.write":
@@ -47,7 +57,9 @@ class TaskProfile:
                 if (args.get("content") != {"operation": "copy"} or not _safe_path(source)
                         or source.startswith("/app/output/")):
                     raise ValueError("expected a copy from a task input")
-            elif (self.outputs or self.copy_dirs) and path not in self.outputs:
+            elif any(path.startswith(d) for d in self.output_dirs):
+                pass
+            elif (self.outputs or self.copy_dirs or self.output_dirs) and path not in self.outputs:
                 raise ValueError("outside instructed outputs")
         target = args.get("target") if tool.startswith("ui.") else None
         artifact = args.get("artifact")
@@ -74,6 +86,8 @@ class RunState:
     def tools(self, definitions):
         def enabled(name):
             if name.startswith("ui_") and not self.profile.channels:
+                return False
+            if name == "ui_screenshot" and not (self.profile.channels & {"gui.local", "xvfb"}):
                 return False
             if name == "ui_act":
                 return bool(self.observed)
@@ -108,19 +122,44 @@ class RunState:
         observed = {parse_target(t)[0] for t in self.observed}
         acted = {parse_target(t[3:])[0] for t in self.actions & self.verified}
         copied_dirs = {t.rpartition("/")[0] + "/" for t in self.copied & self.verified}
+        out_dirs_ok = all(any(w.startswith(d) for w in self.written) for d in self.profile.output_dirs)
         return bool(needed and needed <= self.verified and self.profile.outputs <= self.written
                     and self.profile.channels <= observed and self.profile.mutations <= acted
-                    and self.profile.copy_dirs <= copied_dirs
+                    and self.profile.copy_dirs <= copied_dirs and out_dirs_ok
                     and (not self.profile.forbid_files or any(k.startswith("ui:") for k in self.written)))
 
     def compact(self, messages):
-        # Keep only complete assistant/tool exchanges. Never retain an old screenshot.
-        if len(messages) < 13:
+        # Preserve early PDF/document/data facts; shrink stale large tool outputs first,
+        # and only drop oldest turns when total size actually nears context budget.
+        import json as _json
+        if len(messages) <= 8:
             return messages
-        index = len(messages) - 10
-        while index < len(messages) and messages[index]["role"] != "assistant":
+        trimmed = list(messages)
+        recent_cutoff = max(2, len(trimmed) - 4)
+        for i in range(2, recent_cutoff):
+            m = trimmed[i]
+            if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 1500:
+                try:
+                    obj = _json.loads(m["content"])
+                    data = obj.get("data") if isinstance(obj, dict) else None
+                    if isinstance(data, dict) and "elements" in data:
+                        keep_text = 3500 if str(data.get("state", "")).startswith("script:") else 500
+                        compact_data = {
+                            "state": data.get("state"),
+                            "elements": (data.get("elements") or [])[:8],
+                            "text": (data.get("text") or "")[:keep_text] + "...[truncated older ui.observe]",
+                        }
+                        obj = dict(obj, data=compact_data)
+                        trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+                except Exception:
+                    pass
+        est_tokens = sum(len(_json.dumps(m, ensure_ascii=False).encode("utf-8")) for m in trimmed) // 3
+        if est_tokens < 28_000 and len(trimmed) < 56:
+            return trimmed
+        index = max(2, len(trimmed) - 24)
+        while index < len(trimmed) and trimmed[index]["role"] != "assistant":
             index += 1
-        if index == len(messages):
-            return messages
+        if index == len(trimmed):
+            return trimmed
         note = f"Written {sorted(self.written)}. Verified {sorted(self.verified)}. Outstanding {sorted((self.written | self.profile.outputs) - self.verified)}. Re-observe missing evidence."
-        return messages[:2] + [{"role": "user", "content": note}] + messages[index:]
+        return trimmed[:2] + [{"role": "user", "content": note}] + trimmed[index:]

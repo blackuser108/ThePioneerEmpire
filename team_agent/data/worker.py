@@ -476,6 +476,8 @@ def _run_sql(inputs, params):
 
 
 def _run_linux(operation, inputs, params):
+    if not inputs and isinstance(params.get("path"), str) and params["path"].strip():
+        inputs = [params["path"].strip()]
     if len(inputs) != 1:
         raise DataError("INVALID_INPUT", "Linux operations require exactly one /app path")
     raw = inputs[0]
@@ -585,9 +587,78 @@ def _run_linux(operation, inputs, params):
     raise DataError("INVALID_INPUT", "Linux operation is not in the read-only allowlist")
 
 
+def _read_docx_text(path):
+    with zipfile.ZipFile(path) as zf:
+        if "word/document.xml" not in zf.namelist():
+            return ""
+        root = ET.fromstring(zf.read("word/document.xml"))
+        paras = []
+        for p in root.iter():
+            if p.tag.endswith("}p"):
+                txt = "".join(t.text or "" for t in p.iter() if t.tag.endswith("}t"))
+                if txt.strip():
+                    paras.append(txt)
+        return "\n".join(paras)
+
+
+def _read_pdf_text(path):
+    try:
+        import pypdfium2 as pdfium
+        doc = pdfium.PdfDocument(str(path))
+        try:
+            out = []
+            for i in range(len(doc)):
+                tp = doc[i].get_textpage()
+                out.append(tp.get_text_range() or "")
+            txt = "\n".join(out).strip()
+            if txt:
+                return txt
+        finally:
+            doc.close()
+    except Exception:
+        pass
+    try:
+        import fitz
+        with fitz.open(str(path)) as doc:
+            txt = "\n".join((pg.get_text("text") or "") for pg in doc).strip()
+            if txt:
+                return txt
+    except Exception:
+        pass
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(str(path))
+        txt = "\n".join((pg.extract_text() or "") for pg in reader.pages).strip()
+        if txt:
+            return txt
+    except Exception:
+        pass
+    try:
+        import subprocess as _sp
+        r = _sp.run(["pdftotext", str(path), "-"], capture_output=True, text=True, timeout=5)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    except Exception:
+        pass
+    return ""
+
+
 def _transform_input(raw):
     path = _path(raw)
+    low = path.name.lower()
     suffix = path.suffix.lower()
+    if low.endswith((".tar.gz", ".tgz", ".tar")):
+        return _run_linux("tar_list", [str(path)], {})
+    if suffix == ".gz":
+        with gzip.open(path, "rb") as stream:
+            data = stream.read(_MAX_FILE + 1)
+        if len(data) > _MAX_FILE:
+            raise DataError("INVALID_INPUT", "gzip file exceeds limit")
+        return data.decode("utf-8", errors="replace")
+    if suffix == ".docx":
+        return _read_docx_text(path)
+    if suffix == ".pdf":
+        return _read_pdf_text(path)
     if suffix == ".csv":
         try:
             header, rows = _csv(path)
@@ -608,6 +679,33 @@ def _transform_input(raw):
         return {"encoding": "latin-1", "raw_text": _read_bytes(path).decode("latin-1")}
 
 
+def _list_files_ro(dir_path):
+    res = _run_linux("list", [dir_path], {"recursive": True})
+    return [e["name"] for e in res["entries"] if not e.get("directory")]
+
+
+def _sha256_ro(file_path):
+    return _run_linux("sha256", [file_path], {})["sha256"]
+
+
+def _tar_list_ro(tar_path):
+    return _run_linux("tar_list", [tar_path], {})["entries"]
+
+
+def _tar_read_ro(tar_path, member):
+    p = _path(tar_path)
+    with tarfile.open(p, "r:*") as tf:
+        for info in tf.getmembers():
+            norm = info.name.lstrip("./") if info.name.startswith("./") else info.name
+            if norm == member.lstrip("./") and info.isfile():
+                f = tf.extractfile(info)
+                data = f.read(_MAX_FILE + 1) if f else b""
+                if len(data) > _MAX_FILE:
+                    raise DataError("INVALID_INPUT", "tar member exceeds size limit")
+                return data.decode("utf-8", errors="replace")
+    raise DataError("INVALID_INPUT", f"tar member not found: {member}")
+
+
 _NODES = (
     ast.Module, ast.Assign, ast.Expr, ast.AugAssign, ast.For, ast.If, ast.IfExp,
     ast.Break, ast.Continue, ast.ListComp, ast.DictComp, ast.SetComp, ast.GeneratorExp,
@@ -618,12 +716,18 @@ _NODES = (
     ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.Is, ast.IsNot, ast.Call, ast.keyword,
     ast.Attribute, ast.JoinedStr, ast.FormattedValue, ast.Lambda, ast.arguments, ast.arg,
     ast.FunctionDef, ast.Return, ast.Pow, ast.Import, ast.ImportFrom, ast.alias,
+    ast.While, ast.Try, ast.ExceptHandler, ast.Pass, ast.Raise, ast.Delete, ast.Del, ast.Starred, ast.BitOr, ast.BitAnd, ast.BitXor, ast.With, ast.withitem,
 )
 _METHODS = set("""
     strip lstrip rstrip lower upper casefold title isdigit isalpha startswith endswith
     split rsplit splitlines replace join find index count partition rpartition zfill
     get keys items values setdefault update append extend sort copy pop add discard
     union intersection difference
+    year month day hour minute second weekday isoweekday isoformat strftime strptime
+    date timedelta days total_seconds group groups groupdict start end span
+    search match fullmatch findall sub finditer compile normalize
+    isalnum isspace isnumeric islower isupper capitalize swapcase rfind
+    insert remove reverse clear value
 """.split())
 class _TableParser(HTMLParser):
     def __init__(self):
@@ -721,27 +825,41 @@ _BUILTINS.update({
     "ceil": math.ceil,
     "weekday": _weekday,
     "print": (lambda *a, **k: None),
+    "type": type,
+    "ValueError": ValueError,
+    "TypeError": TypeError,
+    "KeyError": KeyError,
+    "IndexError": IndexError,
+    "ZeroDivisionError": ZeroDivisionError,
+    "Exception": Exception,
     "re_findall": _re_findall,
     "re_sub": _re_sub,
+    "re_search": (lambda pat, txt: re.search(pat, txt)),
+    "re_match": (lambda pat, txt: re.match(pat, txt)),
     "json_loads": _json_loads,
     "html_tables": _html_tables,
     "web_get": _web_get,
+    "list_files": _list_files_ro,
+    "read_file": _transform_input,
+    "sha256_file": _sha256_ro,
+    "tar_list": _tar_list_ro,
+    "tar_read": _tar_read_ro,
 })
 
 
 def _transform(inputs, params):
     # Only data and pure helpers are exposed. The process lives in the task container.
     code = params.get("code")
-    if not isinstance(code, str) or not code.strip() or len(code) > 16000 or len(inputs) > 64:
+    if not isinstance(code, str) or not code.strip() or len(code) > 16000 or len(inputs) > 256:
         raise DataError("INVALID_INPUT", "transform requires code <=16000 characters and <=64 files")
     if sys.platform.startswith("linux"):
         import resource
-        for key, limit in ((resource.RLIMIT_CPU, 10), (resource.RLIMIT_AS, 512 * 1024 * 1024)):
+        for key, limit in ((resource.RLIMIT_CPU, 25), (resource.RLIMIT_AS, 1024 * 1024 * 1024)):
             soft, hard = resource.getrlimit(key)
             if soft == resource.RLIM_INFINITY or soft > limit:
                 resource.setrlimit(key, (limit, hard))
     try:
-        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal"})
+        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal", "csv", "unicodedata", "string", "functools", "copy", "gzip", "io"})
         tree = ast.parse(code)
         defined_funcs = set()
         imported_names = set()
@@ -789,7 +907,7 @@ def _transform(inputs, params):
         if "result" not in scope:
             raise DataError("INVALID_INPUT", "assign a JSON value to result")
         raw = json.dumps(scope["result"], allow_nan=False, ensure_ascii=False)
-        if len(raw.encode("utf-8")) > 32 * 1024:
+        if len(raw.encode("utf-8")) > 64 * 1024:
             raise DataError("INVALID_INPUT", "result exceeds 32 KiB; parse with html_tables/re_findall and aggregate or slice inside code before assigning result")
         return {"value": json.loads(raw)}
     except (ArithmeticError, AttributeError, LookupError, NameError, RecursionError,
@@ -800,9 +918,23 @@ def _transform(inputs, params):
 def _run(args):
     params = args.params
     if args.engine == "python":
-        operation = params.get("operation", "sum" if "items" in params else "")
-        if operation == "transform":
+        if not params.get("code"):
+            if isinstance(params.get("script"), str) and params["script"].strip():
+                params = dict(params, code=params["script"], operation="transform")
+            elif isinstance(args.task, str) and ("=" in args.task or "\n" in args.task):
+                params = dict(params, code=args.task, operation="transform")
+        operation = params.get("operation", "transform" if "code" in params else ("sum" if "items" in params else ""))
+        if operation == "transform" or "code" in params:
             return _transform(args.inputs, params)
+        if args.task == "transform":
+            raise DataError("INVALID_INPUT", "transform requires params.code (Python code string assigning result)")
+        if operation in ("read", "") and len(args.inputs) == 1 and args.inputs[0].lower().endswith(".xlsx"):
+            path = _path(args.inputs[0])
+            archive, _, sheets = _xlsx(path)
+            try:
+                return {"sheets": {name: {"rows": data[2][:_MAX_ROWS]} for name, data in sheets.items()}}
+            finally:
+                archive.close()
         if operation == "sum":
             items = params.get("items")
             if not isinstance(items, list) or any(type(value) not in (int, float) for value in items):
@@ -830,6 +962,120 @@ def _run(args):
     raise DataError("INVALID_INPUT", "unsupported engine")
 
 
+
+def _col_letter(idx):
+    out = ""
+    n = idx
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def _create_xlsx(target, content):
+    from xml.sax.saxutils import escape as _xesc
+    if not isinstance(content, dict):
+        raise DataError("INVALID_INPUT", "new XLSX content must be an object with sheets or header/rows")
+    sheets_spec = []
+    if isinstance(content.get("sheets"), list):
+        for i, sh in enumerate(content["sheets"], 1):
+            if not isinstance(sh, dict) or not isinstance(sh.get("rows"), list):
+                raise DataError("INVALID_INPUT", "each sheet needs name and rows")
+            sname = str(sh.get("name") or f"Sheet{i}")[:31]
+            rows = sh["rows"]
+            if isinstance(sh.get("header"), list):
+                rows = [sh["header"]] + rows
+            sheets_spec.append((sname, rows))
+    elif isinstance(content.get("sheets"), dict):
+        for sname, rows in content["sheets"].items():
+            if not isinstance(rows, list):
+                raise DataError("INVALID_INPUT", "sheet rows must be a list")
+            sheets_spec.append((str(sname)[:31], rows))
+    elif isinstance(content.get("rows"), list):
+        rows = content["rows"]
+        if isinstance(content.get("header"), list):
+            rows = [content["header"]] + rows
+        sname = str(content.get("sheet") or content.get("name") or "Sheet1")[:31]
+        sheets_spec.append((sname, rows))
+    else:
+        raise DataError("INVALID_INPUT", "XLSX write requires a source workbook or sheets/rows content")
+    if not sheets_spec:
+        raise DataError("INVALID_INPUT", "XLSX requires at least one sheet")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        ct_overrides = [
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        ]
+        wb_sheets = []
+        wb_rels = []
+        for idx, (sname, rows) in enumerate(sheets_spec, 1):
+            ct_overrides.append(
+                f'<Override PartName="/xl/worksheets/sheet{idx}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            )
+            wb_sheets.append(f'<sheet name="{_xesc(sname)}" sheetId="{idx}" r:id="rId{idx}"/>')
+            wb_rels.append(
+                f'<Relationship Id="rId{idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{idx}.xml"/>'
+            )
+            row_xmls = []
+            for r_i, row in enumerate(rows, 1):
+                if not isinstance(row, (list, tuple)):
+                    raise DataError("INVALID_INPUT", "each XLSX row must be a list")
+                c_xmls = []
+                for c_i, val in enumerate(row, 1):
+                    if val is None or val == "":
+                        continue
+                    addr = f"{_col_letter(c_i)}{r_i}"
+                    if isinstance(val, bool):
+                        c_xmls.append(f'<c r="{addr}" t="b"><v>{1 if val else 0}</v></c>')
+                    elif isinstance(val, (int, float)):
+                        if isinstance(val, float) and not math.isfinite(val):
+                            raise DataError("INVALID_INPUT", "non-finite number in XLSX")
+                        c_xmls.append(f'<c r="{addr}"><v>{val}</v></c>')
+                    else:
+                        sval = str(val)
+                        if sval.startswith("="):
+                            c_xmls.append(f'<c r="{addr}"><f>{_xesc(sval[1:])}</f></c>')
+                        else:
+                            c_xmls.append(f'<c r="{addr}" t="inlineStr"><is><t>{_xesc(sval)}</t></is></c>')
+                row_xmls.append(f'<row r="{r_i}">{"".join(c_xmls)}</row>')
+            ws_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(row_xmls)}</sheetData></worksheet>'
+            )
+            zf.writestr(f"xl/worksheets/sheet{idx}.xml", ws_xml.encode("utf-8"))
+        zf.writestr(
+            "[Content_Types].xml",
+            ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+             '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+             '<Default Extension="xml" ContentType="application/xml"/>'
+             + "".join(ct_overrides) + "</Types>").encode("utf-8"),
+        )
+        zf.writestr(
+            "_rels/.rels",
+            ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+             '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+             '</Relationships>').encode("utf-8"),
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+             'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+             f'<sheets>{"".join(wb_sheets)}</sheets></workbook>').encode("utf-8"),
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+             '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+             + "".join(wb_rels) + "</Relationships>").encode("utf-8"),
+        )
+    _write_atomic(target, buf.getvalue())
+    return {sname: len(rows) for sname, rows in sheets_spec}
+
 def _handle_local(req):
     args = req.args
     mutated = False
@@ -841,7 +1087,85 @@ def _handle_local(req):
             evidence = [f"Inspected {path.name}; sample rows={len(data['sample'])}"]
         elif args.tool == "data.write":
             target = _path(args.path, output=True, exists=False)
-            if args.source is not None and args.content == {"operation": "copy"}:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(args.content, dict) and args.content.get("operation") == "copy_batch":
+                items = args.content.get("items")
+                if not isinstance(items, list) or not items or len(items) > 200:
+                    raise DataError("INVALID_INPUT", "copy_batch requires 1..200 items")
+                written_paths = []
+                for it in items:
+                    if not isinstance(it, dict) or not isinstance(it.get("source"), str) or not isinstance(it.get("path"), str):
+                        raise DataError("INVALID_INPUT", "each copy_batch item needs source and path")
+                    src_p = _path(it["source"])
+                    dst_p = _path(it["path"], output=True, exists=False)
+                    dst_p.parent.mkdir(parents=True, exist_ok=True)
+                    payload = _read_bytes(src_p)
+                    _write_atomic(dst_p, payload)
+                    mutated = True
+                    if _read_bytes(dst_p) != payload:
+                        raise DataError("VERIFY_FAILED", f"copy_batch readback mismatch: {dst_p}")
+                    written_paths.append(str(dst_p))
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"path": str(target), "count": len(written_paths), "verified": True},
+                              evidence=[f"Copied {len(written_paths)} files"], error=None)
+            if isinstance(args.content, dict) and args.content.get("operation") == "tar_extract_batch":
+                items = args.content.get("items")
+                if not isinstance(items, list) or not items or len(items) > 200:
+                    raise DataError("INVALID_INPUT", "tar_extract_batch requires 1..200 items")
+                by_arc = {}
+                for it in items:
+                    if not isinstance(it, dict) or not all(isinstance(it.get(k), str) for k in ("source", "member", "path")):
+                        raise DataError("INVALID_INPUT", "each tar_extract_batch item needs source, member, path")
+                    by_arc.setdefault(it["source"], []).append((it["member"].lstrip("./"), it["path"]))
+                written_paths = []
+                for arc_raw, pairs in by_arc.items():
+                    arc_p = _path(arc_raw)
+                    want = {m: p for m, p in pairs}
+                    found = set()
+                    with tarfile.open(arc_p, "r:*") as tf:
+                        for info in tf.getmembers():
+                            norm = info.name.lstrip("./") if info.name.startswith("./") else info.name
+                            if norm in want and info.isfile():
+                                f = tf.extractfile(info)
+                                payload = f.read(_MAX_FILE + 1) if f else b""
+                                if len(payload) > _MAX_FILE:
+                                    raise DataError("INVALID_INPUT", f"tar member exceeds size limit: {norm}")
+                                dst_p = _path(want[norm], output=True, exists=False)
+                                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                                _write_atomic(dst_p, payload)
+                                mutated = True
+                                if _read_bytes(dst_p) != payload:
+                                    raise DataError("VERIFY_FAILED", f"tar_extract_batch readback mismatch: {dst_p}")
+                                written_paths.append(str(dst_p))
+                                found.add(norm)
+                    missing = sorted(set(want) - found)
+                    if missing:
+                        raise DataError("INVALID_INPUT", f"tar members not found in {arc_raw}: {missing[:5]}")
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"path": str(target), "count": len(written_paths), "verified": True},
+                              evidence=[f"Extracted {len(written_paths)} files"], error=None)
+            if isinstance(args.content, dict) and args.content.get("operation") == "tar_extract":
+                if not args.source or not isinstance(args.content.get("member"), str):
+                    raise DataError("INVALID_INPUT", "tar_extract requires source archive and content.member")
+                source = _path(args.source)
+                member = args.content["member"].lstrip("./")
+                payload = None
+                with tarfile.open(source, "r:*") as tf:
+                    for info in tf.getmembers():
+                        norm = info.name.lstrip("./") if info.name.startswith("./") else info.name
+                        if norm == member and info.isfile():
+                            f = tf.extractfile(info)
+                            payload = f.read(_MAX_FILE + 1) if f else b""
+                            break
+                if payload is None:
+                    raise DataError("INVALID_INPUT", f"tar member not found: {member}")
+                if len(payload) > _MAX_FILE:
+                    raise DataError("INVALID_INPUT", "tar member exceeds size limit")
+                _write_atomic(target, payload)
+                mutated = True
+                if _read_bytes(target) != payload:
+                    raise DataError("VERIFY_FAILED", "tar_extract readback mismatch")
+            elif args.source is not None and args.content == {"operation": "copy"}:
                 source = _path(args.source)
                 if source == target:
                     raise DataError("INVALID_INPUT", "source and output must differ")
@@ -871,9 +1195,19 @@ def _handle_local(req):
                     raise DataError("VERIFY_FAILED", "JSON readback did not match written content")
             elif args.path.lower().endswith(".xlsx"):
                 if args.source is None:
-                    raise DataError("INVALID_INPUT", "XLSX write requires a source workbook")
+                    expected_counts = _create_xlsx(target, args.content)
+                    mutated = True
+                    archive, _, sheets = _xlsx(target)
+                    try:
+                        if set(sheets.keys()) != set(expected_counts.keys()):
+                            raise DataError("VERIFY_FAILED", "XLSX readback sheets did not match")
+                    finally:
+                        archive.close()
+                    return Result(version=req.version, call_id=req.call_id, success=True,
+                                  data={"path": str(target), "verified": True},
+                                  evidence=[f"Created and verified {target}"], error=None)
                 source = _path(args.source)
-                if source == target:
+                if source == target and not str(target).startswith("/app/output/"):
                     raise DataError("INVALID_INPUT", "XLSX source and output must differ")
                 expected = _edit_xlsx(source, target, args.content)
                 mutated = True
@@ -893,7 +1227,7 @@ def _handle_local(req):
                         raise DataError("VERIFY_FAILED", "XLSX readback did not match requested cells")
                 finally:
                     archive.close()
-            elif target.suffix.lower() in {".txt", ".yaml", ".yml", ".ini", ".conf", ".toml", ".cfg", ".md", ".xml"}:
+            elif target.suffix.lower() in {".txt", ".yaml", ".yml", ".ini", ".conf", ".toml", ".cfg", ".md", ".xml", ".env", ".service", ".jobs", ".sh", ".log", ".properties", ".sql", ".html", ".htm"}:
                 if not isinstance(args.content, str) or args.source is not None:
                     raise DataError("INVALID_INPUT", "text writes require a string without source")
                 payload = args.content.encode("utf-8")

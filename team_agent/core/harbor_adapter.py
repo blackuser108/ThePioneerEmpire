@@ -1,3 +1,4 @@
+import random
 """Narrow Harbor environment and OpenAI-compatible gateway adapter."""
 import asyncio
 import base64
@@ -139,7 +140,7 @@ class HarborAdapter:
             kwargs["tool_choice"] = tool_choice
         started = time.monotonic()
         create = self.model_connection.chat.completions.create
-        for attempt, delay in enumerate((3.0, 7.0, 15.0, 25.0, 30.0, None)):
+        for attempt, delay in enumerate((1.5, 3.5, 7.0, 12.0, 20.0, 25.0, None)):
             left = self.remaining_ms()
             if left <= 0:
                 raise TimeoutError("task deadline exhausted")
@@ -173,6 +174,7 @@ class HarborAdapter:
                             wait = max(1.0, min(float(hdrs["retry-after"]), 35.0))
                         except ValueError:
                             pass
+                    wait = max(0.5, wait * random.uniform(0.6, 1.4))
                     if self.remaining_ms() > int((wait + 15) * 1000):
                         await asyncio.sleep(wait)
                         continue

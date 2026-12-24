@@ -231,7 +231,7 @@ def _http_req(url: str, *, method: str = "GET", headers: dict | None = None,
             if (exc.code == 303 and method == "POST") or (exc.code in (301, 302, 303, 307) and method == "GET"):
                 return exc.code, exc.headers.get("Location", ""), b""
             try:
-                err_body = exc.read(1024)
+                err_body = exc.read(8192)
             except OSError:
                 err_body = b""
             return exc.code, "", err_body
@@ -308,17 +308,47 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             except ValueError:
                 pass
         if "javascript" in ctype.lower() or obs_url.lower().endswith(".js"):
+            # Extract all API paths and fetch/method/body snippets from the ENTIRE script so
+            # endpoints past byte 12000 are never hidden by truncation.
+            lines = text.splitlines()
+            api_paths = sorted(set(re.findall(r"(/api/[A-Za-z0-9_./{}$-]+)", text)))
+            mut_snippets, get_snippets = [], []
+            seen_mut, seen_get = set(), set()
+            for idx, ln in enumerate(lines):
+                if re.search(r"(method\s*:|\bPOST\b|\bPUT\b|\bPATCH\b|\bDELETE\b|JSON\.stringify|api\([^;]{0,160}/api/[^;]{0,160},)", ln):
+                    for j in range(max(0, idx - 1), min(len(lines), idx + 4)):
+                        if j not in seen_mut:
+                            s = lines[j].strip()
+                            if j != idx and s.startswith(("h(", "fields([", "back(", "heading(", "return frame(")):
+                                continue
+                            seen_mut.add(j)
+                            mut_snippets.append(f"{j+1}: {s[:160]}")
+            for idx, ln in enumerate(lines):
+                if "/api/" in ln and idx not in seen_mut:
+                    if idx not in seen_get:
+                        seen_get.add(idx)
+                        get_snippets.append(f"{idx+1}: {lines[idx][:160]}")
+            parts = ["API_PATHS: " + json.dumps(api_paths, ensure_ascii=False)]
+            if mut_snippets:
+                parts.append("MUTATIONS (POST/PUT/PATCH/DELETE):\n" + "\n".join(mut_snippets[:260]))
+            summary = "\n".join(parts)
+            if len(summary) < 9500 and get_snippets:
+                summary += "\nOTHER_API_LINES:\n" + "\n".join(get_snippets[:40])
+            if len(text) <= 9000:
+                out_text = summary + "\n--- FULL SCRIPT ---\n" + text
+            else:
+                out_text = summary[:11800]
             return {
                 "state": f"script:{payload['record_id']}",
                 "elements": [],
-                "text": text[:12000],
+                "text": out_text[:12000],
                 "record_id": payload["record_id"],
-                "evidence": f"web script observe HTTP {status}",
+                "evidence": f"web script observe HTTP {status} ({len(text)} bytes)",
             }
         parser = _DomParser()
         parser.feed(text)
         state = parser.state or parser.title or (" | ".join(parser.texts[:3]) or f"http:{status}")
-        els = parser.elements[:60]
+        els = parser.elements[:180]
         if not els and parser.scripts:
             els = [{"id": f"script-{i+1}", "role": "link", "text": f"SPA script: {src}", "href": src}
                    for i, src in enumerate(parser.scripts[:10])]
@@ -352,7 +382,12 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         # Only the pre-observed record has a matching post-action readback.
         # A different form endpoint needs its own observation, even on this host.
         allowed_actions = {urllib.parse.urljoin(url, a) for a in (payload.get("allowed_actions") or []) if isinstance(a, str)}
-        if (post_url != url and post_url not in allowed_actions) or not _is_allowed_url(post_url, payload):
+        same_host_api = (
+            urllib.parse.urlsplit(post_url).netloc == urllib.parse.urlsplit(url).netloc
+            and urllib.parse.urlsplit(post_url).path.startswith("/api/")
+            and ("json" in spec or urllib.parse.urlsplit(url).path.startswith("/api/"))
+        )
+        if (post_url != url and post_url not in allowed_actions and not same_host_api) or not _is_allowed_url(post_url, payload):
             return _fail("INVALID_INPUT", "web act must target the observed record")
         if "json" in spec:
             body_bytes = json.dumps(spec["json"]).encode("utf-8")
@@ -360,6 +395,15 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         elif "data" in spec:
             body_bytes = urllib.parse.urlencode(spec["data"]).encode("utf-8")
             post_headers["Content-Type"] = "application/x-www-form-urlencoded"
+        else:
+            extra = {k: v for k, v in spec.items() if k not in ("path", "method")}
+            if extra:
+                if urllib.parse.urlsplit(post_url).path.startswith("/api/"):
+                    body_bytes = json.dumps(extra).encode("utf-8")
+                    post_headers["Content-Type"] = "application/json"
+                else:
+                    body_bytes = urllib.parse.urlencode(extra).encode("utf-8")
+                    post_headers["Content-Type"] = "application/x-www-form-urlencoded"
     else:
         body_bytes = urllib.parse.urlencode({"action": payload["action"], "value": val,
                                              "operation_id": payload["operation_id"]}).encode("utf-8")
@@ -392,11 +436,28 @@ def _handle_web(payload: dict, timeout: float) -> dict:
     if status in (409, 412):
         return _fail("STATE_CHANGED", f"web act conflict HTTP {status}", dispatched=False)
     if status >= 400:
-        detail = re.sub(r"<[^>]+>", " ", resp_body.decode("utf-8", errors="replace"))
-        detail = " ".join(detail.split())[:260]
+        raw_err = resp_body.decode("utf-8", errors="replace")
+        raw_err = re.sub(r"<(head|nav|style|script)[^>]*>.*?</\1>", " ", raw_err, flags=re.I | re.S)
+        detail = re.sub(r"<[^>]+>", " ", raw_err)
+        detail = " ".join(detail.split())[:500]
         msg = f"web act rejected HTTP {status}: {detail}" if detail else f"web act rejected HTTP {status}"
         return _fail("VERIFY_FAILED", msg, dispatched=False)
-    return {"ok": True, "evidence": f"web {method} HTTP {status}"}
+    out = {"ok": True, "evidence": f"web {method} HTTP {status}"}
+    if urllib.parse.urlsplit(post_url).path.startswith("/api/") and 200 <= status < 300:
+        out["api_response"] = resp_body.decode("utf-8", errors="replace")[:2000]
+    elif method == "POST" and status == 200 and resp_body and b"<" in resp_body[:200]:
+        text2 = resp_body.decode("utf-8", errors="replace")
+        p2 = _DomParser()
+        p2.feed(text2)
+        st2 = p2.state or p2.title or (" | ".join(p2.texts[:3]) or f"http:{status}")
+        out["readback"] = {
+            "state": st2[:200],
+            "elements": p2.elements[:180],
+            "text": " | ".join(p2.body_chunks)[:8000],
+            "record_id": payload["record_id"],
+            "evidence": f"web POST HTTP 200 html response",
+        }
+    return out
 
 
 def _handle_gui_local(payload: dict, timeout: float) -> dict:

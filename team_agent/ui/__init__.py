@@ -22,6 +22,7 @@ class _UiSession:
     pending_targets: dict[str, Act] = field(default_factory=dict)
     last_seq: dict[str, int] = field(default_factory=dict)
     replied: set[str] = field(default_factory=set)
+    last_post_actions: dict[str, set[str]] = field(default_factory=dict)
 
 
 _SESSIONS: WeakKeyDictionary[object, _UiSession] = WeakKeyDictionary()
@@ -241,7 +242,7 @@ async def handle(req: Request, ctx: Context) -> Result:
     if element_id:
         owner = next((el.get("form", el["id"]) for el in pre_elements if el["id"] == element_id), None)
         forms = [el for el in forms if el["id"] == owner]
-    allowed_actions = sorted({el["action"] for el in forms if isinstance(el.get("action"), str) and el["action"]})
+    allowed_actions = sorted({el["action"] for el in forms if isinstance(el.get("action"), str) and el["action"]} | session.last_post_actions.get(a.target, set()))
     reply_id = None
     reply_subject = None
     if channel in ("mail", "erp", "shop", "web"):
@@ -317,8 +318,9 @@ async def handle(req: Request, ctx: Context) -> Result:
         post_blob = str(post_raw.get("text") or "") + " | " + " | ".join(
             str(el.get("text", "")) for el in (post_raw.get("elements") or []) if isinstance(el, dict)
         )
-        if (a.expected_after == "screen_changed" and post_blob != pre_blob) or (
-                a.expected_after in post_blob and a.expected_after not in pre_blob):
+        api_resp = str(dispatch.get("api_response") or "")
+        if (a.expected_after == "screen_changed" and (post_blob != pre_blob or "api_response" in dispatch)) or (
+                a.expected_after in (post_blob + " " + api_resp) and a.expected_after not in pre_blob):
             post_state = a.expected_after
     receipt = None
     if reply_id and post_state != a.expected_after and dispatch.get("readback"):
@@ -341,8 +343,21 @@ async def handle(req: Request, ctx: Context) -> Result:
 
     session.operations[a.operation_id] = "completed"
     session.pending_targets.pop(a.target, None)
+    session.last_post_actions.pop(a.target, None)
+    res_data = {"state": post_state, "operation_id": a.operation_id, "verified": True}
+    if "api_response" in dispatch and dispatch["api_response"]:
+        res_data["api_response"] = redact(str(dispatch["api_response"]))[:1500]
+    if dispatch.get("readback") and str(post_raw.get("evidence", "")).startswith("web POST HTTP 200"):
+        if isinstance(post_raw.get("text"), str) and post_raw["text"].strip():
+            res_data["response_text"] = redact(post_raw["text"])[:2000]
+        r_els = [el for el in (post_raw.get("elements") or []) if isinstance(el, dict) and el.get("role") in ("form", "input", "button", "select")]
+        if r_els:
+            res_data["response_forms"] = r_els[:40]
+            post_acts = {el["action"] for el in r_els if el.get("role") == "form" and isinstance(el.get("action"), str) and el["action"]}
+            if post_acts:
+                session.last_post_actions[a.target] = post_acts
     return Result(
         version="2.1", call_id=req.call_id, success=True,
-        data={"state": post_state, "operation_id": a.operation_id, "verified": True},
+        data=res_data,
         evidence=[redact(post_ev)], error=None,
     )
