@@ -418,11 +418,20 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         # a confirmation query, or the inbox after replying to a message.
         try:
             redirect = urllib.parse.urljoin(post_url, location)
-            parts, before = urllib.parse.urlsplit(redirect), urllib.parse.urlsplit(url)
+            parts, before, post_parts = (
+                urllib.parse.urlsplit(redirect),
+                urllib.parse.urlsplit(url),
+                urllib.parse.urlsplit(post_url),
+            )
             same = parts.path == before.path
             inbox = payload["channel"] == "mail" and parts.path == "/mail"
+            same_host_app = (
+                payload["channel"] in ("shop", "erp", "web")
+                and (parts.path != post_parts.path or parts.path == before.path)
+            )
             if (_is_allowed_url(redirect, payload) and parts.netloc == before.netloc
-                    and (same or inbox) and not re.search(r"token|session|secret|passw|csrf", parts.query, re.I)):
+                    and (same or inbox or same_host_app)
+                    and not re.search(r"token|session|secret|passw|csrf", parts.query, re.I)):
                 readback = _handle_web(dict(payload, op="observe", record_id=redirect), timeout)
                 if not readback.get("error") and readback.get("record_id") == redirect:
                     readback["record_id"] = payload["record_id"]

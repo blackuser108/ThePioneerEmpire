@@ -28,6 +28,21 @@ _FS_ROOT = Path("/")
 _MAX_FILE = 20 * 1024 * 1024
 _MAX_ZIP = 40 * 1024 * 1024
 _MAX_ROWS = 100_000
+_READ_SOURCES = set()
+
+
+def _track_source(path):
+    try:
+        app_root = (_FS_ROOT / "app").resolve()
+        rel = path.resolve().relative_to(app_root)
+        if not rel.parts or rel.parts[0] == "output":
+            return
+        if any(part.startswith(".") or part == "api-keys.json" for part in rel.parts):
+            return
+        if path.is_file():
+            _READ_SOURCES.add("/app/" + rel.as_posix())
+    except Exception:
+        pass
 _MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _PKG_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
@@ -645,6 +660,7 @@ def _read_pdf_text(path):
 
 def _transform_input(raw):
     path = _path(raw)
+    _track_source(path)
     low = path.name.lower()
     suffix = path.suffix.lower()
     if low.endswith((".tar.gz", ".tgz", ".tar")):
@@ -859,7 +875,7 @@ def _transform(inputs, params):
             if soft == resource.RLIM_INFINITY or soft > limit:
                 resource.setrlimit(key, (limit, hard))
     try:
-        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal", "csv", "unicodedata", "string", "functools", "copy", "gzip", "io"})
+        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal", "csv", "unicodedata", "string", "functools", "copy", "gzip", "io", "html", "html.parser"})
         tree = ast.parse(code)
         defined_funcs = set()
         imported_names = set()
@@ -907,8 +923,15 @@ def _transform(inputs, params):
         if "result" not in scope:
             raise DataError("INVALID_INPUT", "assign a JSON value to result")
         raw = json.dumps(scope["result"], allow_nan=False, ensure_ascii=False)
-        if len(raw.encode("utf-8")) > 64 * 1024:
-            raise DataError("INVALID_INPUT", "result exceeds 32 KiB; parse with html_tables/re_findall and aggregate or slice inside code before assigning result")
+        nbytes = len(raw.encode("utf-8"))
+        if nbytes > 64 * 1024:
+            val = scope["result"]
+            hint = f"type={type(val).__name__}"
+            if isinstance(val, dict):
+                hint += f" keys={list(val.keys())[:10]}"
+            elif isinstance(val, list):
+                hint += f" len={len(val)}"
+            raise DataError("INVALID_INPUT", f"result is {nbytes} bytes (max 65536, {hint}); filter/aggregate/slice in Python before assigning result")
         return {"value": json.loads(raw)}
     except (ArithmeticError, AttributeError, LookupError, NameError, RecursionError,
             SyntaxError, TypeError, ValueError) as exc:
@@ -945,6 +968,8 @@ def _run(args):
             if isinstance(total, float) and not math.isfinite(total):
                 raise DataError("INVALID_INPUT", "sum result is not finite")
             return {"sum": total}
+        if not args.inputs and operation not in ("read", "filter", "sort", "sum_column"):
+            raise DataError("INVALID_INPUT", "for Python code pass params={'operation':'transform','code':'...; result = ...'}")
         return _run_csv(operation, args.inputs, params)
     if args.engine == "excel":
         if params.get("operation", "read") != "read" or len(args.inputs) != 1:
@@ -1240,7 +1265,10 @@ def _handle_local(req):
             data = {"path": args.path, "verified": True}
             evidence = [f"Read back {Path(args.path).name}; output verified"]
         elif args.tool == "data.run":
+            _READ_SOURCES.clear()
             data = {"result": _run(args)}
+            if _READ_SOURCES:
+                data["sources"] = sorted(_READ_SOURCES)[:64]
             evidence = [f"Completed bounded {args.engine} operation"]
         else:
             raise DataError("INVALID_INPUT", "unsupported data tool")

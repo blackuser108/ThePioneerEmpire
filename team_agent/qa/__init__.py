@@ -37,7 +37,8 @@ async def _blocked_uncertain(a, ctx):
     for entry, kind in zip(a.evidence, kinds):
         if kind == "instruction":
             excerpt = entry.strip().partition(":")[2].strip()
-            if not excerpt or excerpt not in getattr(ctx, "instruction", excerpt):
+            instr = getattr(ctx, "instruction", excerpt)
+            if not excerpt or (excerpt not in instr and " ".join(excerpt.split()) not in " ".join(instr.split())):
                 out.append("unverified instruction excerpt")
             continue
         if kind != "path":

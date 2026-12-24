@@ -112,6 +112,7 @@ class RunState:
             target = args["artifact"]
             if result.success and result.data.get("verdict") == "PASS" and args.get("mode","exact") != "schema":
                 self.verified.add(target)
+                self.repairs.pop(target, None)
             else:
                 self.verified.discard(target)
                 self.repairs[target] = self.repairs.get(target, 0) + 1
@@ -129,34 +130,43 @@ class RunState:
                     and (not self.profile.forbid_files or any(k.startswith("ui:") for k in self.written)))
 
     def compact(self, messages):
-        # Preserve early PDF/document/data facts; shrink stale large tool outputs first,
-        # and only drop oldest turns when total size actually nears context budget.
+        # Preserve early PDF/document rules; aggressively shrink stale large tool outputs
+        # so prompt token volume stays lean and avoids gateway TPM throttling.
         import json as _json
-        if len(messages) <= 8:
+        if len(messages) <= 6:
             return messages
         trimmed = list(messages)
-        recent_cutoff = max(2, len(trimmed) - 4)
+        recent_cutoff = max(2, len(trimmed) - 6)
         for i in range(2, recent_cutoff):
             m = trimmed[i]
-            if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 1500:
+            if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 1200:
                 try:
                     obj = _json.loads(m["content"])
                     data = obj.get("data") if isinstance(obj, dict) else None
                     if isinstance(data, dict) and "elements" in data:
-                        keep_text = 3500 if str(data.get("state", "")).startswith("script:") else 500
+                        keep_text = 2200 if str(data.get("state", "")).startswith("script:") else 450
                         compact_data = {
                             "state": data.get("state"),
-                            "elements": (data.get("elements") or [])[:8],
-                            "text": (data.get("text") or "")[:keep_text] + "...[truncated older ui.observe]",
+                            "elements": (data.get("elements") or [])[:6],
+                            "text": (data.get("text") or "")[:keep_text] + "...[truncated]",
                         }
                         obj = dict(obj, data=compact_data)
+                        trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+                    elif isinstance(data, dict) and "values" in data and len(m["content"]) > 4000:
+                        vals = {k: (v[:3200] + "...[truncated]" if isinstance(v, str) and len(v) > 3200 else v)
+                                for k, v in data["values"].items()}
+                        obj = dict(obj, data=dict(data, values=vals))
+                        trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+                    elif isinstance(data, dict) and "result" in data and len(m["content"]) > 2000:
+                        raw_res = _json.dumps(data["result"], ensure_ascii=False, separators=(",", ":"))
+                        obj = dict(obj, data={"result_summary": raw_res[:1400] + "...[truncated older data.run]"})
                         trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
                 except Exception:
                     pass
         est_tokens = sum(len(_json.dumps(m, ensure_ascii=False).encode("utf-8")) for m in trimmed) // 3
-        if est_tokens < 28_000 and len(trimmed) < 56:
+        if est_tokens < 14_000 and len(trimmed) < 34:
             return trimmed
-        index = max(2, len(trimmed) - 24)
+        index = max(2, len(trimmed) - 16)
         while index < len(trimmed) and trimmed[index]["role"] != "assistant":
             index += 1
         if index == len(trimmed):

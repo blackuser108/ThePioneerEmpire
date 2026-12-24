@@ -1,4 +1,5 @@
 """N3: web (shop/ERP/mail), gui.local, and Xvfb UI observe, screenshot, and act."""
+import asyncio
 from dataclasses import dataclass, field
 import json
 import re
@@ -23,6 +24,7 @@ class _UiSession:
     last_seq: dict[str, int] = field(default_factory=dict)
     replied: set[str] = field(default_factory=set)
     last_post_actions: dict[str, set[str]] = field(default_factory=dict)
+    last_post_state: dict[str, str] = field(default_factory=dict)
 
 
 _SESSIONS: WeakKeyDictionary[object, _UiSession] = WeakKeyDictionary()
@@ -176,7 +178,10 @@ async def handle(req: Request, ctx: Context) -> Result:
             return _fail(req.call_id, exc.code, str(exc), retryable=(exc.code in ("TIMEOUT", "STATE_CHANGED", "UNAVAILABLE")))
 
         pending_act = session.pending_targets.get(a.target)
-        if pending_act is not None and state == pending_act.expected_after:
+        if pending_act is not None and (
+            state == pending_act.expected_after
+            or (pending_act.expected_after == "screen_changed" and state != pending_act.expected_before)
+        ):
             session.operations[pending_act.operation_id] = "completed"
             session.pending_targets.pop(a.target, None)
         obs_data: dict = {"state": state, "elements": elements}
@@ -228,7 +233,8 @@ async def handle(req: Request, ctx: Context) -> Result:
 
     if pre_state == a.expected_after:
         return _fail(req.call_id, "STATE_CHANGED", f"target already in expected_after state {pre_state!r}", retryable=False)
-    if pre_state != a.expected_before:
+    last_post_st = session.last_post_state.get(a.target)
+    if pre_state != a.expected_before and not (last_post_st and a.expected_before == last_post_st):
         return _fail(req.call_id, "STATE_CHANGED", f"expected {a.expected_before!r}, observed {pre_state!r}", retryable=False)
     if element_id and pre_elements:
         matches = [el for el in pre_elements if el["id"] == element_id]
@@ -308,9 +314,29 @@ async def handle(req: Request, ctx: Context) -> Result:
                      evidence=[f"dispatched {a.operation_id} on {a.target}; readback unconfirmed"])
 
     if (channel in ("xvfb", "gui.local") and a.expected_after == "screen_changed"
-            and pre_raw.get("screen_hash") and post_raw.get("screen_hash")
-            and post_raw["screen_hash"] != pre_raw["screen_hash"]):
-        post_state = "screen_changed"
+            and pre_raw.get("screen_hash") and post_raw.get("screen_hash")):
+        if post_raw["screen_hash"] == pre_raw["screen_hash"] and not dispatch.get("readback"):
+            for delay in (0.35, 0.6, 0.9):
+                if req.timeout_ms < 2500:
+                    break
+                await asyncio.sleep(delay)
+                try:
+                    polled = await _exec_driver(ctx, obs_payload, req.timeout_ms)
+                    polled_state, _, polled_ev = _validate_observe(polled, a.target, record_id, session)
+                except (_DriverTimeout, _DriverError):
+                    break
+                post_raw, post_state, post_ev = polled, polled_state, polled_ev
+                if post_raw.get("screen_hash") and post_raw["screen_hash"] != pre_raw["screen_hash"]:
+                    break
+        if post_raw.get("screen_hash") != pre_raw["screen_hash"]:
+            post_state = "screen_changed"
+        else:
+            session.pending_targets.pop(a.target, None)
+            return _fail(
+                req.call_id, "VERIFY_FAILED",
+                f"screen unchanged after GUI {a.action} (still {post_state!r}); verify coordinates/focus or take a fresh screenshot",
+                retryable=False, evidence=[post_ev],
+            )
     elif channel in ("shop", "erp", "mail") and post_state != a.expected_after:
         pre_blob = str(pre_raw.get("text") or "") + " | " + " | ".join(
             str(el.get("text", "")) for el in (pre_raw.get("elements") or []) if isinstance(el, dict)
@@ -344,10 +370,13 @@ async def handle(req: Request, ctx: Context) -> Result:
     session.operations[a.operation_id] = "completed"
     session.pending_targets.pop(a.target, None)
     session.last_post_actions.pop(a.target, None)
+    session.last_post_state.pop(a.target, None)
     res_data = {"state": post_state, "operation_id": a.operation_id, "verified": True}
     if "api_response" in dispatch and dispatch["api_response"]:
         res_data["api_response"] = redact(str(dispatch["api_response"]))[:1500]
     if dispatch.get("readback") and str(post_raw.get("evidence", "")).startswith("web POST HTTP 200"):
+        if isinstance(post_raw.get("state"), str) and post_raw["state"].strip():
+            res_data["response_state"] = redact(post_raw["state"])[:200]
         if isinstance(post_raw.get("text"), str) and post_raw["text"].strip():
             res_data["response_text"] = redact(post_raw["text"])[:2000]
         r_els = [el for el in (post_raw.get("elements") or []) if isinstance(el, dict) and el.get("role") in ("form", "input", "button", "select")]
@@ -356,6 +385,8 @@ async def handle(req: Request, ctx: Context) -> Result:
             post_acts = {el["action"] for el in r_els if el.get("role") == "form" and isinstance(el.get("action"), str) and el["action"]}
             if post_acts:
                 session.last_post_actions[a.target] = post_acts
+                if isinstance(post_raw.get("state"), str) and post_raw["state"].strip():
+                    session.last_post_state[a.target] = post_raw["state"]
     return Result(
         version="2.1", call_id=req.call_id, success=True,
         data=res_data,

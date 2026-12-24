@@ -89,7 +89,13 @@ def confirmed(action, observation, result) -> bool:
         and any(e.strip() for e in result.evidence)
         and observation.target == action.target
         and action.expected_before != action.expected_after
-        and result.data.get("state") == action.expected_after
+        and (
+            result.data.get("state") == action.expected_after
+            or (action.expected_after == "screen_changed"
+                and isinstance(result.data.get("state"), str)
+                and bool(result.data.get("state"))
+                and result.data.get("state") != action.expected_before)
+        )
     ):
         return False
     if result.data.get("stale", False) or result.data.get("window_changed", False):
