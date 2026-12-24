@@ -41,7 +41,9 @@ async def _blocked_uncertain(a, ctx):
         if kind == "instruction":
             excerpt = entry.strip().partition(":")[2].strip()
             instr = getattr(ctx, "instruction", excerpt)
-            if not excerpt or (excerpt not in instr and " ".join(excerpt.split()) not in " ".join(instr.split())):
+            norm_ex = " ".join(re.sub(r"[*`]+", "", excerpt).split())
+            norm_in = " ".join(re.sub(r"[*`]+", "", instr).split())
+            if not excerpt or (excerpt not in instr and norm_ex not in norm_in):
                 known = sorted(getattr(ctx, "sources", ()))[:4]; out.append("unverified instruction excerpt" + (f" (or use evidence={known!r})" if known else ""))
             continue
         if kind != "path":

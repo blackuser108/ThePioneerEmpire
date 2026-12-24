@@ -70,7 +70,10 @@ class Core:
                 "result": res.model_dump(mode="json"),
                 "elapsed_ms": int((monotonic() - started) * 1000),
             })
-        if isinstance(a, Act) and res.error and res.error.code in ("INVALID_INPUT", "STATE_CHANGED"):
+        if isinstance(a, Act) and res.error and (
+            res.error.code in ("INVALID_INPUT", "STATE_CHANGED")
+            or (res.error.code == "VERIFY_FAILED" and ("screen unchanged" in res.error.message or "rejected HTTP 4" in res.error.message))
+        ):
             self.operations.discard(a.operation_id)
         if res.error and res.error.code == "UNKNOWN_EFFECT":
             if self.pending is None:

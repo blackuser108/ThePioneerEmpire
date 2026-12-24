@@ -171,5 +171,87 @@ class D2XvfbDriverTests(unittest.TestCase):
                 self.assertEqual(recorded[0], ["/usr/bin/xdotool", "key", "--", want])
 
 
+
+
+class D2Round2RegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_instruction_excerpt_ignores_markdown_bold(self):
+        from team_agent.contracts import Request
+
+        class Ctx:
+            sources = set()
+            copies = {}
+            instruction = "Với mỗi đơn **của phòng Mua hàng** (cột Phòng), xử lý đúng."
+
+            async def exec(self, cmd, timeout_ms):
+                return 0, json.dumps({"ok": 1}), ""
+
+        req = Request(
+            version="2.1",
+            call_id="c3",
+            timeout_ms=5000,
+            args={
+                "tool": "qa.verify",
+                "artifact": "/app/output/answer.json",
+                "expected": {"ok": 1},
+                "observed": {},
+                "evidence": ["instruction:Với mỗi đơn của phòng Mua hàng"],
+                "uncertain": [],
+                "mode": "exact",
+            },
+        )
+        res = await qa_handle(req, Ctx())
+        self.assertEqual(res.data["verdict"], "PASS", res)
+
+    async def test_core_releases_operation_id_on_screen_unchanged_verify_failed(self):
+        from team_agent.core import Core
+        from team_agent.contracts import Failure, Result
+
+        calls = []
+
+        async def fake_ui(req, ctx):
+            calls.append(req.args.operation_id)
+            if len(calls) == 1:
+                return Result(
+                    version=req.version,
+                    call_id=req.call_id,
+                    success=False,
+                    data={},
+                    evidence=[],
+                    error=Failure(code="VERIFY_FAILED", message="screen unchanged after GUI click", retryable=False),
+                )
+            return Result(
+                version=req.version,
+                call_id=req.call_id,
+                success=True,
+                data={"state": "screen_changed", "operation_id": req.args.operation_id, "verified": True},
+                evidence=["ok"],
+                error=None,
+            )
+
+        core = Core(ctx=None, handlers={"ui": fake_ui})
+        r1 = await core.call(
+            tool="ui.act",
+            target="xvfb:99:current",
+            action="click",
+            value="100,100",
+            expected_before="s0",
+            expected_after="screen_changed",
+            operation_id="scroll_down",
+        )
+        self.assertFalse(r1.success)
+        # Same operation_id can now be retried cleanly
+        r2 = await core.call(
+            tool="ui.act",
+            target="xvfb:99:current",
+            action="click",
+            value="100,120",
+            expected_before="s0",
+            expected_after="screen_changed",
+            operation_id="scroll_down",
+        )
+        self.assertTrue(r2.success)
+        self.assertEqual(calls, ["scroll_down", "scroll_down"])
+
+
 if __name__ == "__main__":
     unittest.main()
