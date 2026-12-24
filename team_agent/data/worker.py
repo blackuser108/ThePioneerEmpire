@@ -855,6 +855,8 @@ _BUILTINS.update({
     "re_search": (lambda pat, txt: re.search(pat, txt)),
     "re_match": (lambda pat, txt: re.match(pat, txt)),
     "json_loads": _json_loads,
+    "json_dumps": (lambda obj: json.dumps(obj, ensure_ascii=False)),
+    "repr": repr,
     "html_tables": _html_tables,
     "web_get": _web_get,
     "list_files": _list_files_ro,

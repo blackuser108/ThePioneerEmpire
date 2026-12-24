@@ -173,7 +173,7 @@ class HarborAdapter:
             left = self.remaining_ms()
             if left <= 0:
                 raise TimeoutError("task deadline exhausted")
-            req_timeout = min(32.0, left / 1000)
+            req_timeout = min(55.0 if attempt == 0 else 75.0, left / 1000)
             kwargs["timeout"] = req_timeout
             if str(kwargs.get("model", "")).endswith("/v-pro"):
                 kwargs["reasoning_effort"] = "low"
@@ -201,7 +201,7 @@ class HarborAdapter:
                     attempt < 4 and name in {"APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
                 )
                 if retryable and delay is not None:
-                    if name == "RateLimitError" and attempt >= 2 and fallbacks:
+                    if name in ("RateLimitError", "APITimeoutError") and attempt >= 2 and fallbacks:
                         kwargs["model"] = fallbacks[(attempt - 2) % len(fallbacks)]
                     wait = delay
                     hdrs = getattr(getattr(exc, "response", None), "headers", None)

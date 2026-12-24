@@ -32,14 +32,16 @@ async def _blocked_uncertain(a, ctx):
     """Uncertain entries that must keep this verify from passing. Empty means go."""
     kinds = [_source_kind(e, a.artifact) for e in a.evidence]
     if not any(kinds):
-        return ["expected has no independent source"]
+        known = sorted(getattr(ctx, "sources", ()))[:4]
+        hint = f" (use evidence={known!r} or ['instruction:<exact substring from prompt>'])" if known else ""
+        return ["expected has no independent source" + hint]
     out = []
     for entry, kind in zip(a.evidence, kinds):
         if kind == "instruction":
             excerpt = entry.strip().partition(":")[2].strip()
             instr = getattr(ctx, "instruction", excerpt)
             if not excerpt or (excerpt not in instr and " ".join(excerpt.split()) not in " ".join(instr.split())):
-                out.append("unverified instruction excerpt")
+                known = sorted(getattr(ctx, "sources", ()))[:4]; out.append("unverified instruction excerpt" + (f" (or use evidence={known!r})" if known else ""))
             continue
         if kind != "path":
             continue

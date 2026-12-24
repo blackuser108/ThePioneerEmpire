@@ -162,12 +162,17 @@ def _tool_arguments(tool, raw):
         parsed = json.loads(content, object_pairs_hook=_unique_object)
         if set(parsed) & {"cells", "operation", "sheets", "rows", "header"}:
             args["content"] = parsed
-    if tool == "qa.verify" and isinstance(args.get("artifact"), str):
-        art = args["artifact"]
-        if art.startswith("file:/app/"):
-            args["artifact"] = art[5:]
-        elif not art.startswith(("/", "ui:")) and "/" not in art:
-            args["artifact"] = "/app/output/" + art
+    if tool == "qa.verify":
+        if "uncertain" not in args or args["uncertain"] is None:
+            args["uncertain"] = []
+        if "observed" not in args or args["observed"] is None:
+            args["observed"] = {}
+        if isinstance(args.get("artifact"), str):
+            art = args["artifact"]
+            if art.startswith("file:/app/"):
+                args["artifact"] = art[5:]
+            elif not art.startswith(("/", "ui:")) and "/" not in art:
+                args["artifact"] = "/app/output/" + art
     # Reject nonfinite literals and overflow such as 1e999, including nested values.
     json.dumps(args, allow_nan=False)
     return args
