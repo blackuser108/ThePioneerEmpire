@@ -1,6 +1,8 @@
 """Harbor entrypoint plus the retained offline run_task seam."""
 import asyncio
 from contextlib import AsyncExitStack
+import csv
+import io
 import json
 import os
 import time
@@ -125,6 +127,22 @@ def _tool_arguments(tool, raw):
     if (tool == "data.write" and isinstance(path, str) and path.lower().endswith(".json")
             and isinstance(content, str) and content.lstrip().startswith(("{", "["))):
         args["content"] = json.loads(content, object_pairs_hook=_unique_object)
+    elif (tool == "data.write" and isinstance(path, str) and path.lower().endswith(".csv")
+          and isinstance(content, str)):
+        if content.lstrip().startswith("{"):
+            table = json.loads(content, object_pairs_hook=_unique_object)
+            if set(table) == {"header", "rows"}:
+                args["content"] = table
+        elif "\n" in content or "\r" in content:
+            try:
+                records = list(csv.reader(io.StringIO(content, newline=""), strict=True))
+            except csv.Error as exc:
+                raise ValueError("malformed CSV text") from exc
+            if len(records) >= 2:
+                header, *rows = records
+                if not header or any(len(row) != len(header) for row in rows):
+                    raise ValueError("inconsistent CSV width")
+                args["content"] = {"header": header, "rows": rows}
     # Reject nonfinite literals and overflow such as 1e999, including nested values.
     json.dumps(args, allow_nan=False)
     return args
