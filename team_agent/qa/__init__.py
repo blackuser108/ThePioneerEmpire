@@ -23,7 +23,8 @@ def _source_kind(entry, artifact):
     text = entry.strip()
     if text.startswith("instruction:") and len(text) > len("instruction:"):
         return "instruction"
-    if PATH.match(text) and ".." not in text and text != artifact:
+    base = text.partition("#")[0] if text.startswith(("/app/", "/tmp/")) else text
+    if PATH.match(base) and ".." not in base and base != artifact:
         return "path"
     return None
 
@@ -45,7 +46,7 @@ async def _blocked_uncertain(a, ctx):
             continue
         if kind != "path":
             continue
-        text = entry.strip()
+        text = entry.strip().partition("#")[0]
         if (not text.startswith("/app/") or text.startswith("/app/output/") or "/." in text
                 or "//" in text or "api-keys.json" in text
                 or text not in getattr(ctx, "sources", {text})):

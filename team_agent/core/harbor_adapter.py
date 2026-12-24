@@ -38,14 +38,14 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
                 if x%100==0:
                     draws+=['-stroke','rgba(255,0,0,0.40)','-strokewidth','1','-draw',f'line {x},0 {x},{h}',
                             '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13',
-                            '-draw',f'text {x+2},14 "{x}"','-draw',f'text {x+2},{h-4} "{x}"']
+                            '-draw',f'text {x+2},14 "{x}"','-draw',f'text {x+2},{h//2-2} "{x}"','-draw',f'text {x+2},{h-4} "{x}"']
                 else:
                     draws+=['-stroke','rgba(0,80,255,0.16)','-strokewidth','1','-draw',f'line {x},0 {x},{h}']
             for y in range(50,h,50):
                 if y%100==0:
                     draws+=['-stroke','rgba(255,0,0,0.40)','-strokewidth','1','-draw',f'line 0,{y} {w},{y}',
                             '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13',
-                            '-draw',f'text 2,{y-3} "{y}"','-draw',f'text {w-32},{y-3} "{y}"']
+                            '-draw',f'text 2,{y-3} "{y}"','-draw',f'text {w//2+2},{y-3} "{y}"','-draw',f'text {w-32},{y-3} "{y}"']
                 else:
                     draws+=['-stroke','rgba(0,80,255,0.16)','-strokewidth','1','-draw',f'line 0,{y} {w},{y}']
             out=subprocess.check_output(['convert',str(r),*draws,'png:-'],timeout=5)

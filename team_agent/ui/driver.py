@@ -99,7 +99,7 @@ def _parse_drag(value: str) -> tuple[int, int, int, int] | None:
                     return tuple(obj[k] for k in keys)  # type: ignore[return-value]
         except ValueError:
             return None
-    m = re.match(r"^(-?\d+)\s*,\s*(-?\d+)\s*(?:->|:)\s*(-?\d+)\s*,\s*(-?\d+)$", raw)
+    m = re.match(r"^(-?\d+)\s*,\s*(-?\d+)\s*(?:->|:|,|\s+)\s*(-?\d+)\s*,\s*(-?\d+)$", raw)
     return tuple(int(g) for g in m.groups()) if m else None
 
 
@@ -704,16 +704,69 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
         if not coords:
             return _fail("INVALID_INPUT", "invalid xvfb drag coordinates")
         cmds.append([xdotool, "mousemove", "--sync", str(coords[0]), str(coords[1]),
-                     "mousedown", "1", "mousemove", "--sync", str(coords[2]), str(coords[3]), "mouseup", "1"])
+                     "mousedown", "1", "sleep", "0.05",
+                     "mousemove", "--sync", str(coords[2]), str(coords[3]),
+                     "sleep", "0.05", "mouseup", "1"])
     elif action == "type":
         cmds.append([xdotool, "type", "--delay", "20", "--", val])
     elif action == "key":
-        if not val.strip():
+        raw_k = val.strip()
+        if not raw_k:
             return _fail("INVALID_INPUT", "empty xvfb key value")
-        cmds.append([xdotool, "key", "--", val.strip()])
+        parts = None
+        if raw_k.startswith(("[", "{")):
+            try:
+                obj = json.loads(raw_k)
+                if isinstance(obj, list):
+                    parts = [str(k).strip() for k in obj if str(k).strip()]
+                elif isinstance(obj, dict) and isinstance(obj.get("keys"), list):
+                    parts = [str(k).strip() for k in obj["keys"] if str(k).strip()]
+                elif isinstance(obj, dict) and isinstance(obj.get("key"), str):
+                    parts = [p.strip() for p in re.split(r"[+\s]+", obj["key"].strip()) if p.strip()]
+            except ValueError:
+                pass
+        if not parts:
+            parts = [p.strip() for p in re.split(r"[+\s]+", raw_k) if p.strip()]
+        _x11_map = {
+            "enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape",
+            "backspace": "BackSpace", "tab": "Tab", "space": "space",
+            "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+            "pagedown": "Page_Down", "page_down": "Page_Down", "pgdn": "Page_Down",
+            "pageup": "Page_Up", "page_up": "Page_Up", "pgup": "Page_Up",
+            "home": "Home", "end": "End", "delete": "Delete", "del": "Delete",
+            "-": "minus", "dash": "minus", "=": "equal", "equals": "equal",
+            "+": "plus", "/": "slash", "control": "ctrl", "cmd": "Super_L",
+        }
+        mapped = [_x11_map.get(p.lower(), p) for p in parts]
+        cmds.append([xdotool, "key", "--", "+".join(mapped)])
     elif action == "scroll":
-        btn = "4" if val.strip().startswith("-") or val.strip().lower().startswith("up") else "5"
-        cmds.append([xdotool, "click", btn])
+        raw_s = val.strip()
+        sx, sy, dy = None, None, 3
+        if raw_s.startswith("{"):
+            try:
+                obj = json.loads(raw_s)
+                if "x" in obj and "y" in obj:
+                    sx, sy = int(obj["x"]), int(obj["y"])
+                if "dy" in obj:
+                    dy = int(obj["dy"])
+                else:
+                    amt = int(obj.get("amount", obj.get("delta", 3)))
+                    dy = -abs(amt) if str(obj.get("direction", "down")).lower() == "up" else abs(amt)
+            except (ValueError, TypeError):
+                return _fail("INVALID_INPUT", "invalid xvfb scroll value")
+        else:
+            m3 = re.match(r"^(\d+)\s*,\s*(\d+)\s*,\s*(-?\d+)$", raw_s)
+            if m3:
+                sx, sy, dy = int(m3.group(1)), int(m3.group(2)), int(m3.group(3))
+            else:
+                nums = re.findall(r"\d+", raw_s)
+                amt = int(nums[0]) if nums else 3
+                dy = -amt if (raw_s.startswith("-") or raw_s.lower().startswith("up")) else amt
+        if sx is not None and sy is not None:
+            cmds.append([xdotool, "mousemove", "--sync", str(sx), str(sy)])
+        btn = "4" if dy < 0 else "5"
+        rep = str(max(1, min(10, abs(dy) if dy != 0 else 3)))
+        cmds.append([xdotool, "click", "--repeat", rep, "--delay", "30", btn])
     elif action == "wait":
         ms = int(val) if val.strip().isdigit() else 500
         time.sleep(max(1, min(ms, 10000)) / 1000.0)
