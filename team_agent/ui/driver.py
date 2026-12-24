@@ -273,8 +273,8 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         state = parser.state or parser.title or (" | ".join(parser.texts[:3]) or f"http:{status}")
         return {
             "state": state[:200],
-            "elements": parser.elements,
-            "text": " | ".join(parser.body_chunks)[:12000],
+            "elements": parser.elements[:60],
+            "text": " | ".join(parser.body_chunks)[:8000],
             "record_id": payload["record_id"],
             "evidence": f"web html observe HTTP {status}",
         }

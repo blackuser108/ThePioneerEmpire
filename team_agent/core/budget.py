@@ -26,7 +26,7 @@ class TokenBudget:
         if isinstance(value, str):
             if value.startswith("data:image/"):
                 return 32_000
-            return len(value.encode("utf-8"))
+            return (len(value.encode("utf-8")) + 2) // 3
         return 0
 
     def reserve(self, messages, max_tokens):
