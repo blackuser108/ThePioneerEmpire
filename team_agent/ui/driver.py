@@ -137,6 +137,7 @@ class _DomParser(HTMLParser):
     def __init__(self):
         super().__init__()
         self.elements = []
+        self.scripts = []
         self.texts = []
         self.body_chunks = []
         self._body_len = 0
@@ -150,6 +151,8 @@ class _DomParser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         ad = dict(attrs)
+        if tag == "script" and ad.get("src"):
+            self.scripts.append(str(ad["src"]))
         if tag in ("script", "style", "noscript"):
             self._skip += 1
         if tag == "title":
@@ -279,24 +282,45 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         if status >= 300:
             return _fail("UNAVAILABLE", f"web HTTP {status}")
         text = raw.decode("utf-8", errors="replace")
-        if "json" in ctype.lower() or text.lstrip().startswith("{"):
+        if "json" in ctype.lower() or text.lstrip().startswith(("{", "[")):
             try:
                 doc = json.loads(text)
                 if isinstance(doc, dict) and isinstance(doc.get("state"), str):
                     return {
                         "state": doc["state"],
                         "elements": doc.get("elements") if isinstance(doc.get("elements"), list) else [],
+                        "text": json.dumps(doc, ensure_ascii=False)[:12000],
                         "record_id": str(doc.get("record_id", payload["record_id"])),
+                        "evidence": f"web json observe HTTP {status}",
+                    }
+                if isinstance(doc, (dict, list)):
+                    return {
+                        "state": f"json:{payload['record_id'] or '/'}",
+                        "elements": [],
+                        "text": json.dumps(doc, ensure_ascii=False)[:12000],
+                        "record_id": payload["record_id"],
                         "evidence": f"web json observe HTTP {status}",
                     }
             except ValueError:
                 pass
+        if "javascript" in ctype.lower() or obs_url.lower().endswith(".js"):
+            return {
+                "state": f"script:{payload['record_id']}",
+                "elements": [],
+                "text": text[:12000],
+                "record_id": payload["record_id"],
+                "evidence": f"web script observe HTTP {status}",
+            }
         parser = _DomParser()
         parser.feed(text)
         state = parser.state or parser.title or (" | ".join(parser.texts[:3]) or f"http:{status}")
+        els = parser.elements[:60]
+        if not els and parser.scripts:
+            els = [{"id": f"script-{i+1}", "role": "link", "text": f"SPA script: {src}", "href": src}
+                   for i, src in enumerate(parser.scripts[:10])]
         return {
             "state": state[:200],
-            "elements": parser.elements[:60],
+            "elements": els,
             "text": " | ".join(parser.body_chunks)[:8000],
             "record_id": payload["record_id"],
             "evidence": f"web html observe HTTP {status}",

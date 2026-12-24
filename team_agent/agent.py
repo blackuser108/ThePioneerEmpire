@@ -126,6 +126,16 @@ def _tool_arguments(tool, raw):
     args = json.loads(raw, object_pairs_hook=_unique_object)
     if not isinstance(args, dict):
         raise ValueError("tool arguments must be an object")
+    if tool == "data.run":
+        params = args.get("params")
+        if not isinstance(params, dict):
+            params = {}
+            args["params"] = params
+        for k in ("operation", "code", "values", "query", "items", "pattern", "recursive"):
+            if k in args and k not in params:
+                params[k] = args.pop(k)
+        if "inputs" not in args:
+            args["inputs"] = []
     path, content = args.get("path"), args.get("content")
     if (tool == "data.write" and isinstance(path, str) and path.lower().endswith(".json")
             and isinstance(content, str) and content.lstrip().startswith(("{", "["))):

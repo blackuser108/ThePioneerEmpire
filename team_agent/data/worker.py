@@ -617,7 +617,7 @@ _NODES = (
     ast.And, ast.Or, ast.Not, ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE,
     ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.Is, ast.IsNot, ast.Call, ast.keyword,
     ast.Attribute, ast.JoinedStr, ast.FormattedValue, ast.Lambda, ast.arguments, ast.arg,
-    ast.FunctionDef, ast.Return, ast.Pow,
+    ast.FunctionDef, ast.Return, ast.Pow, ast.Import, ast.ImportFrom, ast.alias,
 )
 _METHODS = set("""
     strip lstrip rstrip lower upper casefold title isdigit isalpha startswith endswith
@@ -720,6 +720,7 @@ _BUILTINS.update({
     "floor": math.floor,
     "ceil": math.ceil,
     "weekday": _weekday,
+    "print": (lambda *a, **k: None),
     "re_findall": _re_findall,
     "re_sub": _re_sub,
     "json_loads": _json_loads,
@@ -740,26 +741,49 @@ def _transform(inputs, params):
             if soft == resource.RLIM_INFINITY or soft > limit:
                 resource.setrlimit(key, (limit, hard))
     try:
+        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal"})
         tree = ast.parse(code)
         defined_funcs = set()
+        imported_names = set()
         for node in ast.walk(tree):
             if isinstance(node, ast.FunctionDef):
                 if node.name.startswith("_") or node.decorator_list:
                     raise DataError("INVALID_INPUT", "private or decorated functions are forbidden")
                 defined_funcs.add(node.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name not in _SAFE_MODS:
+                        raise DataError("INVALID_INPUT", f"unsupported import: {alias.name}")
+                    imported_names.add(alias.asname or alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                if node.level != 0 or node.module not in _SAFE_MODS:
+                    raise DataError("INVALID_INPUT", f"unsupported import: {node.module}")
+                for alias in node.names:
+                    if alias.name == "*" or alias.name.startswith("_"):
+                        raise DataError("INVALID_INPUT", "wildcard or private import forbidden")
+                    imported_names.add(alias.asname or alias.name)
         for node in ast.walk(tree):
             if not isinstance(node, _NODES):
                 raise DataError("INVALID_INPUT", f"unsupported transform syntax: {type(node).__name__}")
             if isinstance(node, ast.Name) and node.id.startswith("_"):
                 raise DataError("INVALID_INPUT", "private names are forbidden")
-            if isinstance(node, ast.Attribute) and node.attr not in _METHODS:
-                raise DataError("INVALID_INPUT", f"unsupported transform method: {node.attr}")
+            if isinstance(node, ast.Attribute):
+                if node.attr.startswith("_"):
+                    raise DataError("INVALID_INPUT", "private attributes are forbidden")
+                if node.attr not in _METHODS and not (isinstance(node.value, ast.Name) and node.value.id in imported_names):
+                    raise DataError("INVALID_INPUT", f"unsupported transform method: {node.attr}")
             if isinstance(node, ast.Call):
                 if not (isinstance(node.func, ast.Attribute) or
-                        isinstance(node.func, ast.Name) and (node.func.id in _BUILTINS or node.func.id in defined_funcs)):
+                        isinstance(node.func, ast.Name) and (node.func.id in _BUILTINS or node.func.id in defined_funcs or node.func.id in imported_names)):
                     fname = node.func.id if isinstance(node.func, ast.Name) else type(node.func).__name__
                     raise DataError("INVALID_INPUT", f"unsupported transform function: {fname}")
-        scope = {"__builtins__": _BUILTINS.copy(), "inputs": [_transform_input(p) for p in inputs],
+        def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+            if level != 0 or name not in _SAFE_MODS:
+                raise ImportError(f"import not allowed: {name}")
+            return __import__(name, globals, locals, fromlist, level)
+        builtins_copy = _BUILTINS.copy()
+        builtins_copy["__import__"] = _safe_import
+        scope = {"__builtins__": builtins_copy, "inputs": [_transform_input(p) for p in inputs],
                  "values": params.get("values", {})}
         exec(compile(tree, "<transform>", "exec"), scope, scope)
         if "result" not in scope:
