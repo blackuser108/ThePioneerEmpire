@@ -688,8 +688,8 @@ def _transform(inputs, params):
         if "result" not in scope:
             raise DataError("INVALID_INPUT", "assign a JSON value to result")
         raw = json.dumps(scope["result"], allow_nan=False, ensure_ascii=False)
-        if len(raw.encode("utf-8")) > 512 * 1024:
-            raise DataError("INVALID_INPUT", "result exceeds 512 KiB; aggregate or slice first")
+        if len(raw.encode("utf-8")) > 32 * 1024:
+            raise DataError("INVALID_INPUT", "result exceeds 32 KiB; parse with html_tables/re_findall and aggregate or slice inside code before assigning result")
         return {"value": json.loads(raw)}
     except (ArithmeticError, AttributeError, LookupError, NameError, RecursionError,
             SyntaxError, TypeError, ValueError) as exc:
