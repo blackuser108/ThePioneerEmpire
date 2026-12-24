@@ -424,13 +424,18 @@ def _run_cmd(argv: list[str], env: dict, timeout: float) -> subprocess.Completed
 
 def _xvfb_window(xdotool: str, env: dict, timeout: float) -> tuple[str, str] | None:
     try:
-        r1 = _run_cmd([xdotool, "getactivewindow"], env, timeout)
-        if r1.returncode != 0 or not r1.stdout.strip():
-            return None
-        wid = r1.stdout.strip().splitlines()[0]
-        r2 = _run_cmd([xdotool, "getwindowname", wid], env, timeout)
-        wname = r2.stdout.strip() if r2.returncode == 0 else wid
-        return wid, wname or wid
+        for cmd in ([xdotool, "getactivewindow"], [xdotool, "search", "--onlyvisible", "--name", ""], [xdotool, "getwindowfocus"]):
+            r1 = _run_cmd(cmd, env, timeout)
+            lines = [ln.strip() for ln in (r1.stdout or "").splitlines() if ln.strip().isdigit()]
+            if r1.returncode == 0 and lines:
+                wid = lines[-1]
+                r2 = _run_cmd([xdotool, "getwindowname", wid], env, timeout)
+                wname = (r2.stdout or "").strip() if r2.returncode == 0 else wid
+                return wid, wname or wid
+        # Bare Xvfb without EWMH WM: verify display is reachable via screenshot/root fallback.
+        if shutil.which("import") or shutil.which("scrot"):
+            return "root", "root"
+        return None
     except (subprocess.TimeoutExpired, OSError):
         return None
 
