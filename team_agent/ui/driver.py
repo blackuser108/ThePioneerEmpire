@@ -225,7 +225,7 @@ def _http_req(url: str, *, method: str = "GET", headers: dict | None = None,
             return resp.status, resp.headers.get("Content-Type", ""), resp.read()
     except urllib.error.HTTPError as exc:
         with exc:
-            if exc.code == 303 and method == "POST":
+            if (exc.code == 303 and method == "POST") or (exc.code in (301, 302, 303, 307) and method == "GET"):
                 return exc.code, exc.headers.get("Location", ""), b""
             return exc.code, "", b""
 
@@ -262,8 +262,16 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             headers["Cookie"] = cookie
 
     if op == "observe":
+        obs_url = url
         try:
-            status, ctype, raw = _http_req(url, headers=headers, timeout=timeout)
+            for _ in range(3):
+                status, ctype, raw = _http_req(obs_url, headers=headers, timeout=timeout)
+                if status in (301, 302, 303, 307) and ctype:
+                    nxt = urllib.parse.urljoin(obs_url, ctype)
+                    if _is_allowed_url(nxt, payload) and urllib.parse.urlsplit(nxt).netloc == urllib.parse.urlsplit(obs_url).netloc:
+                        obs_url = nxt
+                        continue
+                break
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             return _fail("UNAVAILABLE", f"web observe failed: {type(exc).__name__}")
         if status in (401, 403):

@@ -247,6 +247,11 @@ async def handle(req: Request, ctx: Context) -> Result:
     if channel in ("mail", "erp", "shop", "web"):
         if a.action in ("wait", "scroll"):
             return _fail(req.call_id, "INVALID_INPUT", "Use click to submit a form, ui.observe to read a page.")
+        if allowed_actions and (a.action != "click" or not a.value.strip().startswith("{")):
+            return _fail(
+                req.call_id, "INVALID_INPUT",
+                f'HTML form requires action="click" and JSON value {{"path":"{allowed_actions[0]}","method":"POST","data":{{...all hidden and edited fields...}}}}. Do not use action="type" on web forms.',
+            )
         try:
             spec = json.loads(a.value) if a.value.strip().startswith("{") else {}
             path = unquote(urlsplit(urljoin(record_id, str(spec.get("path") or record_id))).path)
@@ -305,10 +310,15 @@ async def handle(req: Request, ctx: Context) -> Result:
             and pre_raw.get("screen_hash") and post_raw.get("screen_hash")
             and post_raw["screen_hash"] != pre_raw["screen_hash"]):
         post_state = "screen_changed"
-    elif (channel in ("shop", "erp", "mail") and post_state != a.expected_after
-            and isinstance(post_raw.get("text"), str) and a.expected_after in post_raw["text"]
-            and a.expected_after not in str(pre_raw.get("text") or "")):
-        post_state = a.expected_after
+    elif channel in ("shop", "erp", "mail") and post_state != a.expected_after:
+        pre_blob = str(pre_raw.get("text") or "") + " | " + " | ".join(
+            str(el.get("text", "")) for el in (pre_raw.get("elements") or []) if isinstance(el, dict)
+        )
+        post_blob = str(post_raw.get("text") or "") + " | " + " | ".join(
+            str(el.get("text", "")) for el in (post_raw.get("elements") or []) if isinstance(el, dict)
+        )
+        if a.expected_after in post_blob and a.expected_after not in pre_blob:
+            post_state = a.expected_after
     receipt = None
     if reply_id and post_state != a.expected_after and dispatch.get("readback"):
         notice = re.compile(r"(?:đã gửi thư|gửi thư thành công|đã gửi|message sent|reply sent)[.!]?", re.I)
