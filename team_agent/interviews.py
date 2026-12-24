@@ -40,6 +40,23 @@ def hours(slot):
     return "-".join(f"{i//60:02d}:{i%60:02d}" for i in slot[1:])
 
 
+def active_periods(text):
+    """Keep committee conflicts whose individual cancellation flag is not set."""
+    result = []
+    compact = " ".join(text.split())
+    for row in re.split(r"(?<!\d)(?=" + _DATE + r")", compact):
+        slots = list(periods(row))
+        if not slots:
+            continue
+        status = row[re.search(_TIME, row).end():].strip().casefold()
+        if status.startswith(("đã hủy", "đã huỷ", "✗")):
+            continue
+        if not status.startswith(("bận", "✓")):
+            raise ValueError("ambiguous committee availability")
+        result.extend(slots)
+    return result
+
+
 def schedule(preferences, busy, holidays, allowed, capacity, duration):
     """Preserve original preference ranks through filtering and optimize jointly."""
     ids = sorted(preferences)
@@ -104,8 +121,8 @@ async def extra_busy(ctx, href):
         raise ValueError("attachment unavailable")
     try:
         text = await pdf(ctx, path)
-        result = list(periods(text))
-        if not result:
+        result = active_periods(text)
+        if not list(periods(text)):
             raise ValueError("no readable busy periods")
         return result
     finally:

@@ -242,8 +242,8 @@ class TeamAgent(BaseAgent):
         core = self._new_core(adapter, trajectory)
         adapter.instruction = instruction
         core.deadline = adapter.deadline
-        from . import interviews, legacy, sales
-        for specialist in (interviews, sales, legacy):
+        from . import interviews, legacy, orders, sales
+        for specialist in (interviews, orders, sales, legacy):
             status = await specialist.attempt(core, instruction)
             if status is not None:
                 trajectory.append({"type": "finished", "status": status,

@@ -14,6 +14,7 @@ import posixpath
 import re
 import sqlite3
 import sys
+import tarfile
 from html.parser import HTMLParser
 import tempfile
 import urllib.error
@@ -493,6 +494,23 @@ def _run_linux(operation, inputs, params):
     if operation == "list":
         if not path.is_dir():
             raise DataError("INVALID_INPUT", "list requires a directory")
+        if params.get("recursive"):
+            entries = []
+            def _walk(cur, prefix):
+                for item in sorted(cur.iterdir(), key=lambda x: x.name):
+                    if _private_name(item.name) or _linked(item):
+                        continue
+                    rel = f"{prefix}/{item.name}" if prefix else item.name
+                    is_dir = item.is_dir()
+                    entries.append({"name": rel, "directory": is_dir})
+                    if len(entries) >= 1000:
+                        return
+                    if is_dir:
+                        _walk(item, rel)
+                        if len(entries) >= 1000:
+                            return
+            _walk(path, "")
+            return {"entries": entries}
         return {"entries": [{"name": item.name, "directory": item.is_dir()}
                             for item in sorted(path.iterdir(), key=lambda item: item.name)
                             if not _private_name(item.name) and not _linked(item)][:1000]}
@@ -504,9 +522,42 @@ def _run_linux(operation, inputs, params):
         return {"sha256": hashlib.sha256(data).hexdigest()}
     if operation == "wc":
         return {"bytes": len(data), "lines": data.count(b"\n")}
+    if operation == "tar_list":
+        try:
+            with tarfile.open(path, mode="r:*") as archive:
+                entries = []
+                for info in archive.getmembers():
+                    if info.issym() or info.islnk() or not (info.isfile() or info.isdir()):
+                        continue
+                    norm = info.name.lstrip("./") if info.name.startswith("./") else info.name
+                    p = PurePosixPath(norm)
+                    if not norm or p.is_absolute() or ".." in p.parts or "\\" in norm:
+                        continue
+                    if any(_private_name(part) for part in p.parts):
+                        continue
+                    entries.append({"name": norm.rstrip("/"), "size": int(info.size), "directory": info.isdir()})
+                    if len(entries) >= 1000:
+                        break
+                return {"entries": entries}
+        except (tarfile.TarError, OSError, EOFError) as exc:
+            raise DataError("INVALID_INPUT", "invalid tar archive") from exc
     if operation == "cat":
-        if path.suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".xlsx", ".zip", ".gz"}:
-            raise DataError("INVALID_INPUT", "cat is for text/csv files; use doc.extract for PDF/images or excel read for XLSX")
+        low = path.name.lower()
+        if low.endswith((".tar.gz", ".tgz", ".tar")) or path.suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".xlsx", ".zip"}:
+            raise DataError("INVALID_INPUT", "cat is for text/csv files; use doc.extract for PDF/images, excel read for XLSX, or tar_list for tar")
+        if path.suffix.lower() == ".gz":
+            try:
+                with gzip.open(path, "rb") as stream:
+                    raw = stream.read(_MAX_FILE + 1)
+            except (OSError, EOFError, gzip.BadGzipFile) as exc:
+                raise DataError("INVALID_INPUT", "invalid gzip file") from exc
+            if len(raw) > _MAX_FILE or b"\x00" in raw:
+                raise DataError("INVALID_INPUT", "gzip content exceeds limit or contains binary bytes")
+            try:
+                text = raw[:16384].decode("utf-8-sig")
+            except UnicodeDecodeError as exc:
+                raise DataError("INVALID_INPUT", "gzip content must be UTF-8 text") from exc
+            return {"text": text, "encoding": "utf-8", "truncated": len(raw) > 16384}
         chunk = data[:16384]
         try:
             return {"text": chunk.decode("utf-8-sig"), "encoding": "utf-8", "truncated": len(data) > 16384}
@@ -516,6 +567,15 @@ def _run_linux(operation, inputs, params):
         needle = params.get("text")
         if not isinstance(needle, str) or not needle:
             raise DataError("INVALID_INPUT", "grep requires a non-empty literal text")
+        if path.suffix.lower() == ".gz" and not path.name.lower().endswith(".tar.gz"):
+            try:
+                with gzip.open(path, "rb") as stream:
+                    raw = stream.read(_MAX_FILE + 1)
+            except (OSError, EOFError, gzip.BadGzipFile) as exc:
+                raise DataError("INVALID_INPUT", "invalid gzip file") from exc
+            if len(raw) > _MAX_FILE or b"\x00" in raw:
+                raise DataError("INVALID_INPUT", "gzip content exceeds limit or contains binary bytes")
+            data = raw
         try:
             lines = data.decode("utf-8").splitlines()
         except UnicodeDecodeError as exc:
