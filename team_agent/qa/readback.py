@@ -22,6 +22,84 @@ def unique(pairs):
     return obj
 
 
+def xml_sheets(z):
+    """Read sparse OOXML cells when the task image lacks spreadsheet libraries."""
+    import posixpath
+    import re
+    import xml.etree.ElementTree as ET
+
+    def xml(name):
+        raw = z.read(name)
+        if b"<!DOCTYPE" in raw or b"<!ENTITY" in raw or b"\0" in raw:
+            raise ValueError("unsupported XML")
+        return ET.fromstring(raw)
+
+    def string(node):
+        return "".join(t.text or "" for t in node.findall(".//{*}t"))
+
+    shared = [string(x) for x in xml("xl/sharedStrings.xml").findall("{*}si")] if "xl/sharedStrings.xml" in z.namelist() else []
+    links = xml("xl/_rels/workbook.xml.rels")
+    targets = unique([(r.attrib["Id"], r.attrib["Target"]) for r in links
+                      if r.get("TargetMode", "Internal") == "Internal"])
+
+    def value(c):
+        formula = c.find("{*}f")
+        if formula is not None:
+            if not formula.text:
+                raise ValueError("unresolved formula")
+            return "=" + formula.text
+        kind = c.get("t", "n")
+        raw = c.findtext("{*}v")
+        if kind == "inlineStr":
+            return string(c) if c.find("{*}is") is not None else None
+        if raw is None:
+            return None
+        if kind == "s" and raw.isdecimal():
+            return shared[int(raw)]
+        if kind == "b" and raw in ("0", "1"):
+            return raw == "1"
+        if kind in ("str", "e", "d"):
+            return raw
+        if kind == "n":
+            return int(raw) if re.fullmatch(r"-?\d+", raw) else float(raw)
+        raise ValueError("invalid cell")
+
+    remaining = 250_000
+    sheets = {}
+    for sheet in xml("xl/workbook.xml").findall("{*}sheets/{*}sheet"):
+        name = sheet.attrib["name"]
+        rid = next(v for k, v in sheet.attrib.items() if k.endswith("}id"))
+        member = posixpath.normpath(posixpath.join("/xl", targets[rid])).lstrip("/")
+        if name in sheets or not member.startswith("xl/worksheets/"):
+            raise ValueError("invalid worksheet")
+        rows = []
+        for row in xml(member).findall("{*}sheetData/{*}row"):
+            index = int(row.get("r", len(rows)+1))
+            gap = index - 1 - len(rows)
+            if gap < 0 or gap >= remaining:
+                raise ValueError("invalid row")
+            remaining -= gap
+            rows.extend([] for _ in range(gap))
+            cells = []
+            for c in row.findall("{*}c"):
+                ref = re.fullmatch(r"([A-Z]{1,3})([1-9][0-9]*)", c.attrib["r"])
+                if not ref or int(ref[2]) != index:
+                    raise ValueError("invalid cell reference")
+                col = 0
+                for ch in ref[1]:
+                    col = 26 * col + ord(ch) - 64
+                if not len(cells) < col <= min(16384, remaining):
+                    raise ValueError("invalid column")
+                cells.extend([None] * (col-1-len(cells)))
+                cells.append(value(c))
+            remaining -= max(1, len(cells))
+            rows.append(cells)
+        sheets[name] = rows
+    if not sheets:
+        raise ValueError("missing sheets")
+    return sheets
+
+
 root = Path("/app/output")
 path = root
 for part in Path(sys.argv[1]).parts:
@@ -35,27 +113,30 @@ if not path.is_file() or path.stat().st_size > 8_000_000:
 
 ext = path.suffix.lower()
 if ext == ".xlsx":
-    import openpyxl
     with ZipFile(path) as z:
-        if sum(f.file_size for f in z.infolist()) > 32_000_000:
+        if len(z.namelist()) != len(set(z.namelist())) or sum(f.file_size for f in z.infolist()) > 32_000_000:
             raise ValueError("large workbook")
-    book = openpyxl.load_workbook(path, read_only=True, keep_links=False)
-    try:
-        sheets = {}
-        remaining = 250_000
-        for sheet in book.worksheets:
-            # Ignore declared dimensions so a truncated range cannot hide rows.
-            sheet.reset_dimensions()
-            rows = []
-            for row in sheet.iter_rows(values_only=True):
-                remaining -= max(1, len(row))
-                if remaining < 0:
-                    raise ValueError("large sheet")
-                rows.append(list(row))
-            sheets[sheet.title] = rows
-        data = {"sheets": sheets}
-    finally:
-        book.close()
+        try:
+            import openpyxl
+        except ModuleNotFoundError:
+            data = {"sheets": xml_sheets(z)}
+            openpyxl = None
+    if openpyxl is not None:
+        from contextlib import closing
+        with closing(openpyxl.load_workbook(path, read_only=True, keep_links=False)) as book:
+            sheets = {}
+            remaining = 250_000
+            for sheet in book.worksheets:
+                # Ignore declared dimensions so a truncated range cannot hide rows.
+                sheet.reset_dimensions()
+                rows = []
+                for row in sheet.iter_rows(values_only=True):
+                    remaining -= max(1, len(row))
+                    if remaining < 0:
+                        raise ValueError("large sheet")
+                    rows.append(list(row))
+                sheets[sheet.title] = rows
+            data = {"sheets": sheets}
 else:
     text = path.read_bytes().decode("utf-8-sig")
     if ext == ".json":
@@ -106,6 +187,21 @@ async def _verify_copy(a, ctx, source, timeout_ms):
     return None
 
 
+def _canonical_sheets(payload, *, wrapped=False):
+    """Excel may omit blank cells at row ends. Keep all row and column positions."""
+    sheets = payload.get("sheets")
+    if not isinstance(sheets, dict):
+        return
+    for name, rows in sheets.items():
+        if wrapped and isinstance(rows, dict) and set(rows) == {"rows"}:
+            rows = rows["rows"]
+        if isinstance(rows, list) and all(isinstance(row, list) for row in rows):
+            sheets[name] = [row[:] for row in rows]
+            for row in sheets[name]:
+                while row and row[-1] is None:
+                    row.pop()
+
+
 async def re_read(a, ctx, timeout_ms):
     """Only an explicit None context is allowed to use test fixture data."""
     if ctx is None:
@@ -136,5 +232,8 @@ async def re_read(a, ctx, timeout_ms):
         json.dumps(values, allow_nan=False)
     except (TypeError, ValueError, RecursionError):
         return "unreadable readback"
+    if not ui and a.artifact.lower().endswith(".xlsx"):
+        _canonical_sheets(a.expected, wrapped=True)
+        _canonical_sheets(values)
     a.observed = values
     return None

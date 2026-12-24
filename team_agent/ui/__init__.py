@@ -1,7 +1,9 @@
 """N3: web (shop/ERP/mail), gui.local, and Xvfb UI observe, screenshot, and act."""
 from dataclasses import dataclass, field
 import json
+import re
 import shlex
+from urllib.parse import unquote, urljoin, urlsplit
 from weakref import WeakKeyDictionary
 from ..contracts import Act, Context, Failure, Observe, Request, Result, Shot
 from .validation import is_disallowed_target_or_value, parse_target, redact, safe_screenshot_path
@@ -19,6 +21,7 @@ class _UiSession:
     operations: dict[str, str] = field(default_factory=dict)
     pending_targets: dict[str, Act] = field(default_factory=dict)
     last_seq: dict[str, int] = field(default_factory=dict)
+    replied: set[str] = field(default_factory=set)
 
 
 _SESSIONS: WeakKeyDictionary[object, _UiSession] = WeakKeyDictionary()
@@ -233,9 +236,40 @@ async def handle(req: Request, ctx: Context) -> Result:
         if matches and (matches[0].get("enabled") is False or matches[0].get("visible") is False):
             return _fail(req.call_id, "STATE_CHANGED", f"element {element_id!r} not interactable", retryable=False)
 
+    forms = [el for el in pre_elements if el["role"] == "form" and el.get("enabled", True)
+             and str(el.get("method", "GET")).upper() == "POST"]
+    if element_id:
+        owner = next((el.get("form", el["id"]) for el in pre_elements if el["id"] == element_id), None)
+        forms = [el for el in forms if el["id"] == owner]
+    allowed_actions = sorted({el["action"] for el in forms if isinstance(el.get("action"), str) and el["action"]})
+    reply_id = None
+    if channel in ("mail", "erp", "shop", "web"):
+        if a.action in ("wait", "scroll"):
+            return _fail(req.call_id, "INVALID_INPUT", "Use click to submit a form, ui.observe to read a page.")
+        try:
+            spec = json.loads(a.value) if a.value.strip().startswith("{") else {}
+            path = unquote(urlsplit(urljoin(record_id, str(spec.get("path") or record_id))).path)
+        except ValueError:
+            return _fail(req.call_id, "INVALID_INPUT", "Expected a valid web action object.")
+        if channel == "mail" and path.rstrip("/") == "/mail/send":
+            fields = spec.get("data")
+            if (a.action != "click" or str(spec.get("method", "POST")).upper() != "POST"
+                    or "json" in spec or not isinstance(fields, dict)
+                    or any(not isinstance(fields.get(k), str) or not fields[k].strip()
+                           for k in ("to", "subject", "body", "in_reply_to"))):
+                return _fail(req.call_id, "INVALID_INPUT", "Reply needs click POST data: to, subject, body, in_reply_to.")
+            reply_id = fields["in_reply_to"].strip()
+            if reply_id in session.replied:
+                return _fail(req.call_id, "STATE_CHANGED", "Already dispatched a reply to this message.")
+            ids = {el["id"] for el in forms if el.get("action") in allowed_actions
+                   and urljoin(record_id, el["action"]) == urljoin(record_id, str(spec.get("path") or record_id))}
+            hidden = {el["text"] for el in pre_elements if el.get("form") in ids and el.get("type") == "hidden"
+                      and el.get("name") == "in_reply_to" and el["text"]}
+            if not ids or (hidden and hidden != {reply_id}):
+                return _fail(req.call_id, "STATE_CHANGED", "Observe the correct reply form and message first.")
+            session.replied.add(reply_id)
     session.operations[a.operation_id] = "dispatched"
     session.pending_targets[a.target] = a
-    allowed_actions = sorted({el["action"] for el in pre_elements if isinstance(el.get("action"), str) and el["action"]})
     act_payload = _base_payload("act", a.target, channel, record_id, element_id,
                                 display, allowed_channels, allowed_hosts) | {
         "action": a.action, "value": a.value,
@@ -245,19 +279,21 @@ async def handle(req: Request, ctx: Context) -> Result:
     if allowed_actions:
         act_payload["allowed_actions"] = allowed_actions
     try:
-        await _exec_driver(ctx, act_payload, req.timeout_ms)
+        dispatch = await _exec_driver(ctx, act_payload, req.timeout_ms)
     except _DriverTimeout as exc:
         return _fail(req.call_id, "UNKNOWN_EFFECT", f"lost reply on ui.act: {exc}", retryable=False,
                      evidence=[f"dispatched {a.operation_id} on {a.target}; reply lost"])
     except _DriverError as exc:
         if exc.payload.get("dispatched") is False:
             session.pending_targets.pop(a.target, None)
+            if reply_id:
+                session.replied.discard(reply_id)
             return _fail(req.call_id, exc.code, str(exc), retryable=False)
         return _fail(req.call_id, "UNKNOWN_EFFECT", f"uncertain ui.act result: {exc}", retryable=False,
                      evidence=[f"dispatched {a.operation_id} on {a.target}; effect unconfirmed"])
 
     try:
-        post_raw = await _exec_driver(ctx, obs_payload, req.timeout_ms)
+        post_raw = dispatch.get("readback") or await _exec_driver(ctx, obs_payload, req.timeout_ms)
         post_state, _, post_ev = _validate_observe(post_raw, a.target, record_id, session)
     except (_DriverTimeout, _DriverError) as exc:
         return _fail(req.call_id, "UNKNOWN_EFFECT", f"post-act readback failed: {exc}", retryable=False,
@@ -271,8 +307,16 @@ async def handle(req: Request, ctx: Context) -> Result:
             and isinstance(post_raw.get("text"), str) and a.expected_after in post_raw["text"]
             and a.expected_after not in str(pre_raw.get("text") or "")):
         post_state = a.expected_after
-
-    if post_state != a.expected_after:
+    receipt = None
+    if reply_id and post_state != a.expected_after and dispatch.get("readback"):
+        notice = re.compile(r"(?:đã gửi thư|gửi thư thành công|đã gửi|message sent|reply sent)[.!]?", re.I)
+        old = str(pre_raw.get("text") or "").split(" | ")
+        new = str(post_raw.get("text") or "").split(" | ")
+        receipt = next((s for s in new if s not in old and notice.fullmatch(s.strip())), None)
+        if receipt:
+            post_ev += " / " + receipt
+            post_state = receipt
+    if post_state != a.expected_after and not receipt:
         # A lagging page may still show the old state after dispatch.
         return _fail(req.call_id, "UNKNOWN_EFFECT",
                      f"post-act state {post_state!r} != expected {a.expected_after!r}",

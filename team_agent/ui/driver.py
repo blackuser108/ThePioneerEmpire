@@ -146,6 +146,7 @@ class _DomParser(HTMLParser):
         self._skip = 0
         self._cur = None
         self._cur_text = []
+        self._form = None
 
     def handle_starttag(self, tag, attrs):
         ad = dict(attrs)
@@ -166,8 +167,18 @@ class _DomParser(HTMLParser):
                 el["action"] = str(ad["action"])
             if ad.get("method"):
                 el["method"] = str(ad["method"]).upper()
-            if ad.get("disabled") is not None:
+            if "disabled" in ad:
                 el["enabled"] = False
+            if tag == "form":
+                self._form = el["id"]
+            elif self._form and tag in ("input", "textarea", "button", "select"):
+                el["form"] = self._form
+                if ad.get("name"):
+                    el["name"] = ad["name"]
+                if tag == "input":
+                    el["type"] = ad.get("type", "text").lower()
+                    if el["type"] == "password" or re.search(r"token|session|secret|passw|csrf", el.get("name", eid), re.I):
+                        el["text"] = "[redacted]"
             if tag in ("input", "form"):
                 self.elements.append(el)
             else:
@@ -191,6 +202,8 @@ class _DomParser(HTMLParser):
             self.texts.append(s)
 
     def handle_endtag(self, tag):
+        if tag == "form":
+            self._form = None
         if tag in ("script", "style", "noscript") and self._skip > 0:
             self._skip -= 1
         if tag == "title":
@@ -212,6 +225,8 @@ def _http_req(url: str, *, method: str = "GET", headers: dict | None = None,
             return resp.status, resp.headers.get("Content-Type", ""), resp.read()
     except urllib.error.HTTPError as exc:
         with exc:
+            if exc.code == 303 and method == "POST":
+                return exc.code, exc.headers.get("Location", ""), b""
             return exc.code, "", b""
 
 
@@ -280,6 +295,8 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         }
 
     # act on web via HTTP form/JSON POST (never retries)
+    if payload.get("action") in ("wait", "scroll"):
+        return _fail("INVALID_INPUT", "Read links using ui.observe. Wait and scroll do not submit forms.")
     val = payload.get("value", "")
     method, post_url, body_bytes = "POST", url, None
     post_headers = dict(headers)
@@ -313,9 +330,27 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         post_headers["Content-Type"] = "application/x-www-form-urlencoded"
 
     try:
-        status, _, _ = _http_req(post_url, method=method, headers=post_headers, body=body_bytes, timeout=timeout)
+        status, location, _ = _http_req(post_url, method=method, headers=post_headers, body=body_bytes, timeout=timeout)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return _fail("UNKNOWN_EFFECT", f"web act transport error: {type(exc).__name__}", dispatched=True)
+    if status == 303 and method == "POST" and location:
+        # A POST is never repeated. Only GET the original path, possibly with
+        # a confirmation query, or the inbox after replying to a message.
+        try:
+            redirect = urllib.parse.urljoin(post_url, location)
+            parts, before = urllib.parse.urlsplit(redirect), urllib.parse.urlsplit(url)
+            same = parts.path == before.path and (not before.query or parts.query == before.query)
+            inbox = payload["channel"] == "mail" and parts.path == "/mail"
+            if (_is_allowed_url(redirect, payload) and parts.netloc == before.netloc
+                    and (same or inbox) and not re.search(r"token|session|secret|passw|csrf", parts.query, re.I)):
+                readback = _handle_web(dict(payload, op="observe", record_id=redirect), timeout)
+                if not readback.get("error") and readback.get("record_id") == redirect:
+                    readback["record_id"] = payload["record_id"]
+                    readback["evidence"] = "POST HTTP 303 followed by independent GET: " + readback["evidence"]
+                    return {"ok": True, "readback": readback}
+        except (OSError, ValueError, urllib.error.URLError):
+            pass
+        return _fail("UNKNOWN_EFFECT", "web POST HTTP 303 has no safe readback", dispatched=True)
     if 300 <= status < 400 or status >= 500:
         return _fail("UNKNOWN_EFFECT", f"web act HTTP {status}", dispatched=True)
     if status in (409, 412):
