@@ -139,7 +139,7 @@ class HarborAdapter:
             kwargs["tool_choice"] = tool_choice
         started = time.monotonic()
         create = self.model_connection.chat.completions.create
-        for attempt, delay in enumerate((2.0, 5.0, None)):
+        for attempt, delay in enumerate((3.0, 7.0, 15.0, 25.0, 30.0, None)):
             left = self.remaining_ms()
             if left <= 0:
                 raise TimeoutError("task deadline exhausted")
@@ -156,14 +156,26 @@ class HarborAdapter:
                 })
                 raise
             except Exception as exc:
+                name = type(exc).__name__
                 self.trajectory.append({
                     "type": "model_error",
-                    "error": type(exc).__name__,
+                    "error": name,
                     "elapsed_ms": int((time.monotonic() - started) * 1000),
                 })
-                if type(exc).__name__ == "RateLimitError" and delay is not None and self.remaining_ms() > 15_000:
-                    await asyncio.sleep(delay)
-                    continue
+                retryable = (name == "RateLimitError") or (
+                    attempt < 2 and name in {"APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
+                )
+                if retryable and delay is not None:
+                    wait = delay
+                    hdrs = getattr(getattr(exc, "response", None), "headers", None)
+                    if name == "RateLimitError" and hdrs and hdrs.get("retry-after"):
+                        try:
+                            wait = max(1.0, min(float(hdrs["retry-after"]), 35.0))
+                        except ValueError:
+                            pass
+                    if self.remaining_ms() > int((wait + 15) * 1000):
+                        await asyncio.sleep(wait)
+                        continue
                 raise
         usage = _value(response, "usage")
         used = _value(usage, "total_tokens")
