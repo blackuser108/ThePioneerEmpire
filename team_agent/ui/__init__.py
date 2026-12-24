@@ -88,7 +88,7 @@ async def _exec_driver(ctx: Context, payload: dict, timeout_ms: int) -> dict:
 
 
 def _check_target_match(data: dict, target: str, record_id: str) -> str | None:
-    if target == "current":
+    if target == "current" or record_id in ("current", "desktop", ""):
         return None
     if data.get("window_changed") is True:
         return "active window changed away from target"
@@ -243,6 +243,7 @@ async def handle(req: Request, ctx: Context) -> Result:
         forms = [el for el in forms if el["id"] == owner]
     allowed_actions = sorted({el["action"] for el in forms if isinstance(el.get("action"), str) and el["action"]})
     reply_id = None
+    reply_subject = None
     if channel in ("mail", "erp", "shop", "web"):
         if a.action in ("wait", "scroll"):
             return _fail(req.call_id, "INVALID_INPUT", "Use click to submit a form, ui.observe to read a page.")
@@ -259,6 +260,7 @@ async def handle(req: Request, ctx: Context) -> Result:
                            for k in ("to", "subject", "body", "in_reply_to"))):
                 return _fail(req.call_id, "INVALID_INPUT", "Reply needs click POST data: to, subject, body, in_reply_to.")
             reply_id = fields["in_reply_to"].strip()
+            reply_subject = fields["subject"].strip()
             if reply_id in session.replied:
                 return _fail(req.call_id, "STATE_CHANGED", "Already dispatched a reply to this message.")
             ids = {el["id"] for el in forms if el.get("action") in allowed_actions
@@ -313,6 +315,10 @@ async def handle(req: Request, ctx: Context) -> Result:
         old = str(pre_raw.get("text") or "").split(" | ")
         new = str(post_raw.get("text") or "").split(" | ")
         receipt = next((s for s in new if s not in old and notice.fullmatch(s.strip())), None)
+        if (not receipt and reply_subject
+                and new.count(reply_id) > old.count(reply_id)
+                and new.count(reply_subject) > old.count(reply_subject)):
+            receipt = reply_subject
         if receipt:
             post_ev += " / " + receipt
             post_state = receipt

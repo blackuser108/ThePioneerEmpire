@@ -101,3 +101,13 @@ class RedirectTests(unittest.IsolatedAsyncioTestCase):
         result = await self.send(reply="M-8")
         self.assertFalse(result.success)
         self.assertNotIn(("POST", "/mail/send"), self.events)
+
+    async def test_sent_table_row_confirms_reply(self):
+        self.notice = "</td><td>b@example.test</td><td>Invitation</td><td>M-9</td>"
+        result = await self.core.call(tool="ui.act", target="mail:/mail#reply", action="click",
+                                      operation_id="sent-table", expected_before="Mail", expected_after="Đã gửi",
+                                      value=json.dumps({"path": "/mail/send", "data": {
+                                          "in_reply_to": "M-9", "to": "b@example.test",
+                                          "subject": "Invitation", "body": "Interview 10:00"}}))
+        self.assertTrue(result.success, result.error)
+        self.assertEqual(result.data["state"], "Invitation")

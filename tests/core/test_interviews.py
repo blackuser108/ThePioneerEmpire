@@ -21,6 +21,10 @@ class Interviews(unittest.IsolatedAsyncioTestCase):
     def test_cancelled_conflicts(self):
         text = "04/10/2027 08:30-09:30 Bận\n04/10/2027 09:30-10:30 Đã hủy"
         self.assertEqual(iv.active_periods(text), [self.early])
+        mixed = ("04/10/2027 08:30-09:30 Bận họp đột xuất ✓\n"
+                 "04/10/2027 09:30-10:30 Bận họp đột xuất ✗\n"
+                 "13:30-14:30 Đã hủy")
+        self.assertEqual(iv.active_periods(mixed), [self.early])
 
     def test_preserves_original_rank_and_breaks_ties_by_id(self):
         preferences = {"A": [self.mid, self.early], "B": [self.early], "C": [self.early]}
@@ -43,7 +47,7 @@ class Interviews(unittest.IsolatedAsyncioTestCase):
                     "Lịch bận": {"rows": []},
                     "Danh sách ứng viên": {"rows": [[], ["A", "", "user@example.test"]]}}}}
             else:
-                data = {"values": dict(zip(kw["fields"], ["05/10/2027", "08:30-09:30"])), "uncertain": []}
+                data = {"values": dict(zip(kw["fields"], ["05/10/2027", "08:30-09:30", ""])), "uncertain": []}
             return SimpleNamespace(success=True, data=data)
         with patch.object(iv, "pdf", AsyncMock(return_value=
                 "email chính chủ, liền kề, tổng hạng, mã ứng viên tăng, dài 60 phút, tối đa 2 cuộc")):

@@ -44,16 +44,25 @@ def active_periods(text):
     """Keep committee conflicts whose individual cancellation flag is not set."""
     result = []
     compact = " ".join(text.split())
-    for row in re.split(r"(?<!\d)(?=" + _DATE + r")", compact):
-        slots = list(periods(row))
-        if not slots:
+    matches = list(re.finditer(_DATE + "|" + _TIME, compact))
+    current = None
+    for idx, match in enumerate(matches):
+        if match[1] is None:
+            current = day(match[0])
             continue
-        status = row[re.search(_TIME, row).end():].strip().casefold()
-        if status.startswith(("đã hủy", "đã huỷ", "✗")):
+        if not current:
             continue
-        if not status.startswith(("bận", "✓")):
+        h, m, hh, mm = map(int, match.groups())
+        start, end = 60*h+m, 60*hh+mm
+        if not (0 <= h < hh+1 <= 24 and m < 60 and mm < 60 and start < end):
+            raise ValueError("invalid availability")
+        next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(compact)
+        status = compact[match.end():next_start].strip().casefold()
+        if any(tok in status for tok in ("đã hủy", "đã huỷ", "✗", "✘", "không còn hiệu lực")):
+            continue
+        if not any(tok in status for tok in ("✓", "✔", "còn hiệu lực", "bận")):
             raise ValueError("ambiguous committee availability")
-        result.extend(slots)
+        result.append((current, start, end))
     return result
 
 
@@ -150,14 +159,15 @@ async def plan(core):
         raise ValueError("ambiguous roster")
     busy = list(periods("\n".join(" ".join(map(str, row)) for row in sheets["Lịch bận"]["rows"])))
     holidays_key = "Ngày ghi Nghỉ lễ, loại trừ ngày Làm việc (dd/mm/yyyy)"
-    slots_key = "Tất cả khung giờ Được xếp cả sáng và chiều (HH:MM-HH:MM)"
-    notice = await core.call(tool="doc.extract", path=_NOTICE, fields=[holidays_key, slots_key],
+    morning_key = "Danh sách khung giờ Được xếp buổi sáng (HH:MM-HH:MM)"
+    afternoon_key = "Danh sách khung giờ Được xếp buổi chiều (HH:MM-HH:MM)"
+    notice = await core.call(tool="doc.extract", path=_NOTICE, fields=[holidays_key, morning_key, afternoon_key],
                              timeout_ms=80000)
     if not notice.success or notice.data["uncertain"]:
         raise ValueError("uncertain calendar")
     fields = notice.data["values"]
     holidays = {day(d) for d in re.findall(_DATE, str(fields[holidays_key]))}
-    allowed = {hours(s) for s in periods("2000-01-01 " + str(fields[slots_key]))}
+    allowed = {hours(s) for s in periods("2000-01-01 " + str(fields[morning_key]) + " " + str(fields[afternoon_key]))}
     if not allowed or not holidays:
         raise ValueError("missing calendar fields")
     inbox = await observe(core, "mail:/mail")
@@ -217,7 +227,7 @@ async def attempt(core, instruction):
             return "BLOCKED"
         result = await core.call(tool="ui.act", target=target, operation_id="interview-" + msg,
                                  action="click", value=json.dumps(spec, ensure_ascii=False),
-                                 expected_before=before.data["state"], expected_after="Đã gửi")
+                                 expected_before=before.data["state"], expected_after=spec["data"]["subject"])
         if not result.success or not result.data.get("verified"):
             return "BLOCKED"
     return "PASS"
