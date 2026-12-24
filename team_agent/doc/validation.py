@@ -115,7 +115,8 @@ def build_extract_prompt(
 
     lines.extend([
         "",
-        "Return ONLY valid JSON matching this exact object schema:",
+        "If a requested field refers to multiple rows/items in a table or list, return a JSON array of all matching values/objects.",
+        "Return ONLY valid JSON (no intro prose) matching this exact object schema:",
         "{",
         '  "fields": {',
         '    "<field_name>": {',
@@ -139,13 +140,18 @@ def _extract_json_object(raw_text: str) -> dict:
         return obj
 
     text = (raw_text or "").strip()
-    if text.startswith("```"):
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.S | re.I)
+    if fence:
+        text = fence.group(1).strip()
+    elif text.startswith("```"):
         lines = text.splitlines()
         if len(lines) >= 2 and lines[0].startswith("```"):
             lines = lines[1:]
         if lines and lines[-1].strip().startswith("```"):
             lines = lines[:-1]
         text = "\n".join(lines).strip()
+    elif "{" in text and "}" in text and not text.startswith("{"):
+        text = text[text.find("{"):text.rfind("}") + 1].strip()
     parsed = json.loads(text, object_pairs_hook=unique)
     json.dumps(parsed, ensure_ascii=False).encode("utf8")
     if not isinstance(parsed, dict):

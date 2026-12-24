@@ -106,6 +106,11 @@ class DocumentTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("never include", str(res))
         ctx = Fake([[1, "good", False]], '{"fields":{"total":{},"total":{}}}')
         self.assertEqual((await handle(req, ctx)).error.code, "AMBIGUOUS")
+        prose = 'Dưới đây là kết quả:\n\n```json\n{"fields":{"total":{"value":42,"page":1,"region":"row 1","uncertain":false}}}\n```'
+        ctx = Fake([[1, "total 42", False]], prose)
+        ok = check(req, await handle(req, ctx))
+        self.assertTrue(ok.success)
+        self.assertEqual(ok.data["values"]["total"], 42)
 
     async def test_unreadable_digit_or_missing_region(self):
         ctx = Fake([[1, "", True]], json.dumps({"fields": {
