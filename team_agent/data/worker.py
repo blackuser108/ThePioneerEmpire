@@ -14,7 +14,11 @@ import posixpath
 import re
 import sqlite3
 import sys
+from html.parser import HTMLParser
 import tempfile
+import urllib.error
+import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from types import SimpleNamespace
@@ -558,10 +562,98 @@ _METHODS = set("""
     get keys items values setdefault update append extend sort copy pop add discard
     union intersection difference
 """.split())
+class _TableParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tables = []
+        self._table = None
+        self._row = None
+        self._cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self._table = []
+        elif tag == "tr" and self._table is not None:
+            self._row = []
+        elif tag in ("td", "th") and self._row is not None:
+            self._cell = []
+
+    def handle_data(self, data):
+        if self._cell is not None:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("td", "th") and self._cell is not None:
+            self._row.append(" ".join("".join(self._cell).split()))
+            self._cell = None
+        elif tag == "tr" and self._row is not None:
+            if self._row:
+                self._table.append(self._row)
+            self._row = None
+        elif tag == "table" and self._table is not None:
+            if self._table:
+                self.tables.append(self._table)
+            self._table = None
+
+
+def _html_tables(html):
+    if not isinstance(html, str):
+        raise ValueError("html_tables expects a string")
+    parser = _TableParser()
+    parser.feed(html)
+    return parser.tables
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _web_get(url):
+    if not isinstance(url, str):
+        raise ValueError("web_get expects a URL string")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "http" or parsed.netloc not in ("shop.local:8080", "erp.local:8080", "mail.local:8080"):
+        raise ValueError("web_get only allows http://(shop|erp|mail).local:8080")
+    headers = {}
+    sess = _FS_ROOT / "app" / ".session"
+    if sess.is_file():
+        cookie = sess.read_text(encoding="utf-8", errors="replace").strip()
+        if cookie:
+            headers["Cookie"] = cookie
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(req, timeout=10.0) as resp:
+            data = resp.read(2 * 1024 * 1024)
+            return data.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        raise ValueError(f"HTTP {exc.code} for {parsed.path}") from exc
+
+
+def _re_findall(pattern, text):
+    return re.findall(pattern, text)
+
+
+def _re_sub(pattern, repl, text):
+    return re.sub(pattern, repl, text)
+
+
+def _json_loads(text):
+    return json.loads(text)
+
+
 _BUILTINS = {func.__name__: func for func in (
-    abs, all, any, bool, dict, enumerate, filter, float, int, len, list, map, max,
-    min, range, reversed, round, set, sorted, str, sum, tuple, zip,
+    abs, all, any, bool, chr, dict, enumerate, filter, float, int, len, list, map, max,
+    min, ord, range, reversed, round, set, sorted, str, sum, tuple, zip,
 )}
+_BUILTINS.update({
+    "re_findall": _re_findall,
+    "re_sub": _re_sub,
+    "json_loads": _json_loads,
+    "html_tables": _html_tables,
+    "web_get": _web_get,
+})
 
 
 def _transform(inputs, params):

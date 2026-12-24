@@ -41,7 +41,7 @@ read host files, access external services, or invent evidence. Use tools for eve
 observation or mutation. Read back every mutation, then call qa.verify with
 independent evidence for EACH output. Never claim success when uncertain.
 Use paths from the task. data_run: inputs are paths. python params.operation=transform,
-params.code assigns result using inputs (file contents in order) and values; no imports.
+params.code assigns result using inputs (file contents in order) and values; no imports. Builtins include ord, chr, re_findall, re_sub, json_loads, html_tables(html), and read-only web_get('http://(shop|erp|mail).local:8080/...') for aggregating large web pages.
 CSV is {header,rows}, XLSX is {SheetName: rows}, JSON parsed. Read result.value.
 Excel operation read, SQL query, linux operation list/cat/stat/wc/grep/sha256 (params.operation). Use cat for full text/legacy files.
 Use doc_extract (never data_inspect) for .pdf/.png/.jpg. Never read /app/.session; ui_* tools handle session cookies automatically.
