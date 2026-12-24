@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
 import zlib
 from pathlib import Path
@@ -21,9 +22,9 @@ class TaskContainerContext:
 
     async def exec(self, command, timeout_ms):
         parts = shlex.split(command)
-        if len(parts) != 4 or parts[:2] != ["python3", "-c"]:
+        if len(parts) != 5 or parts[:3] != ["python3", "-I", "-c"]:
             raise AssertionError("unexpected task container command")
-        match = re.search(r"b85decode\('([^']+)'\)", parts[2])
+        match = re.search(r"b85decode\('([^']+)'\)", parts[3])
         if match is None:
             raise AssertionError("compressed worker source is missing")
         source = zlib.decompress(base64.b85decode(match.group(1))).decode("utf-8")
@@ -36,12 +37,11 @@ class TaskContainerContext:
             1,
         )
         packed = base64.b85encode(zlib.compress(source.encode("utf-8"), 9)).decode("ascii")
-        bootstrap = "import base64,zlib; exec(zlib.decompress(base64.b85decode({})))".format(
-            repr(packed))
+        bootstrap = parts[3].replace(match.group(1), packed)
         process = subprocess.run(
-            [sys.executable, "-c", bootstrap, parts[3]],
+            [sys.executable, "-I", "-X", "utf8", "-c", bootstrap, parts[4]],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             timeout=timeout_ms / 1000,
             check=False,
         )
@@ -102,6 +102,82 @@ class DataHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.data["sample"][0], ["1", "a"])
         self.assertEqual(result.data["sample"][1], ["1", "a"])
 
+    async def test_no_runtime_read_of_host_worker_source(self):
+        path = self.write_csv("table.csv", "x\n1\n")
+        with patch.object(Path, "read_text", side_effect=AssertionError("host read")):
+            response = await self.call("data.inspect", path=path)
+        self.assertTrue(response.success, response.error)
+
+    async def test_transform_workbook_csv_and_logs(self):
+        self.write_workbook()
+        path = self.write_csv("cost.csv", "item,cost\napple,25\n")
+        log = self.write_csv("service.log", "online\noffline\n")
+        code = (
+            'prices = {row[0]: int(row[1]) for row in inputs[0]["rows"]}\n'
+            'rows = inputs[1]["First"][1:]\n'
+            'total = sum(prices[name] * qty for name, qty in rows)\n'
+            'result = [total, inputs[2].splitlines(), values["agent"]]'
+        )
+        response = await self.call(
+            "data.run", engine="python", task="total and log", inputs=[path, "/app/files/two.xlsx", log],
+            params={"operation": "transform", "code": code, "values": {"agent": "test"}})
+        self.assertTrue(response.success, response.error)
+        self.assertEqual(response.data["result"]["value"], [25, ["online", "offline"], "test"])
+
+    async def test_rejects_private_paths_and_unsafe_transforms(self):
+        for path in ["/app/.session", "/app/grader/x", "/app/tests/run.py", "/app/.gui_token"]:
+            fixture = self.task_root / path.lstrip("/")
+            fixture.parent.mkdir(parents=True, exist_ok=True)
+            fixture.write_text("fixture", encoding="utf-8")
+            response = await self.call("data.run", engine="linux", task="reject", inputs=[path],
+                                       params={"operation": "stat"})
+            self.assertEqual(response.error.code, "INVALID_INPUT")
+        for code in ["import os", "result = inputs.__class__", "result = open('x')", "result = eval('1')"]:
+            response = await self.call("data.run", engine="python", task="reject", inputs=[],
+                                       params={"operation": "transform", "code": code})
+            self.assertEqual(response.error.code, "INVALID_INPUT")
+
+    async def test_nested_credentials_excluded_across_tools(self):
+        root = self.task_root / "app/files/nested"
+        root.mkdir()
+        for name in (".env.team", "API-KEYS.json", ".gui_token", ".session"):
+            (root / name).write_text("{}", encoding="utf-8")
+        listed = await self.call("data.run", engine="linux", task="list", inputs=["/app/files/nested"],
+                                 params={"operation": "list"})
+        self.assertEqual(listed.data["result"]["entries"], [])
+        for name in (".env.team", "API-KEYS.json", ".gui_token", ".session"):
+            result = await self.call("data.run", engine="python", task="read",
+                                     inputs=["/app/files/nested/" + name],
+                                     params={"operation": "transform", "code": "result = inputs"})
+            self.assertEqual(result.error.code, "INVALID_INPUT")
+
+    async def test_headerless_csv_and_copy_in_output(self):
+        response = await self.call("data.write", path="/app/output/raw.csv",
+                                   content={"header": [], "rows": [[1, 2], [3, 4]]})
+        self.assertTrue(response.success, response.error)
+        response = await self.call("data.write", path="/app/output/nested/raw.csv",
+                                   source="/app/output/raw.csv", content={"operation": "copy"})
+        self.assertTrue(response.success, response.error)
+        self.assertEqual((self.task_root / "app/output/nested/raw.csv").read_bytes(), b"1,2\n3,4\n")
+
+    async def test_sql_join_and_sparse_excel(self):
+        first = self.write_csv("names.csv", "name,id\nA,1\nB,2\n")
+        second = self.write_csv("scores.csv", "id,score\n2,100\n")
+        joined = await self.call("data.run", engine="sql", task="join", inputs=[first, second],
+                                 params={"query": "SELECT name, score FROM data JOIN data2 USING(id)"})
+        self.assertTrue(joined.success, joined.error)
+        self.assertEqual(joined.data["result"]["rows"], [["B", "100"]])
+
+        self.write_workbook()
+        target = "/app/output/result.xlsx"
+        edited = await self.call("data.write", path=target, source="/app/files/two.xlsx",
+                                 content={"cells": [{"sheet": "First", "address": "C5", "value": 9}]})
+        self.assertTrue(edited.success, edited.error)
+        read = await self.call("data.run", engine="excel", task="read", inputs=[target], params={})
+        self.assertTrue(read.success, read.error)
+        rows = read.data["result"]["sheets"]["First"]["rows"]
+        self.assertEqual(rows[2:], [[], [], [None, None, 9]])
+
     async def test_rejects_path_traversal_and_bad_csv_shape(self):
         traversal = await self.call("data.inspect", path="/app/files/../../outside.csv")
         self.assertEqual(traversal.error.code, "INVALID_INPUT")
@@ -114,24 +190,28 @@ class DataHandlerTests(unittest.IsolatedAsyncioTestCase):
         outside.mkdir()
         escaped = outside / "secret.csv"
         escaped.write_text("secret\nvalue\n", encoding="utf-8")
-        link = self.task_root / "app" / "files" / "link.csv"
-        try:
-            os.symlink(escaped, link)
-        except (OSError, NotImplementedError):
-            self.skipTest("symlink creation is not permitted")
-        result = await self.call("data.inspect", path="/app/files/link.csv")
+        def link_directory(source, destination):
+            try:
+                os.symlink(source, destination, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                if sys.platform != "win32":
+                    raise
+                # Windows without Developer Mode still permits directory junctions.
+                from _winapi import CreateJunction
+                CreateJunction(str(source), str(destination))
+
+        link_directory(outside, self.task_root / "app" / "files" / "alias")
+        result = await self.call("data.inspect", path="/app/files/alias/secret.csv")
         self.assertEqual(result.error.code, "INVALID_INPUT")
         output = self.task_root / "app" / "output"
         output.rename(self.task_root / "app" / "output-real")
-        try:
-            os.symlink(outside, output, target_is_directory=True)
-        except (OSError, NotImplementedError):
-            self.skipTest("directory symlink creation is not permitted")
+        link_directory(outside, output)
         result = await self.call(
             "data.write", path="/app/output/result.csv",
             content={"header": ["value"], "rows": [["unsafe"]]},
         )
         self.assertEqual(result.error.code, "INVALID_INPUT")
+        self.assertFalse((outside / "result.csv").exists())
 
     async def test_csv_write_reads_back_exact_order_and_duplicates(self):
         result = await self.call(

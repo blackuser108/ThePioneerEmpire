@@ -1,7 +1,9 @@
+"""Embedded container driver. Importing loads only a source constant."""
+
+DRIVER_SOURCE = r'''
 """Repo-owned container UI driver for web (shop/ERP/mail), gui.local, and Xvfb."""
 from html.parser import HTMLParser
 import hashlib
-import ipaddress
 import json
 import os
 import re
@@ -15,7 +17,6 @@ import urllib.parse
 import urllib.request
 import uuid
 
-_LOCAL_SUFFIXES = (".local", ".internal", ".test", ".localhost")
 _ALLOWED_GUI_ACTIONS = frozenset({"click", "double_click", "drag", "type", "key", "scroll", "wait"})
 
 
@@ -23,20 +24,35 @@ def _fail(code: str, message: str, *, dispatched: bool = False) -> dict:
     return {"error": {"code": code, "message": message}, "dispatched": dispatched}
 
 
-def _is_allowed_url(url: str, allowed_hosts: list[str] | None) -> bool:
-    parsed = urllib.parse.urlparse(url)
-    host = (parsed.hostname or "").lower()
-    if parsed.scheme not in ("http", "https") or not host:
-        return False
-    if allowed_hosts is not None:
-        return host in {h.lower() for h in allowed_hosts}
-    if host in {"localhost", "127.0.0.1", "0.0.0.0"}:
-        return True
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _is_allowed_url(url: str, payload: dict) -> bool:
+    ch = payload["channel"]
+    allowed_hosts = payload.get("allowed_hosts")
     try:
-        ip = ipaddress.ip_address(host)
-        return ip.is_loopback or ip.is_private
+        parsed = urllib.parse.urlsplit(url)
+        if (parsed.scheme != "http" or parsed.username is not None or parsed.fragment
+                or any(ord(c) <= 32 for c in url) or "\\" in url):
+            return False
+        path = urllib.parse.unquote(parsed.path)
+        if ("\\" in path or "%" in path or any(part.startswith(".") for part in path.split("/"))
+                or any(ord(c) < 32 for c in path)):
+            return False
+        if allowed_hosts is not None and parsed.hostname not in allowed_hosts:
+            return False
+        # Offline fixtures opt in explicitly to a single loopback origin.
+        if parsed.hostname == "127.0.0.1" and allowed_hosts == ["127.0.0.1"]:
+            origin = (os.environ.get("TEAM_GUI_BASE_URL") if ch == "gui.local"
+                      else json.loads(os.environ.get("TEAM_WEB_BASE_URLS", "{}")).get(ch))
+            return origin == f"http://{parsed.netloc}"
+        if ch == "gui.local":
+            return parsed.netloc == "gui.local:8000"
+        return ch in ("shop", "erp", "mail") and parsed.netloc == f"{ch}.local:8080"
     except ValueError:
-        return "." not in host or host.endswith(_LOCAL_SUFFIXES)
+        return False
 
 
 def _png_size(data: bytes) -> tuple[int, int] | None:
@@ -169,10 +185,12 @@ def _http_req(url: str, *, method: str = "GET", headers: dict | None = None,
               body: bytes | None = None, timeout: float = 10.0) -> tuple[int, str, bytes]:
     req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        with opener.open(req, timeout=timeout) as resp:
             return resp.status, resp.headers.get("Content-Type", ""), resp.read()
     except urllib.error.HTTPError as exc:
-        return exc.code, exc.headers.get("Content-Type", "") if exc.headers else "", exc.read()
+        with exc:
+            return exc.code, "", b""
 
 
 def _web_url(payload: dict) -> str:
@@ -195,7 +213,7 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         return _fail("UNAVAILABLE", "headless web screenshot driver not configured")
 
     url = _web_url(payload)
-    if not _is_allowed_url(url, payload.get("allowed_hosts")):
+    if not _is_allowed_url(url, payload):
         return _fail("INVALID_INPUT", "disallowed web target host")
 
     sess_file = os.environ.get("TEAM_SESSION_FILE", "/app/.session")
@@ -213,7 +231,7 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             return _fail("UNAVAILABLE", f"web observe failed: {type(exc).__name__}")
         if status in (401, 403):
             return _fail("UNAVAILABLE", f"web auth rejected (HTTP {status})")
-        if status >= 400:
+        if status >= 300:
             return _fail("UNAVAILABLE", f"web HTTP {status}")
         text = raw.decode("utf-8", errors="replace")
         if "json" in ctype.lower() or text.lstrip().startswith("{"):
@@ -252,9 +270,13 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             return _fail("INVALID_INPUT", f"disallowed web act method {method}")
         if spec.get("path"):
             p = str(spec["path"])
+            if any(part.startswith(".") for part in urllib.parse.unquote(urllib.parse.urlsplit(p).path).split("/")):
+                return _fail("INVALID_INPUT", "disallowed web act path")
             post_url = p if p.startswith(("http://", "https://")) else urllib.parse.urljoin(url, p)
-        if not _is_allowed_url(post_url, payload.get("allowed_hosts")):
-            return _fail("INVALID_INPUT", "disallowed web act URL")
+        # Only the pre-observed record has a matching post-action readback.
+        # A different form endpoint needs its own observation, even on this host.
+        if post_url != url or not _is_allowed_url(post_url, payload):
+            return _fail("INVALID_INPUT", "web act must target the observed record")
         if "json" in spec:
             body_bytes = json.dumps(spec["json"]).encode("utf-8")
             post_headers["Content-Type"] = "application/json"
@@ -270,7 +292,7 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         status, _, _ = _http_req(post_url, method=method, headers=post_headers, body=body_bytes, timeout=timeout)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return _fail("UNKNOWN_EFFECT", f"web act transport error: {type(exc).__name__}", dispatched=True)
-    if status >= 500:
+    if 300 <= status < 400 or status >= 500:
         return _fail("UNKNOWN_EFFECT", f"web act HTTP {status}", dispatched=True)
     if status in (409, 412):
         return _fail("STATE_CHANGED", f"web act conflict HTTP {status}", dispatched=False)
@@ -281,7 +303,7 @@ def _handle_web(payload: dict, timeout: float) -> dict:
 
 def _handle_gui_local(payload: dict, timeout: float) -> dict:
     base = os.environ.get("TEAM_GUI_BASE_URL", "http://gui.local:8000").rstrip("/")
-    if not _is_allowed_url(base, payload.get("allowed_hosts")):
+    if not _is_allowed_url(base, payload):
         return _fail("INVALID_INPUT", "disallowed gui.local base URL")
     tok_file = os.environ.get("TEAM_GUI_TOKEN_FILE", "/app/.gui_token")
     if not os.path.isfile(tok_file):
@@ -330,7 +352,7 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
         )
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return _fail("UNKNOWN_EFFECT", f"gui.local action error: {type(exc).__name__}", dispatched=True)
-    if status >= 500:
+    if 300 <= status < 400 or status >= 500:
         return _fail("UNKNOWN_EFFECT", f"gui.local action HTTP {status}", dispatched=True)
     if status >= 400:
         return _fail("VERIFY_FAILED", f"gui.local action rejected HTTP {status}", dispatched=False)
@@ -486,3 +508,4 @@ if __name__ == "__main__":
         out = _fail("INTERNAL", f"driver error: {type(exc).__name__}")
     print(json.dumps(out))
     sys.exit(1 if out.get("error") else 0)
+'''

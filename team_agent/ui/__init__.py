@@ -1,14 +1,13 @@
 """N3: web (shop/ERP/mail), gui.local, and Xvfb UI observe, screenshot, and act."""
 from dataclasses import dataclass, field
 import json
-from pathlib import Path
 import shlex
 from weakref import WeakKeyDictionary
 from ..contracts import Act, Context, Failure, Observe, Request, Result, Shot
 from .validation import is_disallowed_target_or_value, parse_target, redact, safe_screenshot_path
 
-DRIVER_PATH = Path(__file__).with_name("driver.py")
-_DRIVER_SOURCE = DRIVER_PATH.read_text(encoding="utf-8")
+from .driver import DRIVER_SOURCE as _DRIVER_SOURCE
+
 _VALID_CODES = frozenset(
     {"INVALID_INPUT", "UNAVAILABLE", "AMBIGUOUS", "TIMEOUT",
      "STATE_CHANGED", "UNKNOWN_EFFECT", "VERIFY_FAILED", "INTERNAL"}
@@ -264,9 +263,8 @@ async def handle(req: Request, ctx: Context) -> Result:
         post_state = "screen_changed"
 
     if post_state != a.expected_after:
-        if post_state == a.expected_before:
-            session.pending_targets.pop(a.target, None)
-        return _fail(req.call_id, "VERIFY_FAILED",
+        # A lagging page may still show the old state after dispatch.
+        return _fail(req.call_id, "UNKNOWN_EFFECT",
                      f"post-act state {post_state!r} != expected {a.expected_after!r}",
                      retryable=False, evidence=[post_ev])
 
