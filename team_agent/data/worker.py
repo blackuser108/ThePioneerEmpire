@@ -505,11 +505,13 @@ def _run_linux(operation, inputs, params):
     if operation == "wc":
         return {"bytes": len(data), "lines": data.count(b"\n")}
     if operation == "cat":
-        chunk = data[:65536]
+        if path.suffix.lower() in {".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".xlsx", ".zip", ".gz"}:
+            raise DataError("INVALID_INPUT", "cat is for text/csv files; use doc.extract for PDF/images or excel read for XLSX")
+        chunk = data[:16384]
         try:
-            return {"text": chunk.decode("utf-8-sig"), "encoding": "utf-8", "truncated": len(data) > 65536}
+            return {"text": chunk.decode("utf-8-sig"), "encoding": "utf-8", "truncated": len(data) > 16384}
         except UnicodeDecodeError:
-            return {"text": chunk.decode("latin-1"), "encoding": "latin-1", "hex": chunk[:4096].hex(), "truncated": len(data) > 65536}
+            return {"text": chunk.decode("latin-1"), "encoding": "latin-1", "hex": chunk[:4096].hex(), "truncated": len(data) > 16384}
     if operation == "grep":
         needle = params.get("text")
         if not isinstance(needle, str) or not needle:
