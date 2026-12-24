@@ -210,9 +210,12 @@ async def handle(req: Request, ctx: Context) -> Result:
         if path is None or type(w) is not int or type(h) is not int or w <= 0 or h <= 0:
             return _fail(req.call_id, "VERIFY_FAILED", "invalid screenshot metadata", retryable=False)
         ev = str(raw.get("evidence") or f"screenshot {channel} {path} ({w}x{h})")
+        shot_data: dict = {"path": path, "width": w, "height": h}
+        if isinstance(raw.get("state"), str) and raw["state"].strip():
+            shot_data["state"] = redact(raw["state"])[:200]
         return Result(
             version="2.1", call_id=req.call_id, success=True,
-            data={"path": path, "width": w, "height": h}, evidence=[redact(ev)], error=None,
+            data=shot_data, evidence=[redact(ev)], error=None,
         )
 
     # Act: verify preconditions before single-shot dispatch, then read back independently.
@@ -382,6 +385,18 @@ async def handle(req: Request, ctx: Context) -> Result:
     res_data = {"state": post_state, "operation_id": a.operation_id, "verified": True}
     if post_state == "screen_changed" and isinstance(post_raw.get("state"), str) and post_raw["state"].strip():
         res_data["page_state"] = redact(post_raw["state"])[:200]
+    if channel in ("gui.local", "xvfb") and req.timeout_ms >= 3000:
+        try:
+            shot_pl = _base_payload("screenshot", a.target, channel, record_id, element_id,
+                                    display, allowed_channels, allowed_hosts)
+            shot_raw = await _exec_driver(ctx, shot_pl, min(req.timeout_ms, 8000))
+            sp = safe_screenshot_path(shot_raw.get("path"))
+            if sp:
+                res_data["screenshot_path"] = sp
+                if isinstance(shot_raw.get("state"), str) and shot_raw["state"].strip():
+                    res_data["page_state"] = redact(shot_raw["state"])[:200]
+        except (_DriverTimeout, _DriverError):
+            pass
     if "api_response" in dispatch and dispatch["api_response"]:
         res_data["api_response"] = redact(str(dispatch["api_response"]))[:1500]
     if dispatch.get("readback") and str(post_raw.get("evidence", "")).startswith("web POST HTTP 200"):

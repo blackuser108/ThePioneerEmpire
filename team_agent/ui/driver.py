@@ -566,6 +566,7 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                 return _fail("VERIFY_FAILED", "cannot save gui.local screenshot")
             path, w, h = saved
             return {"path": path, "width": w, "height": h, "screen_hash": sha,
+                    "state": f"gui.local|screen:{sha}",
                     "evidence": f"gui.local screenshot {w}x{h} sha={sha}"}
         return {
             "state": f"gui.local|screen:{sha}",
@@ -665,6 +666,7 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
             return _fail("UNAVAILABLE", "xvfb screenshot requires import or scrot")
         path, w, h, sha = shot
         return {"path": path, "width": w, "height": h, "active_target": wname,
+                "state": f"window:{wname}|screen:{sha}",
                 "evidence": f"xvfb {env['DISPLAY']} {wname} {w}x{h} sha={sha}"}
 
     if op == "observe":

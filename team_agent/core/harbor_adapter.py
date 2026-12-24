@@ -16,8 +16,9 @@ except ImportError:  # offline test environments may not have the openai SDK ins
     AsyncOpenAI = None
 
 
-_IMAGE_SCRIPT = """import base64,json,pathlib,sys
+_IMAGE_SCRIPT = """import base64,json,pathlib,shutil,struct,subprocess,sys
 p=pathlib.Path(sys.argv[1])
+grid=len(sys.argv)>2 and sys.argv[2]=='grid'
 r=p.resolve(strict=True)
 roots=(pathlib.Path('/app').resolve(),pathlib.Path('/tmp').resolve())
 if not any(r == root or root in r.parents for root in roots): raise SystemExit('image path outside task')
@@ -28,6 +29,30 @@ elif b.startswith(b'\\xff\\xd8\\xff'): mime='image/jpeg'
 elif b.startswith((b'GIF87a',b'GIF89a')): mime='image/gif'
 elif b.startswith(b'RIFF') and b[8:12] == b'WEBP': mime='image/webp'
 else: raise SystemExit('unsupported image MIME')
+if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
+    try:
+        w,h=struct.unpack('>II',b[16:24])
+        if 200<=w<=2560 and 200<=h<=1600:
+            draws=[]
+            for x in range(50,w,50):
+                if x%100==0:
+                    draws+=['-stroke','rgba(255,0,0,0.40)','-strokewidth','1','-draw',f'line {x},0 {x},{h}',
+                            '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13',
+                            '-draw',f'text {x+2},14 "{x}"','-draw',f'text {x+2},{h-4} "{x}"']
+                else:
+                    draws+=['-stroke','rgba(0,80,255,0.16)','-strokewidth','1','-draw',f'line {x},0 {x},{h}']
+            for y in range(50,h,50):
+                if y%100==0:
+                    draws+=['-stroke','rgba(255,0,0,0.40)','-strokewidth','1','-draw',f'line 0,{y} {w},{y}',
+                            '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13',
+                            '-draw',f'text 2,{y-3} "{y}"','-draw',f'text {w-32},{y-3} "{y}"']
+                else:
+                    draws+=['-stroke','rgba(0,80,255,0.16)','-strokewidth','1','-draw',f'line 0,{y} {w},{y}']
+            out=subprocess.check_output(['convert',str(r),*draws,'png:-'],timeout=5)
+            if out.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and len(out)<=4194304:
+                b=out
+    except Exception:
+        pass
 print(json.dumps({'mime':mime,'data':base64.b64encode(b).decode('ascii')}))
 """
 
@@ -103,11 +128,11 @@ class HarborAdapter:
             stderr = _value(result, "stderr", "")
         return int(code), _text(stdout), _text(stderr)
 
-    async def _image_url(self, path, timeout_ms):
+    async def _image_url(self, path, timeout_ms, *, grid=False):
         if (not isinstance(path, str) or not path.startswith(("/app/", "/tmp/"))
                 or "\\" in path or ".." in path.split("/")):
             raise ValueError("image path must be a normalized /app or /tmp path")
-        command = "python3 -c " + shlex.quote(_IMAGE_SCRIPT) + " " + shlex.quote(path)
+        command = "python3 -c " + shlex.quote(_IMAGE_SCRIPT) + " " + shlex.quote(path) + (" grid" if grid else "")
         code, stdout, stderr = await self.exec(command, timeout_ms)
         if code:
             raise ValueError(f"image read failed: {stderr[:300]}")
