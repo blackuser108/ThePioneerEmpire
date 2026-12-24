@@ -19,13 +19,13 @@ class TokenBudget:
     def _estimate(value):
         if isinstance(value, dict):
             if value.get("type") == "image_url":
-                return 32_000
+                return 4_000
             return sum(TokenBudget._estimate(item) for item in value.values())
         if isinstance(value, (list, tuple)):
             return sum(TokenBudget._estimate(item) for item in value)
         if isinstance(value, str):
             if value.startswith("data:image/"):
-                return 32_000
+                return 4_000
             return (len(value.encode("utf-8")) + 2) // 3
         return 0
 
