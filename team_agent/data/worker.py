@@ -500,6 +500,12 @@ def _run_linux(operation, inputs, params):
         return {"sha256": hashlib.sha256(data).hexdigest()}
     if operation == "wc":
         return {"bytes": len(data), "lines": data.count(b"\n")}
+    if operation == "cat":
+        chunk = data[:65536]
+        try:
+            return {"text": chunk.decode("utf-8-sig"), "encoding": "utf-8", "truncated": len(data) > 65536}
+        except UnicodeDecodeError:
+            return {"text": chunk.decode("latin-1"), "encoding": "latin-1", "hex": chunk[:4096].hex(), "truncated": len(data) > 65536}
     if operation == "grep":
         needle = params.get("text")
         if not isinstance(needle, str) or not needle:
@@ -517,8 +523,11 @@ def _transform_input(raw):
     path = _path(raw)
     suffix = path.suffix.lower()
     if suffix == ".csv":
-        header, rows = _csv(path)
-        return {"header": header, "rows": rows}
+        try:
+            header, rows = _csv(path)
+            return {"header": header, "rows": rows}
+        except DataError:
+            return {"encoding": "latin-1", "raw_text": _read_bytes(path).decode("latin-1")}
     if suffix == ".xlsx":
         archive, _, sheets = _xlsx(path)
         try:
@@ -527,7 +536,10 @@ def _transform_input(raw):
             archive.close()
     if suffix == ".json":
         return json.loads(_read_bytes(path))
-    return _text(path)
+    try:
+        return _text(path)
+    except DataError:
+        return {"encoding": "latin-1", "raw_text": _read_bytes(path).decode("latin-1")}
 
 
 _NODES = (

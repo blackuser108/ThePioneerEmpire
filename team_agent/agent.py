@@ -43,7 +43,7 @@ independent evidence for EACH output. Never claim success when uncertain.
 Use paths from the task. data_run: inputs are paths. python params.operation=transform,
 params.code assigns result using inputs (file contents in order) and values; no imports.
 CSV is {header,rows}, XLSX is {SheetName: rows}, JSON parsed. Read result.value.
-Excel operation read, SQL query, linux operation list/stat/wc/grep/sha256 (params.operation).
+Excel operation read, SQL query, linux operation list/cat/stat/wc/grep/sha256 (params.operation). Use cat for full text/legacy files.
 Use doc_extract (never data_inspect) for .pdf/.png/.jpg. Never read /app/.session; ui_* tools handle session cookies automatically.
 data_write CSV content {header,rows}, text string, XLSX requires source workbook path and content {"cells":[{"sheet":"Sheet1","address":"D5","value":"..."}]}. For .json pass the actual
 JSON object or array as content, without serializing it to a string. qa_verify expected:
