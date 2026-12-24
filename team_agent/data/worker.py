@@ -473,7 +473,19 @@ def _run_sql(inputs, params):
 def _run_linux(operation, inputs, params):
     if len(inputs) != 1:
         raise DataError("INVALID_INPUT", "Linux operations require exactly one /app path")
-    path = _path(inputs[0], exists=operation != "list")
+    raw = inputs[0]
+    if operation == "list" and isinstance(raw, str):
+        stripped = raw.rstrip("/") or "/"
+        if stripped == "/app":
+            app_root = _FS_ROOT / "app"
+            folders = {"files", "output", "config", "du_lieu_cu", "backup", "logs", "chia_se", "ho_so"}
+            if not app_root.is_dir():
+                raise DataError("INVALID_INPUT", "list requires a directory")
+            return {"entries": [{"name": item.name, "directory": True}
+                                for item in sorted(app_root.iterdir(), key=lambda item: item.name)
+                                if item.name in folders and item.is_dir() and not _linked(item)][:1000]}
+        raw = stripped
+    path = _path(raw, exists=operation != "list")
     if operation == "list":
         if not path.is_dir():
             raise DataError("INVALID_INPUT", "list requires a directory")
@@ -607,7 +619,7 @@ def _run(args):
     if args.engine == "sql":
         return _run_sql(args.inputs, params)
     if args.engine == "linux":
-        return _run_linux(params.get("operation", ""), args.inputs, params)
+        return _run_linux(params.get("operation") or args.task or "", args.inputs, params)
     raise DataError("INVALID_INPUT", "unsupported engine")
 
 

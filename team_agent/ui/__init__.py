@@ -175,9 +175,12 @@ async def handle(req: Request, ctx: Context) -> Result:
         if pending_act is not None and state == pending_act.expected_after:
             session.operations[pending_act.operation_id] = "completed"
             session.pending_targets.pop(a.target, None)
+        obs_data: dict = {"state": state, "elements": elements}
+        if isinstance(raw.get("text"), str) and raw["text"].strip():
+            obs_data["text"] = redact(raw["text"])[:12000]
         return Result(
             version="2.1", call_id=req.call_id, success=True,
-            data={"state": state, "elements": elements}, evidence=[redact(ev)], error=None,
+            data=obs_data, evidence=[redact(ev)], error=None,
         )
 
     if isinstance(a, Shot):

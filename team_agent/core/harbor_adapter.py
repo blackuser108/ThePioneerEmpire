@@ -138,24 +138,33 @@ class HarborAdapter:
         if tool_choice is not None:
             kwargs["tool_choice"] = tool_choice
         started = time.monotonic()
-        try:
-            create = self.model_connection.chat.completions.create
-            async with asyncio.timeout(left / 1000):
-                response = await _await(create(**kwargs))
-        except asyncio.CancelledError as exc:
-            self.trajectory.append({
-                "type": "model_error",
-                "error": f"{type(exc).__name__}: cancelled",
-                "elapsed_ms": int((time.monotonic() - started) * 1000),
-            })
-            raise
-        except Exception as exc:
-            self.trajectory.append({
-                "type": "model_error",
-                "error": type(exc).__name__,
-                "elapsed_ms": int((time.monotonic() - started) * 1000),
-            })
-            raise
+        create = self.model_connection.chat.completions.create
+        for attempt, delay in enumerate((2.0, 5.0, None)):
+            left = self.remaining_ms()
+            if left <= 0:
+                raise TimeoutError("task deadline exhausted")
+            kwargs["timeout"] = left / 1000
+            try:
+                async with asyncio.timeout(left / 1000):
+                    response = await _await(create(**kwargs))
+                break
+            except asyncio.CancelledError as exc:
+                self.trajectory.append({
+                    "type": "model_error",
+                    "error": f"{type(exc).__name__}: cancelled",
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                })
+                raise
+            except Exception as exc:
+                self.trajectory.append({
+                    "type": "model_error",
+                    "error": type(exc).__name__,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                })
+                if type(exc).__name__ == "RateLimitError" and delay is not None and self.remaining_ms() > 15_000:
+                    await asyncio.sleep(delay)
+                    continue
+                raise
         usage = _value(response, "usage")
         used = _value(usage, "total_tokens")
         self.budget.settle(reservation, used)

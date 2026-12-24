@@ -138,42 +138,64 @@ class _DomParser(HTMLParser):
         super().__init__()
         self.elements = []
         self.texts = []
+        self.body_chunks = []
+        self._body_len = 0
         self.state = None
         self.title = ""
         self._in_title = False
+        self._skip = 0
         self._cur = None
         self._cur_text = []
 
     def handle_starttag(self, tag, attrs):
         ad = dict(attrs)
+        if tag in ("script", "style", "noscript"):
+            self._skip += 1
         if tag == "title":
             self._in_title = True
         if self.state is None and ad.get("data-state"):
             self.state = ad["data-state"]
         role = ad.get("role") or {"a": "link", "button": "button", "input": "input",
-                                  "select": "select", "textarea": "input"}.get(tag)
+                                  "select": "select", "textarea": "input", "form": "form"}.get(tag)
         if role:
             eid = ad.get("id") or ad.get("name") or ad.get("data-id") or f"{role}-{len(self.elements)+1}"
-            self._cur = {"id": str(eid), "role": str(role), "text": str(ad.get("value") or ad.get("aria-label") or "")}
+            el = {"id": str(eid), "role": str(role), "text": str(ad.get("value") or ad.get("aria-label") or "")}
+            if ad.get("href"):
+                el["href"] = str(ad["href"])
+            if ad.get("action"):
+                el["action"] = str(ad["action"])
+            if ad.get("method"):
+                el["method"] = str(ad["method"]).upper()
             if ad.get("disabled") is not None:
-                self._cur["enabled"] = False
-            self._cur_text = []
+                el["enabled"] = False
+            if tag in ("input", "form"):
+                self.elements.append(el)
+            else:
+                self._cur = el
+                self._cur_text = []
 
     def handle_data(self, data):
+        if self._skip > 0:
+            return
         s = data.strip()
         if not s:
             return
         if self._in_title:
             self.title += (" " if self.title else "") + s
+        if self._body_len < 12000:
+            self.body_chunks.append(s)
+            self._body_len += len(s) + 1
         if self._cur is not None:
             self._cur_text.append(s)
         elif len(self.texts) < 20:
             self.texts.append(s)
 
     def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript") and self._skip > 0:
+            self._skip -= 1
         if tag == "title":
             self._in_title = False
-        if self._cur is not None and tag in ("a", "button", "input", "select", "textarea"):
+        if self._cur is not None and tag in ("a", "button", "select", "textarea"):
             if self._cur_text:
                 self._cur["text"] = " ".join(self._cur_text)
             self.elements.append(self._cur)
@@ -252,6 +274,7 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         return {
             "state": state[:200],
             "elements": parser.elements,
+            "text": " | ".join(parser.body_chunks)[:12000],
             "record_id": payload["record_id"],
             "evidence": f"web html observe HTTP {status}",
         }
