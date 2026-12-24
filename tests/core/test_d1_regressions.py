@@ -193,5 +193,24 @@ class QaAndHybridRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("/app/output/a.json", st.repairs)
 
 
+
+
+class GuiActionSchemaTests(unittest.TestCase):
+    def test_build_gui_action_matches_btc_env_api_schema(self):
+        from team_agent.ui.driver import DRIVER_SOURCE
+        ns = {}
+        exec(DRIVER_SOURCE, ns)
+        build = ns["_build_gui_action"]
+        self.assertEqual(build("click", "420,300"), {"type": "click", "x": 420, "y": 300})
+        self.assertEqual(build("double_click", "100,200"), {"type": "double_click", "x": 100, "y": 200})
+        self.assertEqual(build("drag", "10,20->30,40"), {"type": "drag", "x": 10, "y": 20, "to_x": 30, "to_y": 40})
+        self.assertEqual(build("type", "hello"), {"type": "type", "text": "hello"})
+        self.assertEqual(build("key", "Ctrl+S"), {"type": "key", "keys": ["ctrl", "s"]})
+        self.assertEqual(build("scroll", "640,360,-4"), {"type": "scroll", "x": 640, "y": 360, "dy": -4})
+        self.assertEqual(build("scroll", "down"), {"type": "scroll", "x": 640, "y": 360, "dy": 3})
+        self.assertEqual(build("wait", "500"), {"type": "wait", "seconds": 0.5})
+        self.assertEqual(build("wait", "2"), {"type": "wait", "seconds": 2.0})
+
+
 if __name__ == "__main__":
     unittest.main()

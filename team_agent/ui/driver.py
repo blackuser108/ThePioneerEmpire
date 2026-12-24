@@ -94,9 +94,9 @@ def _parse_drag(value: str) -> tuple[int, int, int, int] | None:
     if raw.startswith("{"):
         try:
             obj = json.loads(raw)
-            keys = ("x1", "y1", "x2", "y2")
-            if all(type(obj.get(k)) is int for k in keys):
-                return tuple(obj[k] for k in keys)  # type: ignore[return-value]
+            for keys in (("x", "y", "to_x", "to_y"), ("x1", "y1", "x2", "y2")):
+                if all(type(obj.get(k)) is int for k in keys):
+                    return tuple(obj[k] for k in keys)  # type: ignore[return-value]
         except ValueError:
             return None
     m = re.match(r"^(-?\d+)\s*,\s*(-?\d+)\s*(?:->|:)\s*(-?\d+)\s*,\s*(-?\d+)$", raw)
@@ -106,31 +106,97 @@ def _parse_drag(value: str) -> tuple[int, int, int, int] | None:
 def _build_gui_action(action: str, value: str) -> dict | None:
     if action not in _ALLOWED_GUI_ACTIONS:
         return None
+    raw = (value or "").strip()
     if action in ("click", "double_click"):
-        xy = _parse_xy(value)
-        return {"action": action, "x": xy[0], "y": xy[1]} if xy else None
+        xy = _parse_xy(raw)
+        if not xy:
+            return None
+        out: dict = {"type": action, "x": xy[0], "y": xy[1]}
+        if action == "click" and raw.startswith("{"):
+            try:
+                obj = json.loads(raw)
+                if obj.get("button") in ("left", "middle", "right"):
+                    out["button"] = obj["button"]
+            except ValueError:
+                pass
+        return out
     if action == "drag":
-        coords = _parse_drag(value)
+        coords = _parse_drag(raw)
         if not coords:
             return None
-        return {"action": "drag", "x1": coords[0], "y1": coords[1], "x2": coords[2], "y2": coords[3]}
+        return {"type": "drag", "x": coords[0], "y": coords[1], "to_x": coords[2], "to_y": coords[3]}
     if action == "type":
-        return {"action": "type", "text": value}
-    if action == "key":
-        return {"action": "key", "key": value.strip()} if value.strip() else None
-    if action == "scroll":
-        raw = value.strip()
+        text = value
         if raw.startswith("{"):
             try:
                 obj = json.loads(raw)
-                return {"action": "scroll", **obj}
+                if isinstance(obj, dict) and isinstance(obj.get("text"), str):
+                    text = obj["text"]
             except ValueError:
+                pass
+        return {"type": "type", "text": text} if text else None
+    if action == "key":
+        if not raw:
+            return None
+        keys = None
+        if raw.startswith(("[", "{")):
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, list) and all(isinstance(k, str) and k.strip() for k in obj):
+                    keys = [k.strip().lower() for k in obj]
+                elif isinstance(obj, dict) and isinstance(obj.get("keys"), list):
+                    keys = [str(k).strip().lower() for k in obj["keys"] if str(k).strip()]
+                elif isinstance(obj, dict) and isinstance(obj.get("key"), str):
+                    keys = [p.strip().lower() for p in re.split(r"[+\s]+", obj["key"].strip()) if p.strip()]
+            except ValueError:
+                pass
+        if not keys:
+            keys = [p.strip().lower() for p in re.split(r"[+\s]+", raw) if p.strip()]
+        return {"type": "key", "keys": keys} if keys else None
+    if action == "scroll":
+        x, y, dy = 640, 360, 3
+        if raw.startswith("{"):
+            try:
+                obj = json.loads(raw)
+                x = int(obj.get("x", 640))
+                y = int(obj.get("y", 360))
+                if "dy" in obj:
+                    dy = int(obj["dy"])
+                else:
+                    amt = int(obj.get("amount", obj.get("delta", 3)))
+                    dy = -abs(amt) if str(obj.get("direction", "down")).lower() == "up" else abs(amt)
+            except (ValueError, TypeError):
                 return None
-        direction = "up" if raw.startswith("-") or raw.lower().startswith("up") else "down"
-        nums = re.findall(r"\d+", raw)
-        return {"action": "scroll", "direction": direction, "amount": int(nums[0]) if nums else 3}
-    ms = int(value) if value.strip().isdigit() else 500
-    return {"action": "wait", "ms": max(1, min(ms, 10000))}
+        else:
+            m3 = re.match(r"^(\d+)\s*,\s*(\d+)\s*,\s*(-?\d+)$", raw)
+            if m3:
+                x, y, dy = int(m3.group(1)), int(m3.group(2)), int(m3.group(3))
+            else:
+                nums = re.findall(r"\d+", raw)
+                amt = int(nums[0]) if nums else 3
+                dy = -amt if (raw.startswith("-") or raw.lower().startswith("up")) else amt
+        if dy == 0:
+            dy = 3
+        dy = max(-10, min(10, dy))
+        return {"type": "scroll", "x": x, "y": y, "dy": dy}
+    # wait: env_api expects seconds in (0, 10]
+    sec = 1.0
+    if raw.startswith("{"):
+        try:
+            obj = json.loads(raw)
+            if "seconds" in obj:
+                sec = float(obj["seconds"])
+            elif "ms" in obj:
+                sec = float(obj["ms"]) / 1000.0
+        except (ValueError, TypeError):
+            pass
+    elif raw:
+        try:
+            v = float(raw)
+            sec = v / 1000.0 if v > 10 else v
+        except ValueError:
+            pass
+    return {"type": "wait", "seconds": max(0.1, min(sec, 10.0))}
 
 
 class _DomParser(HTMLParser):
@@ -513,7 +579,7 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
     if body is None:
         return _fail("INVALID_INPUT", f"invalid gui.local action/value for {payload['action']}")
     try:
-        status, _, _ = _http_req(
+        status, _, resp_body = _http_req(
             f"{base}/v1/action", method="POST",
             headers={**auth, "Content-Type": "application/json"},
             body=json.dumps(body).encode("utf-8"), timeout=timeout,
@@ -523,8 +589,10 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
     if 300 <= status < 400 or status >= 500:
         return _fail("UNKNOWN_EFFECT", f"gui.local action HTTP {status}", dispatched=True)
     if status >= 400:
-        return _fail("VERIFY_FAILED", f"gui.local action rejected HTTP {status}", dispatched=False)
-    return {"ok": True, "evidence": f"gui.local {body['action']} HTTP {status}"}
+        detail = " ".join(resp_body.decode("utf-8", errors="replace").split())[:300]
+        msg = f"gui.local action rejected HTTP {status}: {detail}" if detail else f"gui.local action rejected HTTP {status}"
+        return _fail("VERIFY_FAILED", msg, dispatched=False)
+    return {"ok": True, "evidence": f"gui.local {body['type']} HTTP {status}"}
 
 
 def _run_cmd(argv: list[str], env: dict, timeout: float) -> subprocess.CompletedProcess:

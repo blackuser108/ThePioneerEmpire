@@ -234,7 +234,15 @@ async def handle(req: Request, ctx: Context) -> Result:
     if pre_state == a.expected_after:
         return _fail(req.call_id, "STATE_CHANGED", f"target already in expected_after state {pre_state!r}", retryable=False)
     last_post_st = session.last_post_state.get(a.target)
-    if pre_state != a.expected_before and not (last_post_st and a.expected_before == last_post_st):
+    pre_text = pre_raw.get("text") if isinstance(pre_raw.get("text"), str) else ""
+    web_text_match = (
+        channel in ("shop", "erp", "mail", "web")
+        and bool(pre_text)
+        and (a.expected_before == pre_text
+             or a.expected_before.startswith(pre_state + " | ")
+             or (pre_text.startswith(pre_state + " | ") and len(a.expected_before) >= 6 and a.expected_before in pre_text))
+    )
+    if pre_state != a.expected_before and not (last_post_st and a.expected_before == last_post_st) and not web_text_match:
         return _fail(req.call_id, "STATE_CHANGED", f"expected {a.expected_before!r}, observed {pre_state!r}", retryable=False)
     if element_id and pre_elements:
         matches = [el for el in pre_elements if el["id"] == element_id]
