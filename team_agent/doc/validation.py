@@ -115,7 +115,7 @@ def build_extract_prompt(
 
     lines.extend([
         "",
-        "If a requested field refers to multiple rows/items in a table or list, return a JSON array of all matching values/objects.",
+        "For multi-row fields, put the JSON array inside the single field object value (e.g. {\"value\":[...],\"page\":1,\"region\":\"table\",\"uncertain\":false,\"reason\":\"ok\"}), keeping reason <=10 words.",
         "Return ONLY valid JSON (no intro prose) matching this exact object schema:",
         "{",
         '  "fields": {',
@@ -167,6 +167,16 @@ def _normalize_entries(parsed: dict, fields: list[str]) -> dict[str, dict]:
             item = raw_fields.get(name)
             if isinstance(item, dict):
                 out[name] = item
+            elif isinstance(item, list) and item and all(isinstance(x, dict) and "value" in x for x in item):
+                pages_found = [x.get("page") for x in item if type(x.get("page")) is int]
+                regions = [str(x.get("region")) for x in item if x.get("region")]
+                out[name] = {
+                    "value": [x.get("value") for x in item],
+                    "page": pages_found[0] if pages_found else None,
+                    "region": regions[0] if regions else "table",
+                    "uncertain": any(bool(x.get("uncertain")) for x in item),
+                    "reason": "collapsed multi-row extraction",
+                }
             else:
                 out[name] = {"value": None, "page": None, "region": None, "uncertain": True,
                              "reason": "field missing from model response"}

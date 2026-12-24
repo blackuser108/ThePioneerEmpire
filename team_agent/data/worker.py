@@ -617,6 +617,7 @@ _NODES = (
     ast.And, ast.Or, ast.Not, ast.Compare, ast.Eq, ast.NotEq, ast.Lt, ast.LtE,
     ast.Gt, ast.GtE, ast.In, ast.NotIn, ast.Is, ast.IsNot, ast.Call, ast.keyword,
     ast.Attribute, ast.JoinedStr, ast.FormattedValue, ast.Lambda, ast.arguments, ast.arg,
+    ast.FunctionDef, ast.Return, ast.Pow,
 )
 _METHODS = set("""
     strip lstrip rstrip lower upper casefold title isdigit isalpha startswith endswith
@@ -705,11 +706,20 @@ def _json_loads(text):
     return json.loads(text)
 
 
+def _weekday(year, month, day):
+    import datetime
+    return datetime.date(int(year), int(month), int(day)).weekday()
+
+
 _BUILTINS = {func.__name__: func for func in (
-    abs, all, any, bool, chr, dict, enumerate, filter, float, int, len, list, map, max,
-    min, ord, range, reversed, round, set, sorted, str, sum, tuple, zip,
+    abs, all, any, bool, chr, dict, divmod, enumerate, filter, float, frozenset, int,
+    isinstance, len, list, map, max, min, ord, pow, range, reversed, round, set, sorted,
+    str, sum, tuple, zip,
 )}
 _BUILTINS.update({
+    "floor": math.floor,
+    "ceil": math.ceil,
+    "weekday": _weekday,
     "re_findall": _re_findall,
     "re_sub": _re_sub,
     "json_loads": _json_loads,
@@ -731,17 +741,24 @@ def _transform(inputs, params):
                 resource.setrlimit(key, (limit, hard))
     try:
         tree = ast.parse(code)
+        defined_funcs = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef):
+                if node.name.startswith("_") or node.decorator_list:
+                    raise DataError("INVALID_INPUT", "private or decorated functions are forbidden")
+                defined_funcs.add(node.name)
         for node in ast.walk(tree):
             if not isinstance(node, _NODES):
                 raise DataError("INVALID_INPUT", f"unsupported transform syntax: {type(node).__name__}")
             if isinstance(node, ast.Name) and node.id.startswith("_"):
                 raise DataError("INVALID_INPUT", "private names are forbidden")
             if isinstance(node, ast.Attribute) and node.attr not in _METHODS:
-                raise DataError("INVALID_INPUT", "unsupported transform method")
+                raise DataError("INVALID_INPUT", f"unsupported transform method: {node.attr}")
             if isinstance(node, ast.Call):
                 if not (isinstance(node.func, ast.Attribute) or
-                        isinstance(node.func, ast.Name) and node.func.id in _BUILTINS):
-                    raise DataError("INVALID_INPUT", "unsupported transform function")
+                        isinstance(node.func, ast.Name) and (node.func.id in _BUILTINS or node.func.id in defined_funcs)):
+                    fname = node.func.id if isinstance(node.func, ast.Name) else type(node.func).__name__
+                    raise DataError("INVALID_INPUT", f"unsupported transform function: {fname}")
         scope = {"__builtins__": _BUILTINS.copy(), "inputs": [_transform_input(p) for p in inputs],
                  "values": params.get("values", {})}
         exec(compile(tree, "<transform>", "exec"), scope, scope)

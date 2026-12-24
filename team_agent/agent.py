@@ -258,6 +258,7 @@ class TeamAgent(BaseAgent):
             {"role": "user", "content": instruction},
         ]
         last_verdict = None
+        nudges = 0
 
         for _ in range(64):
             try:
@@ -286,7 +287,18 @@ class TeamAgent(BaseAgent):
             messages.append(_assistant_record(message))
             if not calls:
                 answer = _value(message, "content")
-                status = "PASS" if last_verdict == "PASS" and state.complete() and not core.blocked else "BLOCKED"
+                done = last_verdict == "PASS" and state.complete() and not core.blocked
+                if not done and not core.blocked and nudges < 2 and not state.written and (state.observed or adapter.sources) and adapter.remaining_ms() > 75_000:
+                    nudges += 1
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Task is not complete yet: required outputs are not all written and verified with qa_verify. "
+                            "Do not stop with text only; continue calling tools (data_run, ui_act, data_write, qa_verify)."
+                        ),
+                    })
+                    continue
+                status = "PASS" if done else "BLOCKED"
                 trajectory.append({
                     "type": "finished", "status": status,
                     "answer": answer, "elapsed_ms": int((time.monotonic() - started) * 1000),
