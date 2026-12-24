@@ -152,6 +152,8 @@ def _build_gui_action(action: str, value: str) -> dict | None:
                 pass
         if not keys:
             keys = [p.strip().lower() for p in re.split(r"[+\s]+", raw) if p.strip()]
+        _kmap = {"minus": "-", "dash": "-", "plus": "=", "equal": "=", "equals": "=", "slash": "/"}
+        keys = [_kmap.get(k, k) for k in keys]
         return {"type": "key", "keys": keys} if keys else None
     if action == "scroll":
         x, y, dy = 640, 360, 3
