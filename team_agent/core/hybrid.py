@@ -164,9 +164,9 @@ class RunState:
                 except Exception:
                     pass
         est_tokens = sum(len(_json.dumps(m, ensure_ascii=False).encode("utf-8")) for m in trimmed) // 3
-        if est_tokens < 14_000 and len(trimmed) < 34:
+        if est_tokens < 26_000 and len(trimmed) < 160:
             return trimmed
-        index = max(2, len(trimmed) - 16)
+        index = max(2, len(trimmed) - 32)
         while index < len(trimmed) and trimmed[index]["role"] != "assistant":
             index += 1
         if index == len(trimmed):
