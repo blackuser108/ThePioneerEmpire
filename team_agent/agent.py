@@ -235,16 +235,21 @@ class TeamAgent(BaseAgent):
     def _connection(self):
         return self.model_connection
 
-    def _model(self):
+    def _model(self, instruction: str = ""):
         allowed = [item.strip() for item in os.environ.get("VNPTAI_MODELS", "").split(",") if item.strip()]
         if not allowed:
             raise RuntimeError("VNPTAI_MODELS is required; use only models supplied by the kit")
-        default_model = next((m for m in allowed if m.endswith("/v-pro") or m == "v-pro"), allowed[0])
+        flash_model = next((m for m in allowed if m.endswith("/v-flash") or m == "v-flash"), None)
+        pro_model = next((m for m in allowed if m.endswith("/v-pro") or m == "v-pro"), None)
+        default_model = pro_model or allowed[0]
         explicit_env = os.environ.get("TEAM_MODEL", "").strip()
+        is_gui_desktop = bool(instruction and "gui.local" in TaskProfile.parse(instruction).channels)
         if explicit_env:
             configured = explicit_env
-        elif any(m.endswith("/v-pro") or m == "v-pro" for m in allowed):
-            configured = default_model
+        elif is_gui_desktop and flash_model:
+            configured = flash_model
+        elif pro_model:
+            configured = pro_model
         else:
             configured = getattr(self._connection(), "model_id", None) or self.model_name or default_model
         if isinstance(configured, str) and configured.startswith("openai/"):
@@ -259,7 +264,7 @@ class TeamAgent(BaseAgent):
     async def run(self, instruction, environment, context):
         if not isinstance(instruction, str) or not instruction.strip():
             raise ValueError("task instruction is empty")
-        model = self._model()
+        model = self._model(instruction)
         connection = self._connection()
         if connection is None:
             raise RuntimeError("Harbor did not provide model_connection")
@@ -348,7 +353,7 @@ class TeamAgent(BaseAgent):
                 from .ui.validation import parse_target as _pt
                 acted_ch = {_pt(t[3:])[0] for t in state.actions & state.verified}
                 missing_mut = sorted(state.profile.mutations - acted_ch)
-                if not done and not core.blocked and not state.repairs and nudges < 8 and (not state.written or bool(missing_mut) or bool(state.written - state.verified)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 25_000:
+                if not done and not core.blocked and not state.repairs and nudges < 8 and (not state.written or bool(missing_mut) or bool(state.written - state.verified)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 4_000:
                     nudges += 1
                     missing_ver = sorted((state.written | state.profile.outputs) - state.verified)
                     valid_ev = sorted(adapter.sources)[:6]

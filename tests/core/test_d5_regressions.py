@@ -137,5 +137,15 @@ class D5Round2Tests(unittest.TestCase):
         self.assertEqual(ns["_build_gui_action"]("click", "273,724"), {"type": "click", "x": 273, "y": 719})
 
 
+
+    def test_gui_local_routes_to_v_flash_when_allowed(self):
+        from team_agent.agent import TeamAgent
+        ag = TeamAgent.__new__(TeamAgent)
+        models = "vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-flash,vnptai-hackathon-2026/v-pro"
+        with patch.dict(os.environ, {"VNPTAI_MODELS": models}, clear=False):
+            self.assertEqual(ag._model("Open http://gui.local:8000 desktop"), "vnptai-hackathon-2026/v-flash")
+            self.assertEqual(ag._model("Open http://shop.local:8080/quan-ly"), "vnptai-hackathon-2026/v-pro")
+
+
 if __name__ == "__main__":
     unittest.main()
