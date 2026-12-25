@@ -81,6 +81,10 @@ class TaskProfile:
             channel, _, _, display = parse_target(target)
             if channel not in self.channels or display not in (None, ":99"):
                 raise ValueError("target channel not in instruction")
+        if tool == "data.run" and self.channels == {"gui.local"}:
+            code = str((args.get("params") or {}).get("code") or "")
+            if "web_get(" in code or "web_download(" in code:
+                raise ValueError("gui.local task: web apps live ONLY inside Chromium — click links in Chromium, never call web_get/web_download")
 
 
 @dataclass

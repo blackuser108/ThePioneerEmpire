@@ -145,5 +145,10 @@ class D6RegressionTests(unittest.TestCase):
         self.assertEqual(res_bad.data["verdict"], "BLOCKED", res_bad)
         self.assertNotIn("/app/output/answer.json", " ".join(res_bad.data["issues"]))
 
+    def test_gui_local_guard_blocks_web_get_in_data_run(self):
+        prof = TaskProfile.parse("Mở Chromium tại http://gui.local:8000 và ghi /app/output/answer.json")
+        with self.assertRaises(ValueError):
+            prof.guard("data.run", {"engine": "python", "params": {"code": "result = web_get('http://erp.local:8080/')"}})
+
 if __name__ == "__main__":
     unittest.main()
