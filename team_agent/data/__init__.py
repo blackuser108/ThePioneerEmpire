@@ -54,7 +54,13 @@ async def handle(req: Request, ctx: Context) -> Result:
                 return _transport_failure(req, "UNKNOWN_EFFECT",
                                           "task container failed after dispatch; read output before retrying")
             return _transport_failure(req, "INTERNAL", "task container data operation failed")
-        response = json.loads(stdout, parse_constant=_reject_json_constant)
+        try:
+            response = json.loads(stdout, parse_constant=_reject_json_constant)
+        except ValueError:
+            tail = stdout.strip().splitlines()[-1] if stdout.strip() else ""
+            if not tail.startswith("{"):
+                raise
+            response = json.loads(tail, parse_constant=_reject_json_constant)
         result = Result.model_validate(response)
         if result.call_id != req.call_id or result.version != req.version:
             raise ValueError("task container returned a mismatched response")

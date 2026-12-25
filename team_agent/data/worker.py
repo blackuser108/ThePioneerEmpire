@@ -20,8 +20,10 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+import warnings
 import xml.etree.ElementTree as ET
 import zipfile
+warnings.filterwarnings("ignore")
 from types import SimpleNamespace
 Failure = Result = SimpleNamespace
 _FS_ROOT = Path("/")

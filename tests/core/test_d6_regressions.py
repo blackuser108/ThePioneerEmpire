@@ -69,5 +69,45 @@ class D6RegressionTests(unittest.TestCase):
                 self.assertEqual(sent, [{"type": "click", "x": 415, "y": 278}, {"type": "click", "x": 400, "y": 329}])
 
 
+    def test_data_run_ignores_python312_syntax_warning_in_regex_string(self):
+        import asyncio
+        import subprocess
+        from team_agent.contracts import Request
+        from team_agent.data import handle as data_handle
+
+        class MergedCtx:
+            async def exec(self, command, timeout_ms):
+                cp = subprocess.run(command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                return cp.returncode, cp.stdout, ""
+
+        req = Request(
+            version="2.1", call_id="c-warn", timeout_ms=10000,
+            args={
+                "tool": "data.run", "engine": "python", "task": "regex",
+                "inputs": [],
+                "params": {
+                    "operation": "transform",
+                    "code": "t = re_sub('\\s+', ' ', 'a   b\t c')\nresult = t",
+                },
+            },
+        )
+        res = asyncio.run(data_handle(req, MergedCtx()))
+        self.assertTrue(res.success, res.error)
+        self.assertEqual(res.data["result"]["value"], "a b c")
+
+    def test_ui_act_normalizes_triple_click_and_hotkey_aliases(self):
+        from team_agent.agent import _tool_arguments
+
+        a1 = _tool_arguments("ui.act", json.dumps({
+            "target": "gui.local:desktop", "action": "triple_click", "value": "100,200",
+            "expected_before": "s1", "expected_after": "screen_changed", "operation_id": "op1",
+        }))
+        self.assertEqual(a1["action"], "double_click")
+        a2 = _tool_arguments("ui.act", json.dumps({
+            "target": "gui.local:desktop", "action": "hotkey", "value": "ctrl+w",
+            "expected_before": "s1", "expected_after": "screen_changed", "operation_id": "op2",
+        }))
+        self.assertEqual(a2["action"], "key")
+
 if __name__ == "__main__":
     unittest.main()
