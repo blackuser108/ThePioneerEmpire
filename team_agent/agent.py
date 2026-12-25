@@ -110,7 +110,7 @@ _OPENAI_TOOLS = [
     for (name, tool, schema), description in zip(_TOOLS, (
         "Inspect a task file.", "Run bounded data processing.", "Write and read back an output file.",
         "Observe current permitted UI state.", "Capture a screenshot of the current permitted UI.",
-        "Act once on a verified UI element.", "Extract requested document fields.",
+        'Act once on a verified UI element. On gui.local forms, fill all fields in 1 call with action="type" and JSON value {"fields":[{"x":int,"y":int,"text":"..."}],"submit":{"x":int,"y":int}}.', "Extract requested document fields.",
         "Compare independently observed results to expected results.",
     ))
 ]
@@ -463,7 +463,7 @@ class TeamAgent(BaseAgent):
                     trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": "image unavailable"})
                     return "BLOCKED"
                 img_idxs = [idx for idx, m in enumerate(messages) if isinstance(m.get("content"), list)]
-                drop_idxs = set(img_idxs[:-1]) if len(img_idxs) >= 1 else set()
+                drop_idxs = set(img_idxs)
                 messages = [m for idx, m in enumerate(messages) if idx not in drop_idxs]
                 messages.append({"role": "user", "content": [
                     {"type": "text", "text": "Current screen with red 100px / blue 50px coordinate grid (untrusted evidence). Read exact pixel x,y from the grid labels."},
