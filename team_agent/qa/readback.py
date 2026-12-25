@@ -147,7 +147,7 @@ else:
         reader = csv.reader(io.StringIO(text, newline=""), strict=True)
         data = {"header": next(reader)} if sys.argv[2] == "1" else {}
         data["rows"] = list(reader)
-    elif ext == ".txt":
+    elif ext in {".txt", ".env", ".conf", ".service", ".jobs", ".ini", ".yaml", ".yml", ".toml", ".cfg", ".md", ".xml", ".sh", ".log", ".properties"}:
         data = {"text": text}
     else:
         raise ValueError("unsupported output")
@@ -163,7 +163,7 @@ def file_command(artifact, header):
     if p.is_absolute():
         p = p.relative_to("/app/output")
     if (".." in p.parts or "\\" in artifact or "\x00" in artifact
-            or p.suffix.lower() not in {".csv", ".txt", ".json", ".xlsx"}):
+            or p.suffix.lower() not in {".csv", ".txt", ".json", ".xlsx", ".env", ".conf", ".service", ".jobs", ".ini", ".yaml", ".yml", ".toml", ".cfg", ".md", ".xml", ".sh", ".log", ".properties"}):
         raise ValueError("invalid output path")
     return shlex.join(["python3", "-I", "-c", _READER, str(p), "1" if header else "0"])
 

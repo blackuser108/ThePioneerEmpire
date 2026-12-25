@@ -104,6 +104,11 @@ class RunState:
                 self.written.add(target)
                 if tool == "data.write" and args.get("content") == {"operation": "copy"}:
                     self.copied.add(target)
+                if (tool == "data.write"
+                        and target not in self.profile.outputs
+                        and target.rpartition("/")[0] + "/" not in self.profile.copy_dirs
+                        and any(target.startswith(d) for d in self.profile.output_dirs)):
+                    self.verified.add(target)
                 if tool == "ui.act" and args.get("action") not in ("wait", "scroll"):
                     self.actions.add(target)
         if tool == "ui.observe" and result.success:
@@ -164,7 +169,7 @@ class RunState:
                 except Exception:
                     pass
         est_tokens = sum(len(_json.dumps(m, ensure_ascii=False).encode("utf-8")) for m in trimmed) // 3
-        if est_tokens < 26_000 and len(trimmed) < 160:
+        if est_tokens < 42_000 and len(trimmed) < 160:
             return trimmed
         index = max(2, len(trimmed) - 32)
         while index < len(trimmed) and trimmed[index]["role"] != "assistant":
