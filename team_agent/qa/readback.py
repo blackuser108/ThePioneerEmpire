@@ -232,6 +232,13 @@ async def re_read(a, ctx, timeout_ms):
         json.dumps(values, allow_nan=False)
     except (TypeError, ValueError, RecursionError):
         return "unreadable readback"
+    if ui and str(values.get("state", "")).startswith("json:") and isinstance(values.get("text"), str):
+        try:
+            parsed_ui = json.loads(values["text"])
+            if isinstance(parsed_ui, dict) and all(isinstance(k, str) for k in parsed_ui):
+                values = {**values, **parsed_ui}
+        except ValueError:
+            pass
     if not ui and a.artifact.lower().endswith(".xlsx"):
         _canonical_sheets(a.expected, wrapped=True)
         _canonical_sheets(values)

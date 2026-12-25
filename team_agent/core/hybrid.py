@@ -157,7 +157,15 @@ class RunState:
         if len(messages) <= 6:
             return messages
         trimmed = list(messages)
-        raw_est = sum(len(_json.dumps(m, ensure_ascii=False).encode("utf-8")) for m in trimmed) // 3
+        def _msg_tokens(msg):
+            c = msg.get("content")
+            if isinstance(c, list):
+                return sum(1500 if (isinstance(pt, dict) and pt.get("type") == "image_url")
+                           else len(_json.dumps(pt, ensure_ascii=False).encode("utf-8")) // 3
+                           for pt in c)
+            return len(_json.dumps(msg, ensure_ascii=False).encode("utf-8")) // 3
+
+        raw_est = sum(_msg_tokens(m) for m in trimmed)
         tight = raw_est >= 24_000
         recent_cutoff = max(2, len(trimmed) - (10 if tight else 12))
         data_run_cap = 2600 if tight else 12_000
@@ -190,7 +198,7 @@ class RunState:
                         trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
                 except Exception:
                     pass
-        est_tokens = sum(len(_json.dumps(m, ensure_ascii=False).encode("utf-8")) for m in trimmed) // 3
+        est_tokens = sum(_msg_tokens(m) for m in trimmed)
         if est_tokens < 42_000 and len(trimmed) < 160:
             return trimmed
         index = max(2, len(trimmed) - 32)

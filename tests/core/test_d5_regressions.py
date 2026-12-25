@@ -286,5 +286,53 @@ class D5Round2Tests(unittest.TestCase):
         compacted = st.compact(msgs)
         self.assertIn("KEEP_ME_INTACT", compacted[2]["content"])
 
+    def test_compact_does_not_evict_gui_history_due_to_base64_screenshot_size(self):
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("Mở http://gui.local:8000 và ghi /app/output/answer.json")
+        st = RunState(prof)
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "assistant", "content": "CRITICAL_RULE_M501_KHO_A_21"},
+        ] + [{"role": "assistant", "content": f"step {i}"} for i in range(40)] + [
+            {"role": "user", "content": [
+                {"type": "text", "text": "Current screen"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64," + ("A" * 240_000)}},
+            ]},
+        ]
+        compacted = st.compact(msgs)
+        self.assertEqual(len(compacted), len(msgs))
+        self.assertEqual(compacted[2]["content"], "CRITICAL_RULE_M501_KHO_A_21")
+
+    def test_qa_readback_merges_json_api_ui_response_fields(self):
+        import asyncio
+        from team_agent.contracts import Request
+        from team_agent.qa import handle as qa_handle
+
+        class Ctx:
+            sources = {"/app/files/bang_gia.xlsx"}
+            copies = {}
+            instruction = "Tạo đơn tại http://shop.local:8080/"
+
+            async def exec(self, cmd, timeout_ms):
+                return 0, "", ""
+
+            async def readback(self, target, timeout_ms):
+                return {
+                    "state": "json:/api/v1/orders/DH-40101",
+                    "elements": [],
+                    "text": json.dumps({"id": "DH-40101", "customerId": "KH-205", "lines": [{"sku": "A", "quantity": 2}]}),
+                }
+
+        req = Request(
+            version="2.1", call_id="c1", timeout_ms=5000,
+            args={"tool": "qa.verify", "artifact": "ui:shop:/api/v1/orders/DH-40101",
+                  "mode": "subset", "expected": {"customerId": "KH-205"},
+                  "observed": {}, "evidence": ["/app/files/bang_gia.xlsx"], "uncertain": []},
+        )
+        res = asyncio.run(qa_handle(req, Ctx()))
+        self.assertEqual(res.data["verdict"], "PASS", res)
+
 if __name__ == "__main__":
     unittest.main()

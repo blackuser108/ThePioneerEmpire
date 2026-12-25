@@ -356,7 +356,7 @@ class TeamAgent(BaseAgent):
                 from .ui.validation import parse_target as _pt
                 acted_ch = {_pt(t[3:])[0] for t in state.actions & state.verified}
                 missing_mut = sorted(state.profile.mutations - acted_ch)
-                if not done and not core.blocked and not state.repairs and nudges < 8 and (not state.written or bool(missing_mut) or bool(state.written - state.verified)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 4_000:
+                if not done and not core.blocked and not (set(state.repairs) & (state.written | state.profile.outputs)) and nudges < 8 and (not state.written or bool(missing_mut) or bool(state.written - state.verified)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 4_000:
                     nudges += 1
                     missing_ver = sorted((state.written | state.profile.outputs) - state.verified)
                     valid_ev = sorted(adapter.sources)[:6]
