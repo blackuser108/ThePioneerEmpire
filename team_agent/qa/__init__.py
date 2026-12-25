@@ -34,7 +34,7 @@ async def _blocked_uncertain(a, ctx):
     kinds = [_source_kind(e, a.artifact) for e in a.evidence]
     if not any(kinds):
         known = sorted(getattr(ctx, "sources", ()))[:4]
-        hint = f" (use evidence={known!r} or ['instruction:<exact substring from prompt>'])" if known else ""
+        hint = f" (use evidence={known!r} or ['instruction:<exact substring from prompt>'])" if known else " (use evidence=['instruction:<exact literal substring from prompt>'])"
         return ["expected has no independent source" + hint]
     out = []
     for entry, kind in zip(a.evidence, kinds):
