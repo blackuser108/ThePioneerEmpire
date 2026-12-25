@@ -157,7 +157,10 @@ class RunState:
         if len(messages) <= 6:
             return messages
         trimmed = list(messages)
-        recent_cutoff = max(2, len(trimmed) - 6)
+        raw_est = sum(len(_json.dumps(m, ensure_ascii=False).encode("utf-8")) for m in trimmed) // 3
+        tight = raw_est >= 24_000
+        recent_cutoff = max(2, len(trimmed) - (10 if tight else 12))
+        data_run_cap = 2600 if tight else 12_000
         for i in range(2, recent_cutoff):
             m = trimmed[i]
             if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 1200:
@@ -165,7 +168,10 @@ class RunState:
                     obj = _json.loads(m["content"])
                     data = obj.get("data") if isinstance(obj, dict) else None
                     if isinstance(data, dict) and "elements" in data:
-                        keep_text = 13800 if str(data.get("state", "")).startswith("script:") else 450
+                        is_script = str(data.get("state", "")).startswith("script:")
+                        keep_text = 13800 if is_script else 450
+                        if is_script and len(data.get("text") or "") <= keep_text:
+                            continue
                         compact_data = {
                             "state": data.get("state"),
                             "elements": (data.get("elements") or [])[:6],
@@ -178,9 +184,9 @@ class RunState:
                                 for k, v in data["values"].items()}
                         obj = dict(obj, data=dict(data, values=vals))
                         trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
-                    elif isinstance(data, dict) and "result" in data and len(m["content"]) > 2000:
+                    elif isinstance(data, dict) and "result" in data and len(m["content"]) > data_run_cap:
                         raw_res = _json.dumps(data["result"], ensure_ascii=False, separators=(",", ":"))
-                        obj = dict(obj, data={"result_summary": raw_res[:1400] + "...[truncated older data.run]"})
+                        obj = dict(obj, data={"result_summary": raw_res[:data_run_cap] + "...[truncated older data.run]"})
                         trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
                 except Exception:
                     pass

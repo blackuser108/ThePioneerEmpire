@@ -186,7 +186,7 @@ async def handle(req: Request, ctx: Context) -> Result:
             session.pending_targets.pop(a.target, None)
         obs_data: dict = {"state": state, "elements": elements}
         if isinstance(raw.get("text"), str) and raw["text"].strip():
-            obs_data["text"] = redact(raw["text"])[:12000]
+            obs_data["text"] = redact(raw["text"])[:14000]
         return Result(
             version="2.1", call_id=req.call_id, success=True,
             data=obs_data, evidence=[redact(ev)], error=None,
@@ -354,7 +354,7 @@ async def handle(req: Request, ctx: Context) -> Result:
             session.operations.pop(a.operation_id, None)
             return _fail(
                 req.call_id, "VERIFY_FAILED",
-                f"screen unchanged after GUI {a.action} (still {post_state!r}); verify coordinates/focus or take a fresh screenshot",
+                f"screen unchanged after GUI {a.action} (still {post_state!r}); " + ("already at page edge? try opposite dy sign or PageDown/PageUp" if a.action == "scroll" else "verify coordinates/focus or take a fresh screenshot"),
                 retryable=False, evidence=[post_ev],
             )
     elif channel in ("shop", "erp", "mail") and post_state != a.expected_after:

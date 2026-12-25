@@ -270,5 +270,21 @@ class D5Round2Tests(unittest.TestCase):
         compacted = st.compact(msgs)
         self.assertIn("TAIL_MAIL_ENDPOINT", compacted[2]["content"])
 
+    def test_compact_keeps_medium_data_run_intact_under_24k_tokens(self):
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("Xử lý tại http://shop.local:8080/ và ghi /app/output/answer.json")
+        st = RunState(prof)
+        payload = {"rows": [[f"SP-{i}", i * 1000] for i in range(120)], "marker": "KEEP_ME_INTACT"}
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "tool", "tool_call_id": "c1", "content": json.dumps({
+                "success": True, "data": {"result": payload},
+            })},
+        ] + [{"role": "assistant", "content": f"step {i}"} for i in range(14)]
+        compacted = st.compact(msgs)
+        self.assertIn("KEEP_ME_INTACT", compacted[2]["content"])
+
 if __name__ == "__main__":
     unittest.main()
