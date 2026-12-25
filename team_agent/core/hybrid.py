@@ -174,10 +174,11 @@ class RunState:
             return len(_json.dumps(msg, ensure_ascii=False).encode("utf-8")) // 3
 
         raw_est = sum(_msg_tokens(m) for m in trimmed)
-        tight = raw_est >= 24_000
-        recent_cutoff = max(2, len(trimmed) - (10 if tight else 12))
-        data_run_cap = 2600 if tight else 12_000
-        for i in range(2, recent_cutoff):
+        tight = raw_est >= 18_000
+        recent_cutoff = max(2, len(trimmed) - (8 if tight else 10))
+        html_cutoff = max(2, len(trimmed) - 4)
+        data_run_cap = 2400 if tight else 10_000
+        for i in range(2, max(recent_cutoff, html_cutoff)):
             m = trimmed[i]
             if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 1200:
                 try:
@@ -185,8 +186,10 @@ class RunState:
                     data = obj.get("data") if isinstance(obj, dict) else None
                     if isinstance(data, dict) and "elements" in data:
                         is_script = str(data.get("state", "")).startswith("script:")
-                        keep_text = 13800 if is_script else 450
+                        keep_text = 13800 if is_script else 400
                         if is_script and len(data.get("text") or "") <= keep_text:
+                            continue
+                        if not is_script and i >= html_cutoff:
                             continue
                         compact_data = {
                             "state": data.get("state"),
@@ -195,6 +198,8 @@ class RunState:
                         }
                         obj = dict(obj, data=compact_data)
                         trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+                    elif i >= recent_cutoff:
+                        continue
                     elif isinstance(data, dict) and "values" in data and len(m["content"]) > 15000:
                         vals = {k: (v[:14000] + "...[truncated]" if isinstance(v, str) and len(v) > 14000 else v)
                                 for k, v in data["values"].items()}

@@ -185,6 +185,8 @@ def _tool_arguments(tool, raw):
             "hotkey": "key",
             "input": "type",
         }.get(args["action"].strip().lower(), args["action"])
+        if str(args.get("target") or "").startswith(("gui.local", "xvfb")) and args.get("expected_after") == args.get("expected_before"):
+            args["expected_after"] = "screen_changed"
     if tool == "qa.verify":
         if "uncertain" not in args or args["uncertain"] is None:
             args["uncertain"] = []
@@ -216,7 +218,7 @@ def _assistant_record(message, *, keep_notes=False):
         rc = _value(message, "reasoning_content")
         rc_str = rc.strip() if isinstance(rc, str) else ""
         if rc_str and (not c_str or (len(c_str) < 220 and len(rc_str) > len(c_str) + 120)):
-            digest = rc_str if len(rc_str) <= 1600 else (rc_str[:1050].rstrip() + "\n...\n" + rc_str[-500:].lstrip())
+            digest = rc_str if len(rc_str) <= 950 else (rc_str[:620].rstrip() + "\n...\n" + rc_str[-300:].lstrip())
             content = f"{c_str}\n[Visual notes] {digest}" if c_str else digest
     record = {"role": "assistant", "content": content}
     if calls:
@@ -289,7 +291,7 @@ class TeamAgent(BaseAgent):
         started = time.monotonic()
         deadline = started + 600
         trajectory = Trajectory(logs_dir)
-        budget = TokenBudget(limit=1_200_000, context_limit=128_000 if "flash" in model.lower() else 64_000)
+        budget = TokenBudget(limit=850_000, context_limit=128_000 if "flash" in model.lower() else 64_000)
         async with AsyncExitStack() as stack:
             if hasattr(connection, "chat"):
                 client = connection
