@@ -1,4 +1,4 @@
-"""Harbor entrypoint plus the retained offline run_task seam."""
+﻿"""Harbor entrypoint plus the retained offline run_task seam."""
 import asyncio
 from contextlib import AsyncExitStack
 import csv
@@ -291,7 +291,7 @@ class TeamAgent(BaseAgent):
         started = time.monotonic()
         deadline = started + 600
         trajectory = Trajectory(logs_dir)
-        budget = TokenBudget(limit=850_000, context_limit=128_000 if "flash" in model.lower() else 64_000)
+        budget = TokenBudget(limit=350_000, context_limit=128_000 if "flash" in model.lower() else 64_000)
         async with AsyncExitStack() as stack:
             if hasattr(connection, "chat"):
                 client = connection
