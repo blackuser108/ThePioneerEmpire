@@ -792,26 +792,62 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def _web_get(url):
+def _safe_web_url(url):
     if not isinstance(url, str):
-        raise ValueError("web_get expects a URL string")
+        raise ValueError("web URL must be a string")
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "http" or parsed.netloc not in ("shop.local:8080", "erp.local:8080", "mail.local:8080"):
-        raise ValueError("web_get only allows http://(shop|erp|mail).local:8080")
+        raise ValueError("web_get/web_download only allows http://(shop|erp|mail).local:8080")
+    safe_path = urllib.parse.quote(parsed.path, safe="/%:@-._~!$&'()*+,;=")
+    safe_query = urllib.parse.quote(parsed.query, safe="=&+%-._~:/")
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, safe_path, safe_query, "")), parsed
+
+
+def _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024):
+    safe_url, parsed = _safe_web_url(url)
     headers = {}
     sess = _FS_ROOT / "app" / ".session"
     if sess.is_file():
         cookie = sess.read_text(encoding="utf-8", errors="replace").strip()
         if cookie:
             headers["Cookie"] = cookie
-    req = urllib.request.Request(url, headers=headers, method="GET")
+    req = urllib.request.Request(safe_url, headers=headers, method="GET")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with opener.open(req, timeout=10.0) as resp:
-            data = resp.read(2 * 1024 * 1024)
-            return data.decode("utf-8", errors="replace")
+        with opener.open(req, timeout=15.0) as resp:
+            ctype = resp.headers.get("Content-Type", "")
+            data = resp.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError("web response exceeds size limit")
+            return data, ctype
     except urllib.error.HTTPError as exc:
         raise ValueError(f"HTTP {exc.code} for {parsed.path}") from exc
+
+
+def _web_get(url):
+    data, _ = _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024)
+    return data.decode("utf-8", errors="replace")
+
+
+def _web_download(url):
+    data, ctype = _web_fetch_bytes(url, max_bytes=_MAX_FILE)
+    ct = ctype.lower()
+    if data.startswith(b"%PDF-") or "application/pdf" in ct:
+        ext = ".pdf"
+    elif data.startswith(b"\x89PNG\r\n\x1a\n") or "image/png" in ct:
+        ext = ".png"
+    elif data.startswith(b"\xff\xd8\xff") or "image/jpeg" in ct:
+        ext = ".jpg"
+    elif data.lstrip().startswith(b"<") and ("xml" in ct or ".xml" in url.lower()):
+        ext = ".xml"
+    else:
+        ext = ".bin"
+    sha = hashlib.sha256(data).hexdigest()[:12]
+    out_dir = _FS_ROOT / "tmp"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"web_att_{sha}{ext}"
+    _write_atomic(out_path, data)
+    return f"/tmp/web_att_{sha}{ext}"
 
 
 def _re_findall(pattern, text):
@@ -859,6 +895,7 @@ _BUILTINS.update({
     "repr": repr,
     "html_tables": _html_tables,
     "web_get": _web_get,
+    "web_download": _web_download,
     "list_files": _list_files_ro,
     "read_file": _transform_input,
     "sha256_file": _sha256_ro,

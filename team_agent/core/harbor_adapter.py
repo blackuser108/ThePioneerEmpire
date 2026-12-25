@@ -33,21 +33,22 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
     try:
         w,h=struct.unpack('>II',b[16:24])
         if 200<=w<=2560 and 200<=h<=1600:
-            draws=[]
+            red_l,blue_l,txt_l=[],[],[]
             for x in range(50,w,50):
                 if x%100==0:
-                    draws+=['-stroke','rgba(255,0,0,0.40)','-strokewidth','1','-draw',f'line {x},0 {x},{h}',
-                            '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13',
-                            '-draw',f'text {x+2},14 "{x}"','-draw',f'text {x+2},{h//2-2} "{x}"','-draw',f'text {x+2},{h-4} "{x}"']
+                    red_l.append(f'line {x},0 {x},{h}')
+                    txt_l+=[f'text {x+2},14 "{x}"',f'text {x+2},{h//2-2} "{x}"',f'text {x+2},{h-4} "{x}"']
                 else:
-                    draws+=['-stroke','rgba(0,80,255,0.16)','-strokewidth','1','-draw',f'line {x},0 {x},{h}']
+                    blue_l.append(f'line {x},0 {x},{h}')
             for y in range(50,h,50):
                 if y%100==0:
-                    draws+=['-stroke','rgba(255,0,0,0.40)','-strokewidth','1','-draw',f'line 0,{y} {w},{y}',
-                            '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13',
-                            '-draw',f'text 2,{y-3} "{y}"','-draw',f'text {w//2+2},{y-3} "{y}"','-draw',f'text {w-32},{y-3} "{y}"']
+                    red_l.append(f'line 0,{y} {w},{y}')
+                    txt_l+=[f'text 2,{y-3} "{y}"',f'text {w//2+2},{y-3} "{y}"',f'text {w-32},{y-3} "{y}"']
                 else:
-                    draws+=['-stroke','rgba(0,80,255,0.16)','-strokewidth','1','-draw',f'line 0,{y} {w},{y}']
+                    blue_l.append(f'line 0,{y} {w},{y}')
+            draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.16)','-draw',' '.join(blue_l),
+                   '-stroke','rgba(255,0,0,0.40)','-draw',' '.join(red_l),
+                   '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13','-draw',' '.join(txt_l)]
             out=subprocess.check_output(['convert',str(r),*draws,'png:-'],timeout=5)
             if out.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and len(out)<=4194304:
                 b=out

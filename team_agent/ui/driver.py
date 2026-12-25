@@ -308,13 +308,21 @@ def _http_req(url: str, *, method: str = "GET", headers: dict | None = None,
 def _web_url(payload: dict) -> str:
     rec = payload.get("record_id", "")
     if rec.startswith(("http://", "https://")):
-        return rec
-    env_urls = os.environ.get("TEAM_WEB_BASE_URLS")
-    bases = json.loads(env_urls) if env_urls else {}
-    ch = payload["channel"]
-    base = bases.get(ch) or (f"http://{ch}.local:8080" if ch in ("shop", "erp", "mail") else "http://localhost:8080")
-    path = "/" if rec in ("", "current") else (rec if rec.startswith("/") else f"/{rec}")
-    return f"{base.rstrip('/')}{path}"
+        raw_url = rec
+    else:
+        env_urls = os.environ.get("TEAM_WEB_BASE_URLS")
+        bases = json.loads(env_urls) if env_urls else {}
+        ch = payload["channel"]
+        base = bases.get(ch) or (f"http://{ch}.local:8080" if ch in ("shop", "erp", "mail") else "http://localhost:8080")
+        path = "/" if rec in ("", "current") else (rec if rec.startswith("/") else f"/{rec}")
+        raw_url = f"{base.rstrip('/')}{path}"
+    if any(ord(c) < 32 for c in raw_url):
+        return raw_url
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.query and any(ord(c) > 127 or c == " " for c in parsed.query):
+        enc_q = urllib.parse.quote(parsed.query, safe="=&+%-._~:/")
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, enc_q, parsed.fragment))
+    return raw_url
 
 
 def _handle_web(payload: dict, timeout: float) -> dict:
@@ -353,8 +361,31 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             return _fail("UNAVAILABLE", f"web auth rejected (HTTP {status})")
         if status >= 300:
             return _fail("UNAVAILABLE", f"web HTTP {status}")
+        ct_low = ctype.lower()
+        bin_ext = None
+        if raw.startswith(b"%PDF-") or "application/pdf" in ct_low:
+            bin_ext = ".pdf"
+        elif raw.startswith(b"\x89PNG\r\n\x1a\n") or "image/png" in ct_low:
+            bin_ext = ".png"
+        elif raw.startswith(b"\xff\xd8\xff") or "image/jpeg" in ct_low:
+            bin_ext = ".jpg"
+        if bin_ext and len(raw) <= 20 * 1024 * 1024:
+            tmp_dir = os.environ.get("TEAM_UI_TMP_DIR", "/tmp")
+            if tmp_dir.startswith(("/tmp", "/app")):
+                os.makedirs(tmp_dir, exist_ok=True)
+                sha = hashlib.sha256(raw).hexdigest()[:12]
+                saved_path = f"{tmp_dir.rstrip('/')}/web_att_{sha}{bin_ext}"
+                with open(saved_path, "wb") as fh:
+                    fh.write(raw)
+                return {
+                    "state": f"attachment:{saved_path}",
+                    "elements": [],
+                    "text": f"Saved binary attachment to {saved_path} ({len(raw)} bytes). Call doc_extract(path={saved_path!r}, fields=['text']) to read it.",
+                    "record_id": payload["record_id"],
+                    "evidence": f"web attachment saved to {saved_path}",
+                }
         text = raw.decode("utf-8", errors="replace")
-        if "json" in ctype.lower() or text.lstrip().startswith(("{", "[")):
+        if "json" in ct_low or text.lstrip().startswith(("{", "[")):
             try:
                 doc = json.loads(text)
                 if isinstance(doc, dict) and isinstance(doc.get("state"), str):
@@ -570,13 +601,18 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
             return {"path": path, "width": w, "height": h, "screen_hash": sha,
                     "state": f"gui.local|screen:{sha}",
                     "evidence": f"gui.local screenshot {w}x{h} sha={sha}"}
-        return {
+        out = {
             "state": f"gui.local|screen:{sha}",
             "screen_hash": sha,
             "elements": [{"id": "desktop", "role": "window", "text": f"gui.local {dims[0]}x{dims[1]}"}],
             "record_id": payload["record_id"],
             "evidence": f"gui.local screen {dims[0]}x{dims[1]} sha={sha}",
         }
+        if payload.get("save_shot"):
+            saved = _save_png(raw, "ui_gui")
+            if saved:
+                out["path"] = saved[0]
+        return out
 
     body = _build_gui_action(payload["action"], payload.get("value", ""))
     if body is None:
@@ -673,18 +709,25 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
 
     if op == "observe":
         sha = ""
+        saved_p = None
+        keep_shot = bool(payload.get("save_shot"))
         if shutil.which("import") or shutil.which("scrot"):
-            shot = _xvfb_shot(env, timeout, keep=False)
+            shot = _xvfb_shot(env, timeout, keep=keep_shot)
             if shot:
                 sha = shot[3]
+                if keep_shot:
+                    saved_p = shot[0]
         state = f"window:{wname}|screen:{sha}" if sha else f"window:{wname}"
-        return {
+        out = {
             "state": state,
             "screen_hash": sha,
             "active_target": wname,
             "elements": [{"id": wid, "role": "window", "text": wname}],
             "evidence": f"xvfb {env['DISPLAY']} window={wname}" + (f" sha={sha}" if sha else ""),
         }
+        if saved_p:
+            out["path"] = saved_p
+        return out
 
     # act via xdotool
     action, val = payload["action"], payload.get("value", "")

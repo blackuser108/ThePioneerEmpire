@@ -324,8 +324,9 @@ async def handle(req: Request, ctx: Context) -> Result:
         return _fail(req.call_id, "UNKNOWN_EFFECT", f"uncertain ui.act result: {exc}", retryable=False,
                      evidence=[f"dispatched {a.operation_id} on {a.target}; effect unconfirmed"])
 
+    post_obs_payload = dict(obs_payload, save_shot=True) if channel in ("gui.local", "xvfb") else obs_payload
     try:
-        post_raw = dispatch.get("readback") or await _exec_driver(ctx, obs_payload, req.timeout_ms)
+        post_raw = dispatch.get("readback") or await _exec_driver(ctx, post_obs_payload, req.timeout_ms)
         post_state, _, post_ev = _validate_observe(post_raw, a.target, record_id, session)
     except (_DriverTimeout, _DriverError) as exc:
         return _fail(req.call_id, "UNKNOWN_EFFECT", f"post-act readback failed: {exc}", retryable=False,
@@ -339,7 +340,7 @@ async def handle(req: Request, ctx: Context) -> Result:
                     break
                 await asyncio.sleep(delay)
                 try:
-                    polled = await _exec_driver(ctx, obs_payload, req.timeout_ms)
+                    polled = await _exec_driver(ctx, post_obs_payload, req.timeout_ms)
                     polled_state, _, polled_ev = _validate_observe(polled, a.target, record_id, session)
                 except (_DriverTimeout, _DriverError):
                     break
@@ -394,17 +395,21 @@ async def handle(req: Request, ctx: Context) -> Result:
     if post_state == "screen_changed" and isinstance(post_raw.get("state"), str) and post_raw["state"].strip():
         res_data["page_state"] = redact(post_raw["state"])[:200]
     if channel in ("gui.local", "xvfb") and req.timeout_ms >= 3000:
-        try:
-            shot_pl = _base_payload("screenshot", a.target, channel, record_id, element_id,
-                                    display, allowed_channels, allowed_hosts)
-            shot_raw = await _exec_driver(ctx, shot_pl, min(req.timeout_ms, 8000))
-            sp = safe_screenshot_path(shot_raw.get("path"))
-            if sp:
-                res_data["screenshot_path"] = sp
-                if isinstance(shot_raw.get("state"), str) and shot_raw["state"].strip():
-                    res_data["page_state"] = redact(shot_raw["state"])[:200]
-        except (_DriverTimeout, _DriverError):
-            pass
+        sp = safe_screenshot_path(post_raw.get("path"))
+        if sp:
+            res_data["screenshot_path"] = sp
+        else:
+            try:
+                shot_pl = _base_payload("screenshot", a.target, channel, record_id, element_id,
+                                        display, allowed_channels, allowed_hosts)
+                shot_raw = await _exec_driver(ctx, shot_pl, min(req.timeout_ms, 8000))
+                sp = safe_screenshot_path(shot_raw.get("path"))
+                if sp:
+                    res_data["screenshot_path"] = sp
+                    if isinstance(shot_raw.get("state"), str) and shot_raw["state"].strip():
+                        res_data["page_state"] = redact(shot_raw["state"])[:200]
+            except (_DriverTimeout, _DriverError):
+                pass
     if "api_response" in dispatch and dispatch["api_response"]:
         res_data["api_response"] = redact(str(dispatch["api_response"]))[:1500]
     if dispatch.get("readback") and str(post_raw.get("evidence", "")).startswith("web POST HTTP 200"):
