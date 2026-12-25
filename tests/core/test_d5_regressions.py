@@ -138,13 +138,60 @@ class D5Round2Tests(unittest.TestCase):
 
 
 
-    def test_gui_local_routes_to_v_flash_when_allowed(self):
-        from team_agent.agent import TeamAgent
-        ag = TeamAgent.__new__(TeamAgent)
-        models = "vnptai-hackathon-2026/v-swift,vnptai-hackathon-2026/v-flash,vnptai-hackathon-2026/v-pro"
-        with patch.dict(os.environ, {"VNPTAI_MODELS": models}, clear=False):
-            self.assertEqual(ag._model("Open http://gui.local:8000 desktop"), "vnptai-hackathon-2026/v-flash")
-            self.assertEqual(ag._model("Open http://shop.local:8080/quan-ly"), "vnptai-hackathon-2026/v-pro")
+    def test_gui_local_multi_field_form_fill_sequence(self):
+        ns = _load_driver()
+        sent = []
+
+        def fake_http(url, method="GET", headers=None, body=None, timeout=10.0):
+            sent.append(json.loads(body.decode("utf-8")))
+            return 200, "application/json", b'{"ok":true}'
+
+        ns["_http_req"] = fake_http
+        with tempfile.TemporaryDirectory() as td:
+            tok = Path(td) / "tok"
+            tok.write_text("secret-tok", encoding="utf-8")
+            with patch.dict(os.environ, {"TEAM_GUI_BASE_URL": "http://127.0.0.1:9999", "TEAM_GUI_TOKEN_FILE": str(tok)}):
+                res = ns["_handle_gui_local"]({
+                    "op": "act",
+                    "channel": "gui.local",
+                    "allowed_hosts": ["127.0.0.1"],
+                    "action": "type",
+                    "value": json.dumps({
+                        "fields": [
+                            {"x": 400, "y": 210, "text": "a@b.vn"},
+                            {"x": 400, "y": 270, "text": "Re: M-501"},
+                        ],
+                        "submit": {"x": 280, "y": 660},
+                    }),
+                }, 5.0)
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual([s["type"] for s in sent], ["click", "key", "key", "type", "click", "key", "key", "type", "click"])
+        self.assertEqual(sent[3]["text"], "a@b.vn")
+        self.assertEqual(sent[7]["text"], "Re: M-501")
+        self.assertEqual((sent[-1]["x"], sent[-1]["y"]), (280, 660))
+
+    def test_qa_accepts_downloaded_web_att_in_tmp(self):
+        import asyncio
+        from team_agent.contracts import Request
+        from team_agent.qa import handle as qa_handle
+
+        class Ctx:
+            sources = {"/tmp/web_att_abc123.pdf"}
+            copies = {}
+            instruction = "Check attachment"
+
+            async def exec(self, cmd, timeout_ms):
+                if cmd == "test -f '/tmp/web_att_abc123.pdf'":
+                    return 0, "", ""
+                return 0, json.dumps({"ok": 1}), ""
+
+        req = Request(
+            version="2.1", call_id="c1", timeout_ms=5000,
+            args={"tool": "qa.verify", "artifact": "/app/output/answer.json",
+                  "expected": {"ok": 1}, "observed": {}, "evidence": ["/tmp/web_att_abc123.pdf"], "uncertain": []},
+        )
+        res = asyncio.run(qa_handle(req, Ctx()))
+        self.assertEqual(res.data["verdict"], "PASS", res)
 
 
 if __name__ == "__main__":

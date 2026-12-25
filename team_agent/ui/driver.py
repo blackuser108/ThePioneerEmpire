@@ -616,24 +616,63 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                 out["path"] = saved[0]
         return out
 
-    body = _build_gui_action(payload["action"], payload.get("value", ""))
-    if body is None:
-        return _fail("INVALID_INPUT", f"invalid gui.local action/value for {payload['action']}")
-    try:
-        status, _, resp_body = _http_req(
-            f"{base}/v1/action", method="POST",
-            headers={**auth, "Content-Type": "application/json"},
-            body=json.dumps(body).encode("utf-8"), timeout=timeout,
-        )
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return _fail("UNKNOWN_EFFECT", f"gui.local action error: {type(exc).__name__}", dispatched=True)
-    if 300 <= status < 400 or status >= 500:
-        return _fail("UNKNOWN_EFFECT", f"gui.local action HTTP {status}", dispatched=True)
-    if status >= 400:
-        detail = " ".join(resp_body.decode("utf-8", errors="replace").split())[:300]
-        msg = f"gui.local action rejected HTTP {status}: {detail}" if detail else f"gui.local action rejected HTTP {status}"
-        return _fail("VERIFY_FAILED", msg, dispatched=False)
-    return {"ok": True, "evidence": f"gui.local {body['type']} HTTP {status}"}
+    seq_bodies = None
+    if payload["action"] == "type" and (payload.get("value") or "").strip().startswith("{"):
+        try:
+            obj = json.loads(payload["value"])
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and (isinstance(obj.get("fields"), list) or ("x" in obj and "y" in obj and isinstance(obj.get("text"), str))):
+            items = obj["fields"] if isinstance(obj.get("fields"), list) else [obj]
+            if not items or len(items) > 12:
+                return _fail("INVALID_INPUT", "gui.local form fields must contain 1..12 entries")
+            steps = []
+            for it in items:
+                if not isinstance(it, dict) or type(it.get("x")) is not int or type(it.get("y")) is not int or not isinstance(it.get("text"), str):
+                    return _fail("INVALID_INPUT", "each gui.local form field needs integer x, y and string text")
+                gx = min(1279, max(0, it["x"])) if -8 <= it["x"] <= 1288 else it["x"]
+                gy = min(719, max(0, it["y"])) if -8 <= it["y"] <= 728 else it["y"]
+                steps.append({"type": "click", "x": gx, "y": gy})
+                if it.get("clear", True):
+                    steps.append({"type": "key", "keys": ["ctrl", "a"]})
+                    steps.append({"type": "key", "keys": ["backspace"]})
+                if it["text"]:
+                    steps.append({"type": "type", "text": it["text"]})
+            sub = obj.get("submit")
+            if sub is not None:
+                if not isinstance(sub, dict) or type(sub.get("x")) is not int or type(sub.get("y")) is not int:
+                    return _fail("INVALID_INPUT", "gui.local form submit needs integer x and y")
+                sx = min(1279, max(0, sub["x"])) if -8 <= sub["x"] <= 1288 else sub["x"]
+                sy = min(719, max(0, sub["y"])) if -8 <= sub["y"] <= 728 else sub["y"]
+                steps.append({"type": "click", "x": sx, "y": sy})
+            seq_bodies = steps
+
+    if seq_bodies is None:
+        body = _build_gui_action(payload["action"], payload.get("value", ""))
+        if body is None:
+            return _fail("INVALID_INPUT", f"invalid gui.local action/value for {payload['action']}")
+        seq_bodies = [body]
+
+    dispatched_any = False
+    for idx_b, body in enumerate(seq_bodies):
+        try:
+            status, _, resp_body = _http_req(
+                f"{base}/v1/action", method="POST",
+                headers={**auth, "Content-Type": "application/json"},
+                body=json.dumps(body).encode("utf-8"), timeout=timeout,
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            return _fail("UNKNOWN_EFFECT", f"gui.local action error: {type(exc).__name__}", dispatched=True)
+        if 300 <= status < 400 or status >= 500:
+            return _fail("UNKNOWN_EFFECT", f"gui.local action HTTP {status}", dispatched=True)
+        if status >= 400:
+            detail = " ".join(resp_body.decode("utf-8", errors="replace").split())[:300]
+            msg = f"gui.local action rejected HTTP {status}: {detail}" if detail else f"gui.local action rejected HTTP {status}"
+            return _fail("UNKNOWN_EFFECT" if dispatched_any else "VERIFY_FAILED", msg, dispatched=dispatched_any)
+        dispatched_any = True
+        if idx_b + 1 < len(seq_bodies):
+            time.sleep(0.08)
+    return {"ok": True, "evidence": f"gui.local {seq_bodies[-1]['type']} ({len(seq_bodies)} steps) HTTP 200"}
 
 
 def _run_cmd(argv: list[str], env: dict, timeout: float) -> subprocess.CompletedProcess:

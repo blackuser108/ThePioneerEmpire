@@ -49,7 +49,7 @@ async def _blocked_uncertain(a, ctx):
         if kind != "path":
             continue
         text = entry.strip().partition("#")[0]
-        if (not text.startswith("/app/") or text.startswith("/app/output/") or "/." in text
+        if (not text.startswith(("/app/", "/tmp/web_att_")) or text.startswith("/app/output/") or "/." in text
                 or "//" in text or "api-keys.json" in text
                 or text not in getattr(ctx, "sources", {text})):
             out.append("not an independent input")
