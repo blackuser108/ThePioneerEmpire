@@ -169,8 +169,9 @@ async def handle(req: Request, ctx: Context) -> Result:
                                 display, allowed_channels, allowed_hosts)
 
     if isinstance(a, Observe):
+        obs_req_payload = dict(obs_payload, save_shot=True) if channel in ("gui.local", "xvfb") else obs_payload
         try:
-            raw = await _exec_driver(ctx, obs_payload, req.timeout_ms)
+            raw = await _exec_driver(ctx, obs_req_payload, req.timeout_ms)
             state, elements, ev = _validate_observe(raw, a.target, record_id, session)
         except _DriverTimeout as exc:
             return _fail(req.call_id, "TIMEOUT", str(exc), retryable=True)
@@ -187,6 +188,8 @@ async def handle(req: Request, ctx: Context) -> Result:
         obs_data: dict = {"state": state, "elements": elements}
         if isinstance(raw.get("text"), str) and raw["text"].strip():
             obs_data["text"] = redact(raw["text"])[:14000]
+        if channel in ("gui.local", "xvfb") and isinstance(raw.get("path"), str) and raw["path"].startswith(("/tmp/", "/app/")):
+            obs_data["screenshot_path"] = raw["path"]
         return Result(
             version="2.1", call_id=req.call_id, success=True,
             data=obs_data, evidence=[redact(ev)], error=None,
