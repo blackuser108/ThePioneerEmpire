@@ -176,7 +176,7 @@ class HarborAdapter:
             if left <= 0:
                 raise TimeoutError("task deadline exhausted")
             has_img = any(isinstance(m.get("content"), list) for m in messages)
-            base_t = 40.0 if (attempt == 0 and has_img and tools) else (60.0 if attempt == 0 else 55.0)
+            base_t = 35.0 if (attempt == 0 and has_img and tools) else 45.0
             req_timeout = min(base_t, left / 1000)
             kwargs["timeout"] = req_timeout
             if str(kwargs.get("model", "")).endswith("/v-pro"):

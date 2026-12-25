@@ -165,7 +165,7 @@ class RunState:
                     obj = _json.loads(m["content"])
                     data = obj.get("data") if isinstance(obj, dict) else None
                     if isinstance(data, dict) and "elements" in data:
-                        keep_text = 2200 if str(data.get("state", "")).startswith("script:") else 450
+                        keep_text = 13800 if str(data.get("state", "")).startswith("script:") else 450
                         compact_data = {
                             "state": data.get("state"),
                             "elements": (data.get("elements") or [])[:6],

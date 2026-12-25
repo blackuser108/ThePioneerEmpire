@@ -215,5 +215,60 @@ class D5Round2Tests(unittest.TestCase):
         self.assertTrue(st.complete())
 
 
+
+    def test_assistant_record_preserves_gui_visual_notes_only_when_requested(self):
+        from team_agent.agent import _assistant_record
+
+        msg = {
+            "content": None,
+            "reasoning_content": "NCC-B: 7.680.000 đ/kiện, dấu đỏ hợp lệ, hiệu lực 19/05/2026.",
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ui_act", "arguments": "{}"}}],
+        }
+        plain = _assistant_record(msg)
+        self.assertIsNone(plain["content"])
+        kept = _assistant_record(msg, keep_notes=True)
+        self.assertIn("NCC-B: 7.680.000", kept["content"])
+
+    def test_spa_js_extractor_captures_dialog_fields_before_api_mutation(self):
+        ns = _load_driver()
+        js = "\n".join([
+            "function renderOrder() {",
+            '  const btn = dialog("Thêm dòng", [',
+            '    { name: "sku", label: "Mã hàng" },',
+            '    { name: "quantity", label: "Số lượng" }, { name: "unitPrice", label: "Đơn giá" }], "Thêm",',
+            '    (v) => api(`/api/v1/orders/${enc}/lines`, v));',
+            "}",
+        ] + [f"// pad {i}" for i in range(400)] + [
+            'dialog("Gửi thư", [{ name: "to" }, { name: "replyTo" }, { name: "subject" }, { name: "body" }],',
+            '  "Gửi", (v) => api("/api/v1/mails", v));',
+        ])
+        ns["_http_req"] = lambda url, **kw: (200, "application/javascript", js.encode("utf-8"))
+        res = ns["_handle_web"]({
+            "op": "observe",
+            "channel": "shop",
+            "record_id": "/assets/app.js",
+            "allowed_hosts": ["shop.local"],
+        }, 5.0)
+        self.assertIn('name: "sku"', res["text"])
+        self.assertIn('name: "replyTo"', res["text"])
+        self.assertIn("/api/v1/mails", res["text"])
+
+    def test_compact_preserves_spa_script_blueprint_beyond_2200_chars(self):
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("Xử lý tại http://shop.local:8080/ và ghi /app/output/answer.json")
+        st = RunState(prof)
+        big_script = "API_PATHS: []\n" + ("x" * 9000) + "\nTAIL_MAIL_ENDPOINT"
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "tool", "tool_call_id": "c1", "content": json.dumps({
+                "success": True,
+                "data": {"state": "script:/assets/app.js", "elements": [], "text": big_script},
+            })},
+        ] + [{"role": "assistant", "content": f"step {i}"} for i in range(8)]
+        compacted = st.compact(msgs)
+        self.assertIn("TAIL_MAIL_ENDPOINT", compacted[2]["content"])
+
 if __name__ == "__main__":
     unittest.main()

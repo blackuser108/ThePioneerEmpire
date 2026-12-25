@@ -201,9 +201,15 @@ def _response_message(response):
     return choices[0], _value(choices[0], "message")
 
 
-def _assistant_record(message):
+def _assistant_record(message, *, keep_notes=False):
     calls = _value(message, "tool_calls", []) or []
-    record = {"role": "assistant", "content": _value(message, "content")}
+    content = _value(message, "content")
+    if keep_notes and calls and not (isinstance(content, str) and content.strip()):
+        rc = _value(message, "reasoning_content")
+        if isinstance(rc, str) and rc.strip():
+            s = rc.strip()
+            content = s if len(s) <= 1800 else (s[:1200].rstrip() + "\n...\n" + s[-550:].lstrip())
+    record = {"role": "assistant", "content": content}
     if calls:
         record["tool_calls"] = [_model_dump(call) for call in calls]
     return record
@@ -331,7 +337,7 @@ class TeamAgent(BaseAgent):
                 return "BLOCKED"
             calls = _value(message, "tool_calls", []) or []
             finish_reason = _value(choice, "finish_reason", "")
-            messages.append(_assistant_record(message))
+            messages.append(_assistant_record(message, keep_notes=any(isinstance(m.get("content"), list) for m in messages)))
             if not calls:
                 answer = _value(message, "content")
                 if finish_reason == "length" and not (answer or "").strip() and nudges < 8 and adapter.remaining_ms() > 15_000:

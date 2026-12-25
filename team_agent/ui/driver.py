@@ -416,14 +416,16 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             mut_snippets, get_snippets = [], []
             seen_mut, seen_get = set(), set()
             for idx, ln in enumerate(lines):
-                if re.search(r"(method\s*:|\bPOST\b|\bPUT\b|\bPATCH\b|\bDELETE\b|JSON\.stringify|api\([^;]{0,160}/api/[^;]{0,160},)", ln):
-                    for j in range(max(0, idx - 1), min(len(lines), idx + 4)):
+                if re.search(r'(method\s*:\s*[\x22\x27](?:POST|PUT|PATCH|DELETE)|\bPOST\b|\bPUT\b|\bPATCH\b|\bDELETE\b|JSON\.stringify|api\([^;]{0,180}/api/[^;]{0,180},)', ln):
+                    for j in range(max(0, idx - 3), min(len(lines), idx + 2)):
                         if j not in seen_mut:
                             s = lines[j].strip()
-                            if j != idx and s.startswith(("h(", "fields([", "back(", "heading(", "return frame(")):
+                            if not s:
+                                continue
+                            if j != idx and s.startswith(("fields([", "back(", "heading(", "return frame(", "if (ME.", "const cols", "const supplier")):
                                 continue
                             seen_mut.add(j)
-                            mut_snippets.append(f"{j+1}: {s[:160]}")
+                            mut_snippets.append(f"{j+1}: {s[:180]}")
             for idx, ln in enumerate(lines):
                 if "/api/" in ln and idx not in seen_mut:
                     if idx not in seen_get:
@@ -431,18 +433,18 @@ def _handle_web(payload: dict, timeout: float) -> dict:
                         get_snippets.append(f"{idx+1}: {lines[idx][:160]}")
             parts = ["API_PATHS: " + json.dumps(api_paths, ensure_ascii=False)]
             if mut_snippets:
-                parts.append("MUTATIONS (POST/PUT/PATCH/DELETE):\n" + "\n".join(mut_snippets[:260]))
+                parts.append("MUTATIONS (POST/PUT/PATCH/DELETE):\n" + "\n".join(mut_snippets[:320]))
             summary = "\n".join(parts)
-            if len(summary) < 9500 and get_snippets:
+            if len(summary) < 12000 and get_snippets:
                 summary += "\nOTHER_API_LINES:\n" + "\n".join(get_snippets[:40])
             if len(text) <= 9000:
                 out_text = summary + "\n--- FULL SCRIPT ---\n" + text
             else:
-                out_text = summary[:11800]
+                out_text = summary[:13800]
             return {
                 "state": f"script:{payload['record_id']}",
                 "elements": [],
-                "text": out_text[:12000],
+                "text": out_text[:13800],
                 "record_id": payload["record_id"],
                 "evidence": f"web script observe HTTP {status} ({len(text)} bytes)",
             }
