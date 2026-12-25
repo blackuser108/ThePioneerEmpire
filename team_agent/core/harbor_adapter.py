@@ -49,9 +49,10 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
             draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.16)','-draw',' '.join(blue_l),
                    '-stroke','rgba(255,0,0,0.40)','-draw',' '.join(red_l),
                    '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13','-draw',' '.join(txt_l)]
-            out=subprocess.check_output(['convert',str(r),*draws,'png:-'],timeout=5)
-            if out.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and len(out)<=4194304:
+            out=subprocess.check_output(['convert',str(r),*draws,'-quality','90','jpeg:-'],timeout=5)
+            if out.startswith(b'\\xff\\xd8\\xff') and len(out)<=4194304:
                 b=out
+                mime='image/jpeg'
     except Exception:
         pass
 print(json.dumps({'mime':mime,'data':base64.b64encode(b).decode('ascii')}))
@@ -176,7 +177,7 @@ class HarborAdapter:
             if left <= 0:
                 raise TimeoutError("task deadline exhausted")
             has_img = any(isinstance(m.get("content"), list) for m in messages)
-            base_t = 40.0 if (attempt == 0 and has_img and tools) else 55.0
+            base_t = 28.0 if (attempt == 0 and has_img and tools) else 55.0
             req_timeout = min(base_t, left / 1000)
             kwargs["timeout"] = req_timeout
             if str(kwargs.get("model", "")).endswith("/v-pro"):
