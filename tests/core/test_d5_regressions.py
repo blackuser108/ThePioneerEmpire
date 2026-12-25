@@ -334,5 +334,17 @@ class D5Round2Tests(unittest.TestCase):
         res = asyncio.run(qa_handle(req, Ctx()))
         self.assertEqual(res.data["verdict"], "PASS", res)
 
+    def test_assistant_record_appends_visual_notes_when_content_is_short_stub(self):
+        from team_agent.agent import _assistant_record
+
+        msg = {
+            "content": "Recorded Quy chế rules.",
+            "reasoning_content": "Điều 1: Ngày xét 19/05/2026, hết hạn -> HET_HIEU_LUC. " + ("chi tiết quy chế " * 15),
+            "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "ui_act", "arguments": "{}"}}],
+        }
+        kept = _assistant_record(msg, keep_notes=True)
+        self.assertIn("Recorded Quy chế rules.", kept["content"])
+        self.assertIn("HET_HIEU_LUC", kept["content"])
+
 if __name__ == "__main__":
     unittest.main()
