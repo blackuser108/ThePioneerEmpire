@@ -1,4 +1,4 @@
-﻿"""Harbor entrypoint plus the retained offline run_task seam."""
+"""Harbor entrypoint plus the retained offline run_task seam."""
 import asyncio
 from contextlib import AsyncExitStack
 import csv
