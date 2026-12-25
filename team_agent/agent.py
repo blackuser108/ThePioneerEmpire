@@ -41,7 +41,7 @@ read host files, access external services, or invent evidence. Use tools for eve
 observation or mutation. Read back every mutation, then call qa.verify with
 independent evidence for EACH output. Never claim success when uncertain.
 Use paths from the task. data_run: inputs are paths. python params.operation=transform,
-params.code assigns result using inputs (file contents in order) and values; no imports, use 'for i in range(50):' with break (never 'while', never variable names starting with '_'). Builtins include ord, chr, re_findall, re_sub, re_search, json_loads, html_tables(html), web_get('http://(shop|erp|mail).local:8080/...'), and read-only file helpers: list_files('/app/...'), read_file('/app/...') (supports .txt/.log/.gz/.csv/.json/.docx/.xlsx/.pdf), sha256_file('/app/...'), tar_list('/app/...'), tar_read(tar_path, member). When scanning /app/chia_se/, /app/logs/, /app/backup/, or /app/config/, pass inputs=[] to data_run python and use list_files()+read_file() in 1 call (NEVER loop doc_extract over many text PDFs — read all .pdf/.txt/.docx/.xlsx/.gz in 1 python call with read_file(), keeping returned result compact <50KB using metadata/hashes/snippets; only call doc_extract(fields=["text"]) ONCE per .png/.jpg or scanned PDF where read_file returns empty text — all pages are transcribed in 1 call, never re-extract the same file twice). data_write auto-creates parent directories (never call linux mkdir). To copy many files at once into /app/output/<dir>/..., use ONE data_write with path='/app/output/<dir>/batch' and content={'operation':'copy_batch','items':[{'source':'/app/...','path':'/app/output/<dir>/...'},...]}. To extract many files from .tar.gz at once, use ONE data_write with path='/app/output/<dir>/batch' and content={'operation':'tar_extract_batch','items':[{'source':'/app/backup/x.tar.gz','member':'rel/path','path':'/app/output/<dir>/...'},...]}.
+params.code assigns result using inputs (file contents in order) and values; no imports, use 'for i in range(50):' with break (never 'while', never variable names starting with '_'). Builtins include ord, chr, re_findall, re_sub, re_search, json_loads, html_tables(html), web_get('http://(shop|erp|mail).local:8080/...'), and read-only file helpers: list_files('/app/...'), read_file('/app/...') (supports .txt/.log/.gz/.csv/.json/.docx/.xlsx/.pdf), sha256_file('/app/...'), tar_list('/app/...'), tar_read(tar_path, member). When scanning /app/chia_se/, /app/logs/, /app/backup/, or /app/config/, pass inputs=[] to data_run python and use list_files()+read_file() in 1 call (NEVER loop doc_extract over many text PDFs — read all .pdf/.txt/.docx/.xlsx/.gz in 1 python call with read_file(), keeping returned result compact <50KB using metadata/hashes/snippets; for multiple .png/.jpg images or scanned PDFs where read_file returns empty text, BATCH up to 8-10 files in ONE doc_extract call using path=files[0], extra_paths=files[1:9], fields=["text"] (NEVER call doc_extract one-by-one over 10+ files, and never re-extract the same file twice). data_write auto-creates parent directories (never call linux mkdir). To copy many files at once into /app/output/<dir>/..., use ONE data_write with path='/app/output/<dir>/batch' and content={'operation':'copy_batch','items':[{'source':'/app/...','path':'/app/output/<dir>/...'},...]}. To extract many files from .tar.gz at once, use ONE data_write with path='/app/output/<dir>/batch' and content={'operation':'tar_extract_batch','items':[{'source':'/app/backup/x.tar.gz','member':'rel/path','path':'/app/output/<dir>/...'},...]}.
 inputs is a LIST: CSV inputs[i] is {header,rows}, XLSX inputs[i] is {SheetName: list_of_rows} (e.g. rows=inputs[0]["SheetName"]), JSON parsed. Assign final output to result; read result.value. NEVER manually compute sums, dates, deduplication, or tables across spreadsheet rows in reasoning — IMMEDIATELY write a short data_run python transform script on inputs[0] (no imports). After data_write returns verified=true, call qa_verify directly (no redundant readback call).
 Excel operation read, SQL query, linux operation list (supports params.recursive=true)/cat/stat/wc/grep/sha256/tar_list (params.operation). Use cat for full text/legacy files.
 Use doc_extract (never data_inspect) for .pdf/.png/.jpg; for PDFs pass fields:["text"] ONCE to get the full extracted text. Never read /app/.session; ui_* tools handle session cookies automatically.
@@ -86,7 +86,9 @@ _TOOLS = [
         }, "required": ["target", "action", "expected_before", "expected_after", "operation_id"]}),
     ("doc_extract", "doc.extract", {
         "type": "object", "properties": {
-            "path": {"type": "string"}, "fields": {"type": "array", "items": {"type": "string"}},
+            "path": {"type": "string"},
+            "extra_paths": {"type": ["array", "null"], "items": {"type": "string"}},
+            "fields": {"type": "array", "items": {"type": "string"}},
             "pages": {"type": ["array", "null"], "items": {"type": "integer"}},
         }, "required": ["path", "fields"]}),
     ("qa_verify", "qa.verify", {
@@ -136,6 +138,14 @@ def _tool_arguments(tool, raw):
         if "inputs" not in args:
             args["inputs"] = []
     path, content = args.get("path"), args.get("content")
+    if tool == "data.write" and isinstance(content, str) and content.lstrip().startswith("{") and '"operation"' in content:
+        try:
+            parsed_op = json.loads(content, object_pairs_hook=_unique_object)
+            if isinstance(parsed_op, dict) and parsed_op.get("operation") in ("copy_batch", "tar_extract", "tar_extract_batch"):
+                args["content"] = parsed_op
+                content = parsed_op
+        except ValueError:
+            pass
     if tool == "data.write" and isinstance(path, str) and path.lower().endswith(".json"):
         if isinstance(content, str) and content.lstrip().startswith(("{", "[")):
             args["content"] = json.loads(content, object_pairs_hook=_unique_object)
@@ -374,7 +384,7 @@ class TeamAgent(BaseAgent):
                                        "reason": "task deadline exhausted"})
                     return "BLOCKED"
                 tool = _TOOL_MAP.get(external_name)
-                if tool != "qa.verify":
+                if tool in ("data.write", "ui.act"):
                     last_verdict = None
                 try:
                     args = _tool_arguments(tool, _value(function, "arguments", "{}"))
@@ -402,7 +412,14 @@ class TeamAgent(BaseAgent):
                             adapter.copies[args["path"]] = args["source"]
                             adapter.sources.add(args["source"])
                     if result.success and tool in ("data.inspect", "doc.extract", "data.run"):
-                        adapter.sources.update(args["inputs"] if tool == "data.run" else [args["path"]])
+                        if tool == "data.run":
+                            adapter.sources.update(args["inputs"])
+                        elif tool == "doc.extract":
+                            adapter.sources.add(args["path"])
+                            if isinstance(args.get("extra_paths"), list):
+                                adapter.sources.update(p for p in args["extra_paths"] if isinstance(p, str))
+                        else:
+                            adapter.sources.add(args["path"])
                         if tool == "data.run" and isinstance(result.data.get("sources"), list):
                             adapter.sources.update(s for s in result.data["sources"] if isinstance(s, str))
                     if tool == "ui.screenshot" and result.success:

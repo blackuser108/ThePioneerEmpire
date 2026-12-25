@@ -11,6 +11,7 @@ Output = Annotated[str, Field(pattern=r"^/app/output/.+")]
 class Extract(Model):
     tool: Literal["doc.extract"]
     path: Annotated[str, Field(pattern=r"^/(app|tmp)/.+")]
+    extra_paths: list[Annotated[str, Field(pattern=r"^/(app|tmp)/.+")]] | None = None
     fields: list[Text] = Field(min_length=1)
     pages: list[Annotated[int, Field(gt=0)]] | None = None
 

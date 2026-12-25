@@ -30,6 +30,63 @@ def _pages(payload, requested, pdf):
     return pages, count
 
 
+async def _handle_batch(req: Request, ctx: Context, a: Extract, end: float) -> Result:
+    def left():
+        ms = int((end - monotonic()) * 1000)
+        if ms <= 0:
+            raise TimeoutError("document deadline")
+        return ms
+
+    def fail(code, message):
+        return Result(version=req.version, call_id=req.call_id, success=False,
+                      data={}, evidence=[], error=Failure(code=code, message=message, retryable=False))
+
+    all_paths = [a.path] + [p for p in (a.extra_paths or []) if p != a.path]
+    if len(all_paths) > 12:
+        return fail("INVALID_INPUT", "extra_paths supports up to 11 additional files (12 total per call)")
+    if len(a.fields) != 1:
+        return fail("INVALID_INPUT", "batch doc.extract with extra_paths requires a single field such as ['text']")
+    field_name = a.fields[0]
+    sem = asyncio.Semaphore(2)
+
+    async def run_one(path_str: str):
+        async with sem:
+            sub_req = Request(
+                version=req.version,
+                call_id=req.call_id,
+                timeout_ms=min(90_000, max(1000, left())),
+                args={"tool": "doc.extract", "path": path_str, "fields": [field_name], "pages": a.pages},
+            )
+            try:
+                sub_res = await handle(sub_req, ctx)
+            except TimeoutError:
+                return path_str, "[UNREADABLE: timeout]", []
+            if sub_res.success:
+                val = sub_res.data.get("values", {}).get(field_name)
+                txt = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+                return path_str, txt, list(sub_res.evidence)
+            msg = sub_res.error.message if sub_res.error else "failed"
+            return path_str, f"[UNREADABLE: {msg}]", []
+
+    outcomes = await asyncio.gather(*(run_one(pth) for pth in all_paths))
+    chunks = []
+    evidence = []
+    per_file_cap = max(2500, 44000 // max(1, len(outcomes)))
+    for pth, txt, evs in outcomes:
+        chunks.append(f"=== FILE: {pth} ===\n{txt[:per_file_cap]}")
+        evidence.extend(evs)
+    if not evidence:
+        return fail("UNAVAILABLE", "all batch documents failed to extract")
+    return Result(
+        version=req.version,
+        call_id=req.call_id,
+        success=True,
+        data={"values": {field_name: "\n\n".join(chunks)[:48000]}, "uncertain": []},
+        evidence=evidence[:32],
+        error=None,
+    )
+
+
 async def handle(req: Request, ctx: Context) -> Result:
     end = monotonic() + req.timeout_ms / 1000
 
@@ -46,6 +103,8 @@ async def handle(req: Request, ctx: Context) -> Result:
     a = req.args
     if not isinstance(a, Extract):
         return fail("INVALID_INPUT", "expected doc.extract")
+    if a.extra_paths:
+        return await _handle_batch(req, ctx, a, end)
     try:
         path = validate_container_path(a.path)
     except ValueError:
@@ -96,7 +155,7 @@ async def handle(req: Request, ctx: Context) -> Result:
                 "Mark checked boxes/ticks as [✓], crossed/X boxes as [✗], struck-through text as [STRIKETHROUGH: ...], and illegible digits as [?]. "
                 "Format tables clearly with | pipes and prefix each page with [Page N]."
             )
-            transcribed = await ctx.infer(ocr_prompt, list(images.values()), min(60_000, left()))
+            transcribed = await ctx.infer(ocr_prompt, list(images.values()), min(90_000, left()))
             if isinstance(transcribed, str) and transcribed.strip():
                 raw_ocr_text = redact(transcribed.strip())
                 attached = {}

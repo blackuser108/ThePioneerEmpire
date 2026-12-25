@@ -97,5 +97,59 @@ class D3OutputDirsAndReadbackTests(unittest.TestCase):
             self.assertIn(f"config/portal{ext}", cmd)
 
 
+
+
+class D3Round2Tests(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_doc_extract_with_extra_paths_and_partial_error(self):
+        class FakeCtx:
+            def __init__(self):
+                self.infer_calls = []
+
+            async def exec(self, command, timeout_ms):
+                if command.startswith("rm "):
+                    return 0, "", ""
+                if "bad.png" in command:
+                    return 0, json.dumps({"error": "format"}), ""
+                return 0, json.dumps({"pages": [[1, "", True]], "count": 1}), ""
+
+            async def infer(self, prompt, images, timeout_ms):
+                self.infer_calls.append(images)
+                return f"OCR({images[0]})"
+
+        ctx = FakeCtx()
+        req = Request(
+            version="2.1",
+            call_id="b1",
+            timeout_ms=30000,
+            args={
+                "tool": "doc.extract",
+                "path": "/app/files/a.png",
+                "extra_paths": ["/app/files/bad.png", "/app/files/b.png"],
+                "fields": ["text"],
+                "pages": None,
+            },
+        )
+        res = check(req, await doc_handle(req, ctx))
+        self.assertTrue(res.success, res)
+        txt = res.data["values"]["text"]
+        self.assertIn("=== FILE: /app/files/a.png ===", txt)
+        self.assertIn("OCR(/app/files/a.png)", txt)
+        self.assertIn("=== FILE: /app/files/bad.png ===", txt)
+        self.assertIn("[UNREADABLE:", txt)
+        self.assertIn("=== FILE: /app/files/b.png ===", txt)
+        self.assertIn("OCR(/app/files/b.png)", txt)
+
+    def test_copy_batch_stringified_content_parsed_without_json_extension(self):
+        from team_agent.agent import _tool_arguments
+
+        raw = json.dumps({
+            "path": "/app/output/han_che/batch",
+            "content": '{"operation": "copy_batch", "items": [{"source": "/app/files/a.txt", "path": "/app/output/han_che/a.txt"}]}',
+        })
+        parsed = _tool_arguments("data.write", raw)
+        self.assertIsInstance(parsed["content"], dict)
+        self.assertEqual(parsed["content"]["operation"], "copy_batch")
+
+
 if __name__ == "__main__":
     unittest.main()

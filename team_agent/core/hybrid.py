@@ -157,8 +157,8 @@ class RunState:
                         }
                         obj = dict(obj, data=compact_data)
                         trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
-                    elif isinstance(data, dict) and "values" in data and len(m["content"]) > 4000:
-                        vals = {k: (v[:3200] + "...[truncated]" if isinstance(v, str) and len(v) > 3200 else v)
+                    elif isinstance(data, dict) and "values" in data and len(m["content"]) > 15000:
+                        vals = {k: (v[:14000] + "...[truncated]" if isinstance(v, str) and len(v) > 14000 else v)
                                 for k, v in data["values"].items()}
                         obj = dict(obj, data=dict(data, values=vals))
                         trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
