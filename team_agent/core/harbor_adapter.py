@@ -172,12 +172,12 @@ class HarborAdapter:
         allowed_env = [m.strip() for m in os.environ.get("VNPTAI_MODELS", "").split(",") if m.strip()]
         fallbacks = [m for m in allowed_env if m != active_model and m in MODELS]
         fallbacks.sort(key=lambda m: 0 if m.endswith("/v-flash") else (1 if m.endswith("/v-pro") else 2))
-        for attempt, delay in enumerate((1.5, 4.0, 8.0, 14.0, 22.0, 32.0, None)):
+        for attempt, delay in enumerate((0.6, 2.0, 5.0, 10.0, 18.0, 28.0, None)):
             left = self.remaining_ms()
             if left <= 0:
                 raise TimeoutError("task deadline exhausted")
             has_img = any(isinstance(m.get("content"), list) for m in messages)
-            base_t = 45.0 if (attempt == 0 and has_img and tools) else 55.0
+            base_t = 38.0 if (attempt == 0 and has_img and tools) else 55.0
             req_timeout = min(base_t, left / 1000)
             kwargs["timeout"] = req_timeout
             if str(kwargs.get("model", "")).endswith("/v-pro"):
