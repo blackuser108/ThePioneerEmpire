@@ -53,10 +53,22 @@ class TaskProfile:
             if self.forbid_files or not _safe_path(path) or not path.startswith("/app/output/"):
                 raise ValueError("outside instructed outputs")
             if path.rpartition("/")[0] + "/" in self.copy_dirs:
-                source = args.get("source")
-                if (args.get("content") != {"operation": "copy"} or not _safe_path(source)
-                        or source.startswith("/app/output/")):
-                    raise ValueError("expected a copy from a task input")
+                content = args.get("content")
+                if isinstance(content, dict) and content.get("operation") == "copy_batch":
+                    items = content.get("items")
+                    if (not isinstance(items, list) or not items
+                            or any(not isinstance(it, dict)
+                                   or not _safe_path(it.get("source"))
+                                   or str(it.get("source", "")).startswith("/app/output/")
+                                   or not _safe_path(it.get("path"))
+                                   or str(it.get("path", "")).rpartition("/")[0] + "/" not in self.copy_dirs
+                                   for it in items)):
+                        raise ValueError("expected a copy from a task input")
+                else:
+                    source = args.get("source")
+                    if (content != {"operation": "copy"} or not _safe_path(source)
+                            or source.startswith("/app/output/")):
+                        raise ValueError("expected a copy from a task input")
             elif any(path.startswith(d) for d in self.output_dirs):
                 pass
             elif (self.outputs or self.copy_dirs or self.output_dirs) and path not in self.outputs:
@@ -104,6 +116,11 @@ class RunState:
                 self.written.add(target)
                 if tool == "data.write" and args.get("content") == {"operation": "copy"}:
                     self.copied.add(target)
+                elif (tool == "data.write" and isinstance(args.get("content"), dict)
+                        and args["content"].get("operation") == "copy_batch"
+                        and target.rpartition("/")[0] + "/" in self.profile.copy_dirs):
+                    self.copied.add(target)
+                    self.verified.add(target)
                 if (tool == "data.write"
                         and target not in self.profile.outputs
                         and target.rpartition("/")[0] + "/" not in self.profile.copy_dirs

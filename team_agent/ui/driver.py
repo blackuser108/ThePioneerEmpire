@@ -111,7 +111,9 @@ def _build_gui_action(action: str, value: str) -> dict | None:
         xy = _parse_xy(raw)
         if not xy:
             return None
-        out: dict = {"type": action, "x": xy[0], "y": xy[1]}
+        gx = min(1279, max(0, xy[0])) if -8 <= xy[0] <= 1288 else xy[0]
+        gy = min(719, max(0, xy[1])) if -8 <= xy[1] <= 728 else xy[1]
+        out: dict = {"type": action, "x": gx, "y": gy}
         if action == "click" and raw.startswith("{"):
             try:
                 obj = json.loads(raw)

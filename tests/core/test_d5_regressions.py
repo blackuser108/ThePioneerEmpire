@@ -89,5 +89,53 @@ class D5WebAndDriverTests(unittest.TestCase):
         self.assertEqual(parsed["task"], "transform")
 
 
+
+
+class D5Round2Tests(unittest.TestCase):
+    def test_stringified_copy_parsed_for_pdf_with_source(self):
+        raw = json.dumps({
+            "path": "/app/output/ho_so_du_thau/01.pdf",
+            "source": "/app/ho_so/tl_100_01.pdf",
+            "content": '{"operation": "copy"}',
+        })
+        parsed = _tool_arguments("data.write", raw)
+        self.assertEqual(parsed["content"], {"operation": "copy"})
+
+    def test_copy_batch_allowed_and_validated_in_copy_dirs(self):
+        from types import SimpleNamespace
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("Sao chép vào /app/output/ho_so_du_thau/<tên tệp> và ghi /app/output/answer.json")
+        batch = {
+            "path": "/app/output/ho_so_du_thau/batch",
+            "content": {
+                "operation": "copy_batch",
+                "items": [{"source": "/app/ho_so/a.pdf", "path": "/app/output/ho_so_du_thau/01.pdf"}],
+            },
+        }
+        prof.guard("data.write", batch)
+        # Rejects nested or output-sourced item
+        bad = {
+            "path": "/app/output/ho_so_du_thau/batch",
+            "content": {
+                "operation": "copy_batch",
+                "items": [{"source": "/app/output/evil.pdf", "path": "/app/output/ho_so_du_thau/01.pdf"}],
+            },
+        }
+        with self.assertRaises(ValueError):
+            prof.guard("data.write", bad)
+        st = RunState(prof)
+        ok = SimpleNamespace(success=True, data={"verified": True})
+        st.record("data.write", batch, ok)
+        st.record("data.write", {"path": "/app/output/answer.json", "content": {"ok": 1}}, ok)
+        st.record("qa.verify", {"artifact": "/app/output/answer.json", "mode": "exact"},
+                  SimpleNamespace(success=True, data={"verdict": "PASS"}))
+        self.assertTrue(st.complete())
+
+    def test_gui_edge_clamp(self):
+        ns = _load_driver()
+        self.assertEqual(ns["_build_gui_action"]("click", "273,724"), {"type": "click", "x": 273, "y": 719})
+
+
 if __name__ == "__main__":
     unittest.main()
