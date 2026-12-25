@@ -109,5 +109,41 @@ class D6RegressionTests(unittest.TestCase):
         }))
         self.assertEqual(a2["action"], "key")
 
+    def test_qa_instruction_clause_match_and_excludes_output_from_hints(self):
+        import asyncio
+        from team_agent.contracts import Request
+        from team_agent.qa import handle as qa_handle
+
+        class Ctx:
+            sources = {"/app/output/answer.json"}
+            copies = {}
+            instruction = "Với mỗi đơn: duyệt, hoặc từ chối kèm đúng mã lý do theo quy chế."
+
+            async def exec(self, cmd, timeout_ms):
+                return 0, json.dumps({"da_duyet": ["DH-1"], "tu_choi": {}}), ""
+
+        # Semicolon-appended note after a >=20 char exact instruction clause passes
+        req_ok = Request(
+            version="2.1", call_id="c-q1", timeout_ms=5000,
+            args={"tool": "qa.verify", "artifact": "/app/output/answer.json",
+                  "expected": {"da_duyet": ["DH-1"], "tu_choi": {}}, "observed": {},
+                  "evidence": ["instruction: duyệt, hoặc từ chối kèm đúng mã lý do theo quy chế; xếp theo giờ"],
+                  "uncertain": []},
+        )
+        res_ok = asyncio.run(qa_handle(req_ok, Ctx()))
+        self.assertEqual(res_ok.data["verdict"], "PASS", res_ok)
+
+        # Pure forged excerpt still blocks and must NOT suggest /app/output/answer.json
+        req_bad = Request(
+            version="2.1", call_id="c-q2", timeout_ms=5000,
+            args={"tool": "qa.verify", "artifact": "/app/output/answer.json",
+                  "expected": {"da_duyet": ["DH-1"], "tu_choi": {}}, "observed": {},
+                  "evidence": ["instruction:completely forged text"],
+                  "uncertain": []},
+        )
+        res_bad = asyncio.run(qa_handle(req_bad, Ctx()))
+        self.assertEqual(res_bad.data["verdict"], "BLOCKED", res_bad)
+        self.assertNotIn("/app/output/answer.json", " ".join(res_bad.data["issues"]))
+
 if __name__ == "__main__":
     unittest.main()

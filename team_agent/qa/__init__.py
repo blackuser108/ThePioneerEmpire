@@ -29,22 +29,47 @@ def _source_kind(entry, artifact):
     return None
 
 
+def _valid_known_sources(ctx):
+    return sorted(
+        s for s in getattr(ctx, "sources", ())
+        if isinstance(s, str) and s.startswith(("/app/", "/tmp/web_att_")) and not s.startswith("/app/output/") and "/." not in s
+    )[:4]
+
+
+def _instruction_matches(excerpt, instr):
+    if not excerpt:
+        return False
+    if excerpt in instr:
+        return True
+    norm_in = " ".join(re.sub(r"[*`]+", "", instr).split())
+    norm_ex = " ".join(re.sub(r"[*`]+", "", excerpt).split())
+    if norm_ex and norm_ex in norm_in:
+        return True
+    for clause in re.split(r"[;\n]+", norm_ex):
+        part = clause.strip()
+        if len(part) >= 20 and part in norm_in:
+            return True
+    return False
+
+
 async def _blocked_uncertain(a, ctx):
     """Uncertain entries that must keep this verify from passing. Empty means go."""
     kinds = [_source_kind(e, a.artifact) for e in a.evidence]
+    known = _valid_known_sources(ctx)
     if not any(kinds):
-        known = sorted(getattr(ctx, "sources", ()))[:4]
         hint = f" (use evidence={known!r} or ['instruction:<exact substring from prompt>'])" if known else " (use evidence=['instruction:<exact literal substring from prompt>'])"
         return ["expected has no independent source" + hint]
     out = []
+    instr_ok = False
+    instr_bad = 0
     for entry, kind in zip(a.evidence, kinds):
         if kind == "instruction":
             excerpt = entry.strip().partition(":")[2].strip()
             instr = getattr(ctx, "instruction", excerpt)
-            norm_ex = " ".join(re.sub(r"[*`]+", "", excerpt).split())
-            norm_in = " ".join(re.sub(r"[*`]+", "", instr).split())
-            if not excerpt or (excerpt not in instr and norm_ex not in norm_in):
-                known = sorted(getattr(ctx, "sources", ()))[:4]; out.append("unverified instruction excerpt" + (f" (or use evidence={known!r})" if known else ""))
+            if _instruction_matches(excerpt, instr):
+                instr_ok = True
+            else:
+                instr_bad += 1
             continue
         if kind != "path":
             continue
@@ -61,6 +86,8 @@ async def _blocked_uncertain(a, ctx):
             continue
         if code != 0:
             out.append(f"expected source missing: {text}")
+    if instr_bad and not instr_ok:
+        out.extend(["unverified instruction excerpt" + (f" (or use evidence={known!r})" if known else "")] * instr_bad)
     return out
 
 
