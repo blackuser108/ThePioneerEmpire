@@ -139,13 +139,21 @@ class RunState:
                 self.repairs[target] = self.repairs.get(target, 0) + 1
         self.failures = 0 if result.success else self.failures + 1
 
+    def unverified(self):
+        needed = self.written | self.profile.outputs
+        acted = {parse_target(t[3:])[0] for t in self.actions & self.verified}
+        return {
+            t for t in needed - self.verified
+            if not (t.startswith("ui:") and parse_target(t[3:])[0] in acted)
+        }
+
     def complete(self):
         needed = self.written | self.profile.outputs
         observed = {parse_target(t)[0] for t in self.observed}
         acted = {parse_target(t[3:])[0] for t in self.actions & self.verified}
         copied_dirs = {t.rpartition("/")[0] + "/" for t in self.copied & self.verified}
         out_dirs_ok = all(any(w.startswith(d) for w in self.written) for d in self.profile.output_dirs)
-        return bool(needed and needed <= self.verified and self.profile.outputs <= self.written
+        return bool(needed and not self.unverified() and self.profile.outputs <= self.written
                     and self.profile.channels <= observed and self.profile.mutations <= acted
                     and self.profile.copy_dirs <= copied_dirs and out_dirs_ok
                     and (not self.profile.forbid_files or any(k.startswith("ui:") for k in self.written)))

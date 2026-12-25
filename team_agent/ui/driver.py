@@ -640,6 +640,8 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                     steps.append({"type": "key", "keys": ["backspace"]})
                 if it["text"]:
                     steps.append({"type": "type", "text": it["text"]})
+            if obj.get("enter"):
+                steps.append({"type": "key", "keys": ["return"]})
             sub = obj.get("submit")
             if sub is not None:
                 if not isinstance(sub, dict) or type(sub.get("x")) is not int or type(sub.get("y")) is not int:
@@ -647,6 +649,27 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                 sx = min(1279, max(0, sub["x"])) if -8 <= sub["x"] <= 1288 else sub["x"]
                 sy = min(719, max(0, sub["y"])) if -8 <= sub["y"] <= 728 else sub["y"]
                 steps.append({"type": "click", "x": sx, "y": sy})
+            seq_bodies = steps
+    elif payload["action"] == "click" and (payload.get("value") or "").strip().startswith("{"):
+        try:
+            obj = json.loads(payload["value"])
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("clicks"), list):
+            pts = obj["clicks"]
+            if not pts or len(pts) > 5:
+                return _fail("INVALID_INPUT", "gui.local clicks must contain 1..5 points")
+            steps = []
+            for pt in pts:
+                if isinstance(pt, list) and len(pt) == 2 and type(pt[0]) is int and type(pt[1]) is int:
+                    px, py = pt[0], pt[1]
+                elif isinstance(pt, dict) and type(pt.get("x")) is int and type(pt.get("y")) is int:
+                    px, py = pt["x"], pt["y"]
+                else:
+                    return _fail("INVALID_INPUT", "each gui.local click point needs integer x, y")
+                gx = min(1279, max(0, px)) if -8 <= px <= 1288 else px
+                gy = min(719, max(0, py)) if -8 <= py <= 728 else py
+                steps.append({"type": "click", "x": gx, "y": gy})
             seq_bodies = steps
 
     if seq_bodies is None:
@@ -673,7 +696,7 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
             return _fail("UNKNOWN_EFFECT" if dispatched_any else "VERIFY_FAILED", msg, dispatched=dispatched_any)
         dispatched_any = True
         if idx_b + 1 < len(seq_bodies):
-            time.sleep(0.08)
+            time.sleep(0.35 if (payload["action"] == "click" and len(seq_bodies) > 1) else 0.08)
     return {"ok": True, "evidence": f"gui.local {seq_bodies[-1]['type']} ({len(seq_bodies)} steps) HTTP 200"}
 
 

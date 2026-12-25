@@ -347,7 +347,7 @@ async def handle(req: Request, ctx: Context) -> Result:
                 post_raw, post_state, post_ev = polled, polled_state, polled_ev
                 if post_raw.get("screen_hash") and post_raw["screen_hash"] != pre_raw["screen_hash"]:
                     break
-        if post_raw.get("screen_hash") != pre_raw["screen_hash"]:
+        if post_raw.get("screen_hash") != pre_raw["screen_hash"] or a.action == "wait":
             post_state = "screen_changed"
         else:
             session.pending_targets.pop(a.target, None)
