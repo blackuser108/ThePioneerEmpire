@@ -109,10 +109,9 @@ class RunState:
     def record(self, tool, args, result):
         if tool in {"data.write", "ui.act"}:
             target = args.get("path") if tool == "data.write" else "ui:" + args["target"]
-            self.verified.discard(target)
-            self.copied.discard(target)
-            self.actions.discard(target)
             if result.success and result.data.get("verified"):
+                self.verified.discard(target)
+                self.copied.discard(target)
                 self.written.add(target)
                 if tool == "data.write" and args.get("content") == {"operation": "copy"}:
                     self.copied.add(target)

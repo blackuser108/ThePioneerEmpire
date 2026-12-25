@@ -194,5 +194,26 @@ class D5Round2Tests(unittest.TestCase):
         self.assertEqual(res.data["verdict"], "PASS", res)
 
 
+
+    def test_failed_ui_act_does_not_wipe_prior_succeeded_actions(self):
+        from types import SimpleNamespace
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("shop.local cập nhật đơn hàng và ghi /app/output/answer.json")
+        st = RunState(prof)
+        ok = SimpleNamespace(success=True, data={"verified": True})
+        bad = SimpleNamespace(success=False, data={})
+        st.record("ui.observe", {"target": "shop:/"}, SimpleNamespace(success=True, data={}))
+        st.record("ui.act", {"target": "shop:/", "action": "click"}, ok)
+        # A subsequent rejected ui.act (e.g. disallowed GET) must NOT erase the earlier mutation
+        st.record("ui.act", {"target": "shop:/", "action": "click"}, bad)
+        st.record("data.write", {"path": "/app/output/answer.json", "content": {"ok": 1}}, ok)
+        st.record("qa.verify", {"artifact": "/app/output/answer.json", "mode": "exact"},
+                  SimpleNamespace(success=True, data={"verdict": "PASS"}))
+        st.record("qa.verify", {"artifact": "ui:shop:/", "mode": "subset"},
+                  SimpleNamespace(success=True, data={"verdict": "PASS"}))
+        self.assertTrue(st.complete())
+
+
 if __name__ == "__main__":
     unittest.main()
