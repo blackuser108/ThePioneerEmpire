@@ -189,13 +189,23 @@ class RunState:
             data = obj.get("data") if isinstance(obj, dict) else None
             if not isinstance(data, dict):
                 return msg
+            if set(data) == {"summary"} and isinstance(data["summary"], str):
+                if len(data["summary"]) <= older_cap + 20:
+                    return msg
+                obj = dict(obj, data={"summary": data["summary"][:older_cap] + "...[truncated]"})
+                return dict(msg, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+            if set(data) == {"result_summary"} and isinstance(data["result_summary"], str):
+                if len(data["result_summary"]) <= data_run_cap + 32:
+                    return msg
+                obj = dict(obj, data={"result_summary": data["result_summary"][:data_run_cap] + "...[truncated older data.run]"})
+                return dict(msg, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
             if "elements" in data:
                 is_script = str(data.get("state", "")).startswith("script:")
                 keep_text = script_cap if is_script else 400
                 text_val = data.get("text") or ""
-                if is_script and len(text_val) <= keep_text:
+                if is_script and len(text_val) <= keep_text + 20:
                     return msg
-                if not is_script and not allow_recent_html and len(text_val) <= 400 and len(data.get("elements") or []) <= 6:
+                if not is_script and len(text_val) <= 420 and len(data.get("elements") or []) <= 6:
                     return msg
                 compact_data = {
                     "state": data.get("state"),
@@ -236,6 +246,11 @@ class RunState:
         upper = len(trimmed) if force else max(recent_cutoff, html_cutoff)
         for i in range(2, upper):
             m = trimmed[i]
+            if (tight or force) and i < recent_cutoff and m.get("role") == "assistant" and m.get("tool_calls"):
+                ac = m.get("content")
+                if isinstance(ac, str) and len(ac) > 420:
+                    trimmed[i] = dict(m, content=ac[:400].rstrip() + "...[trimmed]")
+                continue
             if m.get("role") != "tool" or not isinstance(m.get("content"), str):
                 continue
             try:
@@ -265,7 +280,7 @@ class RunState:
 
         # Leave ~5.6k headroom below 64K for _OPENAI_TOOLS schema (~1.5k) and max_tokens (4k/8k).
         est_tokens = sum(_msg_tokens(m) for m in trimmed)
-        threshold = 18_000 if force else 46_000
+        threshold = 18_000 if force else 36_000
         if est_tokens < threshold and (force or len(trimmed) < 160):
             return trimmed
 

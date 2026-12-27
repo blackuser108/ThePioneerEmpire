@@ -246,7 +246,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
             agent._loop = spy_loop
             await agent.run("Test.", FakeEnvironment(), SimpleNamespace())
-            self.assertEqual(seen_budget, [1_200_000])
+            self.assertEqual(seen_budget, [1_500_000])
             self.assertAlmostEqual(seen_deadline[0], 565, delta=1.0)
 
     async def test_length_finish_reason_boosts_next_turn_max_tokens_to_8192(self):
@@ -533,6 +533,34 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, "PASS")
             self.assertEqual(writes, ["/app/output/bang_ke.xlsx", "/app/output/bang_ke.xlsx"])
 
+
+
+    async def test_default_text_max_tokens_is_8192_and_vision_is_3072_boosted_on_length(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+            gateway = FakeGateway([response("r1", content="Done")])
+            agent = self.make_agent(gateway, logs, {})
+            await agent.run("Test text max tokens.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(gateway.requests[0]["max_tokens"], 8192)
+
+        truncated_vis = SimpleNamespace(
+            id="rv2", model="v-pro", usage=SimpleNamespace(total_tokens=10),
+            choices=[SimpleNamespace(finish_reason="length", message=SimpleNamespace(content="", tool_calls=[]))],
+        )
+        with tempfile.TemporaryDirectory() as logs2, patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+            gateway2 = FakeGateway([
+                response("rv1", calls=[call("tc-obs", "ui_observe", {"target": "gui.local:desktop"})]),
+                truncated_vis,
+                *[response(f"rv{i}", content="Done") for i in range(3, 12)],
+            ])
+            async def ui_obs(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"state": "gui.local|screen:1", "elements": [], "screenshot_path": "/tmp/s.png"},
+                              evidence=["e"], error=None)
+            agent2 = self.make_agent(gateway2, logs2, {"ui": ui_obs})
+            await agent2.run("Trên gui.local duyệt đơn; không cần ghi /app/output/", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(gateway2.requests[0]["max_tokens"], 8192)
+            self.assertEqual(gateway2.requests[1]["max_tokens"], 3072)
+            self.assertEqual(gateway2.requests[2]["max_tokens"], 8192)
 
 def route_data(process, write):
     async def handler(req, ctx):

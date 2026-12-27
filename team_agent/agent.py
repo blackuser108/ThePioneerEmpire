@@ -35,6 +35,9 @@ from .core.harbor_adapter import HarborAdapter, _model_dump, _value
 from .core.trajectory import Trajectory
 
 
+DEFAULT_TOKEN_LIMIT = 1_500_000
+DEFAULT_DEADLINE_SEC = 565
+
 _GATEWAY_ERROR_NAMES = frozenset({
     "APIError", "APIConnectionError", "APITimeoutError",
     "InternalServerError", "ServiceUnavailableError",
@@ -289,8 +292,8 @@ class TeamAgent(BaseAgent):
             raise RuntimeError("Harbor did not provide a per-task logs_dir")
 
         started = time.monotonic()
-        deadline_sec = int((os.environ.get("TEAM_DEADLINE_SEC") or "565").strip())
-        token_limit = int((os.environ.get("TEAM_TOKEN_LIMIT") or "1200000").strip())
+        deadline_sec = int((os.environ.get("TEAM_DEADLINE_SEC") or str(DEFAULT_DEADLINE_SEC)).strip())
+        token_limit = int((os.environ.get("TEAM_TOKEN_LIMIT") or str(DEFAULT_TOKEN_LIMIT)).strip())
         if deadline_sec <= 0 or token_limit <= 0:
             raise ValueError("TEAM_DEADLINE_SEC and TEAM_TOKEN_LIMIT must be positive integers")
         deadline = started + deadline_sec
@@ -333,7 +336,7 @@ class TeamAgent(BaseAgent):
                 tools = state.tools(_OPENAI_TOOLS)
                 messages = state.compact(messages)
                 has_img = any(isinstance(m.get("content"), list) for m in messages)
-                turn_max = 8192 if boost_max else (3072 if has_img else 4096)
+                turn_max = 8192 if (boost_max or not has_img) else 3072
                 boost_max = False
                 for attempt in (0, 1):
                     try:

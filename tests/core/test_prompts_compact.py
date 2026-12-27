@@ -208,5 +208,67 @@ class PromptsAndCompactionTests(unittest.TestCase):
         self.assertIsNone(asyncio.run(re_read(bad, FakeCtx(), 5000)))
         self.assertEqual(compare(bad), ("REPAIR", ["mismatch: rows"]))
 
+
+    def test_qa_verify_prioritizes_app_source_paths_over_instruction_excerpt(self):
+        prof = TaskProfile.parse("Đọc /app/files/data.csv và ghi /app/output/answer.json")
+        prompt = build_system_prompt(prof)
+        idx_app = prompt.find('"/app/..."')
+        idx_inst = prompt.find("instruction:<exact verbatim substring")
+        self.assertGreater(idx_app, 0)
+        self.assertGreater(idx_inst, idx_app)
+
+    def test_compact_is_idempotent_no_recursive_summary_blowup(self):
+        prof = TaskProfile.parse("Xử lý tại http://shop.local:8080/ và ghi /app/output/answer.json")
+        st = RunState(prof)
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
+        for i in range(12):
+            tid_r = f"r{i}"
+            msgs.append({"role": "assistant", "content": None, "tool_calls": [
+                {"id": tid_r, "type": "function", "function": {"name": "data_run", "arguments": "{}"}}
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": tid_r, "content": json.dumps({
+                "success": True, "data": {"result": {"items": [f"item-{j}-\"quoted\"" for j in range(120)]}}
+            })})
+            tid_a = f"a{i}"
+            msgs.append({"role": "assistant", "content": None, "tool_calls": [
+                {"id": tid_a, "type": "function", "function": {"name": "ui_act", "arguments": "{}"}}
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": tid_a, "content": json.dumps({
+                "success": True, "data": {"verified": True, "payload": {"rows": [f"row-{j}-\"q\"" for j in range(120)]}}
+            })})
+        cur = msgs
+        for _ in range(8):
+            cur = st.compact(cur)
+        once = st.compact(cur)
+        self.assertEqual(once, cur)
+        for idx, m in enumerate(cur):
+            if m.get("role") == "tool":
+                self.assertNotIn(r'{\"summary\":', m["content"])
+                self.assertNotIn(r'{\"result_summary\":', m["content"])
+                if idx < len(cur) - 10:
+                    self.assertLess(len(m["content"]), 2400)
+        self._assert_no_orphan_tools(cur)
+
+    def test_compact_trims_older_assistant_visual_notes_preserving_tool_calls(self):
+        prof = TaskProfile.parse("Trên gui.local duyệt đơn; không cần ghi /app/output/")
+        st = RunState(prof)
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
+        for i in range(24):
+            tid = f"g{i}"
+            msgs.append({
+                "role": "assistant",
+                "content": f"Step {i}\n[Visual notes] " + ("N" * 950),
+                "tool_calls": [{"id": tid, "type": "function", "function": {"name": "ui_act", "arguments": '{"action":"click"}'}}],
+            })
+            msgs.append({"role": "tool", "tool_call_id": tid, "content": json.dumps({
+                "success": True, "data": {"verified": True, "state": f"gui.local|screen:{i}", "text": "T" * 1800}
+            })})
+        compacted = st.compact(msgs)
+        # Early assistant visual note should be trimmed while preserving tool_calls; last assistant kept verbatim.
+        self.assertLess(len(compacted[2]["content"]), 500)
+        self.assertEqual(compacted[2]["tool_calls"][0]["id"], "g0")
+        self.assertIn("N" * 800, compacted[-2]["content"])
+        self._assert_no_orphan_tools(compacted)
+
 if __name__ == "__main__":
     unittest.main()

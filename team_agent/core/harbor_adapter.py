@@ -167,7 +167,7 @@ class HarborAdapter:
             m for m in allowed_env
             if m != active_model and (not need_128k_init or _model_context_limit(m) >= 128_000)
         ]
-        init_fallbacks.sort(key=lambda m: 0 if _is_model_role(m, "v-flash") else (1 if _is_model_role(m, "v-pro") else 2))
+        init_fallbacks.sort(key=_fallback_sort_key)
         if self._model_cooldown.get(active_model, 0.0) > now:
             healthy = next((m for m in init_fallbacks if self._model_cooldown.get(m, 0.0) <= now), None)
             if healthy:
@@ -194,7 +194,7 @@ class HarborAdapter:
                 m for m in allowed_env
                 if m != active_model and (not need_128k or _model_context_limit(m) >= 128_000)
             ]
-            fallbacks.sort(key=lambda m: 0 if _is_model_role(m, "v-flash") else (1 if _is_model_role(m, "v-pro") else 2))
+            fallbacks.sort(key=_fallback_sort_key)
             for attempt, delay in enumerate((1.5, 4.0, 8.0, 14.0, 22.0, 32.0, None)):
                 left = self.remaining_ms()
                 if left <= 0:
@@ -258,8 +258,9 @@ class HarborAdapter:
                         if rem_ms > int((wait + 15) * 1000):
                             await asyncio.sleep(wait)
                             continue
-                        if name == "RateLimitError" and kwargs.get("model", active_model) != cur_model and rem_ms > 5_000:
-                            await asyncio.sleep(min(wait, max(0.2, (rem_ms - 6_000) / 1000)))
+                        if name == "RateLimitError" and kwargs.get("model", active_model) != cur_model and rem_ms > 2_000:
+                            sleep_s = min(wait, 0.25) if rem_ms <= 6_000 else min(wait, max(0.25, (rem_ms - 6_000) / 1000))
+                            await asyncio.sleep(sleep_s)
                             continue
                     raise
             usage = _value(response, "usage")
@@ -341,6 +342,16 @@ def _allowed_env_models():
 
 def _is_model_role(model, role):
     return isinstance(model, str) and (model == role or model.endswith("/" + role))
+
+
+def _fallback_sort_key(model):
+    if _is_model_role(model, "v-pro"):
+        return 0
+    if _is_model_role(model, "v-swift"):
+        return 1
+    if _is_model_role(model, "v-flash"):
+        return 2
+    return 3
 
 
 def _model_context_limit(model):
