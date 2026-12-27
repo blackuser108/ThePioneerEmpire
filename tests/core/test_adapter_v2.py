@@ -1,0 +1,217 @@
+"""Round 2 hardening tests for HarborAdapter, dynamic MODELS/base_url, budget, and Semaphore(4)."""
+import asyncio
+import os
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from team_agent.core.budget import QuotaExceeded, TokenBudget
+from team_agent.core.harbor_adapter import (
+    HarborAdapter,
+    MODELS,
+    gateway_client,
+)
+from team_agent.core.trajectory import Trajectory
+import tempfile
+
+
+def _ok_resp(rid, model="v-pro", tokens=120, content="ok"):
+    return SimpleNamespace(
+        id=rid,
+        model=model,
+        usage=SimpleNamespace(total_tokens=tokens),
+        choices=[SimpleNamespace(
+            finish_reason="stop",
+            message=SimpleNamespace(content=content, tool_calls=[]),
+        )],
+    )
+
+
+class RateLimitError(Exception):
+    def __init__(self, msg="429", retry_after=None):
+        super().__init__(msg)
+        self.response = SimpleNamespace(headers={"retry-after": str(retry_after)} if retry_after else {})
+
+
+class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
+    def _adapter(self, gateway, model="v-pro", limit=100_000, context_limit=64_000):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        trace = Trajectory(tmp.name)
+        budget = TokenBudget(limit=limit, context_limit=context_limit)
+        adapter = HarborAdapter(None, gateway, model, time.monotonic() + 120, budget, trace)
+        return adapter, budget, trace
+
+    def tearDown(self):
+        tmp = getattr(self, "_tmp", None)
+        if tmp is not None:
+            tmp.cleanup()
+
+    async def test_dynamic_base_url_and_bare_or_custom_prefix_models(self):
+        class FakeClient:
+            def __init__(self, **kw):
+                self.kw = kw
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *a):
+                return False
+
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.AsyncOpenAI", FakeClient):
+            async with gateway_client("http://gateway.internal:8000/v1/", "secret", "v-pro") as c:
+                self.assertEqual(c.kw["base_url"], "http://gateway.internal:8000/v1")
+
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "custom-org/v-flash,custom-org/v-pro"}),                 patch("team_agent.core.harbor_adapter.AsyncOpenAI", FakeClient):
+            async with gateway_client("http://127.0.0.1:9000/v1", "secret", "custom-org/v-flash") as c:
+                self.assertEqual(c.kw["base_url"], "http://127.0.0.1:9000/v1")
+
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-pro"}),                 patch("team_agent.core.harbor_adapter.AsyncOpenAI", FakeClient):
+            for bad_url in ("", "file:///etc/passwd", "ftp://gateway.internal/v1", "http://"):
+                with self.assertRaises(ValueError):
+                    async with gateway_client(bad_url, "secret", "v-pro"):
+                        pass
+            with self.assertRaises(ValueError):
+                async with gateway_client("http://gateway.internal/v1", "secret", "unlisted-model"):
+                    pass
+        self.assertTrue(len(MODELS) == 3)
+
+    async def test_budget_release_on_exception_and_cancelled_error(self):
+        calls = 0
+
+        async def fail_create(**kwargs):
+            nonlocal calls
+            calls += 1
+            raise RuntimeError("boom")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=fail_create)))
+        adapter, budget, _ = self._adapter(gw, model="v-pro", limit=50_000)
+        with self.assertRaises(RuntimeError):
+            await adapter.complete([{"role": "user", "content": "hello"}], max_tokens=1000)
+        self.assertEqual(budget.remaining, 50_000)
+
+        async def cancel_create(**kwargs):
+            raise asyncio.CancelledError()
+
+        gw2 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=cancel_create)))
+        adapter2, budget2, _ = self._adapter(gw2, model="v-pro", limit=50_000)
+        with self.assertRaises(asyncio.CancelledError):
+            await adapter2.complete([{"role": "user", "content": "hello"}], max_tokens=1000)
+        self.assertEqual(budget2.remaining, 50_000)
+
+    async def test_dynamic_context_limit_and_no_64k_fallback_for_large_payload(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(dict(kwargs))
+            if len(seen) == 1:
+                raise RateLimitError("429", retry_after=1)
+            return _ok_resp("r1", model=kwargs["model"], tokens=100)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        # Main agent is v-pro (64k), but v-flash call with >60k payload must succeed and never fall back to v-pro/v-swift.
+        adapter, budget, trace = self._adapter(gw, model="v-pro", limit=500_000, context_limit=64_000)
+        big_prompt = "x" * 210_000  # ~70k est tokens > 60k, < 128k
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            await adapter.complete([{"role": "user", "content": big_prompt}], max_tokens=1024, model="v-flash")
+        self.assertEqual(seen[0]["model"], "v-flash")
+        self.assertEqual(seen[1]["model"], "v-flash")
+        self.assertNotIn("reasoning_effort", seen[0])
+
+    async def test_bare_vpro_reasoning_effort_and_trajectory_actual_model(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(dict(kwargs))
+            if len(seen) == 1:
+                raise RateLimitError("429", retry_after=1)
+            return _ok_resp("r-fb", model=None, tokens=50)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, trace = self._adapter(gw, model="v-pro", limit=100_000)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=256)
+        self.assertEqual(seen[0].get("reasoning_effort"), "low")
+        self.assertEqual(seen[1]["model"], "v-flash")
+        self.assertNotIn("reasoning_effort", seen[1])
+        import json, pathlib
+        events = json.loads((pathlib.Path(trace.path)).read_text("utf-8"))["events"]
+        model_ev = next(e for e in events if e["type"] == "model")
+        self.assertEqual(model_ev["model"], "v-flash")
+
+    async def test_semaphore_limits_to_4_and_releases_before_sleep(self):
+        active = 0
+        max_active = 0
+        sleep_entered = asyncio.Event()
+        unblock_sleep = asyncio.Event()
+
+        async def create(**kwargs):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await asyncio.sleep(0.03)
+                if kwargs["messages"][0]["content"] == "hit429":
+                    raise RateLimitError("429", retry_after=1)
+                return _ok_resp("r-" + kwargs["messages"][0]["content"], tokens=10)
+            finally:
+                active -= 1
+
+        real_sleep = asyncio.sleep
+
+        async def fake_sleep(delay):
+            if delay >= 0.5:
+                sleep_entered.set()
+                await unblock_sleep.wait()
+            else:
+                await real_sleep(delay)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, budget, _ = self._adapter(gw, model="v-flash", limit=100_000)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", side_effect=fake_sleep):
+            # 4 tasks that hit 429 and enter sleep must NOT block 4 more tasks from completing!
+            t_waiters = [asyncio.create_task(adapter.complete(
+                [{"role": "user", "content": "hit429"}], max_tokens=64)) for _ in range(4)]
+            # Wait a moment until waiters are in retry sleep.
+            await real_sleep(0.08)
+            self.assertTrue(sleep_entered.is_set())
+            t_ok = [asyncio.create_task(adapter.complete(
+                [{"role": "user", "content": f"ok{i}"}], max_tokens=64)) for i in range(6)]
+            res = await asyncio.wait_for(asyncio.gather(*t_ok), timeout=2.0)
+            self.assertEqual(len(res), 6)
+            self.assertLessEqual(max_active, 4)
+            unblock_sleep.set()
+            waiter_results = await asyncio.gather(*t_waiters, return_exceptions=True)
+            self.assertTrue(all(isinstance(r, RateLimitError) for r in waiter_results))
+            self.assertEqual(budget.remaining, 100_000 - 60)
+
+    async def test_budget_release_idempotent(self):
+        b = TokenBudget(limit=1000, context_limit=1000)
+        r = b.reserve([{"role": "user", "content": "abc"}], 100)
+        self.assertLess(b.remaining, 1000)
+        b.release(r)
+        b.release(r)
+        self.assertEqual(b.remaining, 1000)
+        b.settle(r, 50)
+        self.assertEqual(b.remaining, 1000)
+        r2 = b.reserve([{"role": "user", "content": "abc"}], 100)
+        expected_left = b.remaining
+        b.settle(r2, None)
+        self.assertEqual(b.remaining, expected_left)
+
+    async def test_infer_selects_bare_vflash(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            return _ok_resp("rv", model=kwargs["model"], tokens=20, content="text")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}):
+            out = await adapter.infer("ocr", [], 5000)
+        self.assertEqual(out, "text")
+        self.assertEqual(seen, ["v-flash"])
+
+
+if __name__ == "__main__":
+    unittest.main()

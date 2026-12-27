@@ -9,6 +9,7 @@ import json
 import os
 import shlex
 import time
+from urllib.parse import urlsplit
 
 try:
     from openai import AsyncOpenAI
@@ -102,6 +103,7 @@ class HarborAdapter:
         self.sources = set()
         self.copies = {}
         self.instruction = ""
+        self._sem = asyncio.Semaphore(4)
 
     async def readback(self, target, timeout_ms):
         from ..contracts import Request, check
@@ -150,89 +152,105 @@ class HarborAdapter:
         left = self.remaining_ms()
         if left <= 0:
             raise TimeoutError("task deadline exhausted")
-        active_model = model if (isinstance(model, str) and model in MODELS) else self.model
+        allowed_env = _allowed_env_models()
+        valid_models = set(allowed_env) if allowed_env else set(MODELS)
+        active_model = model if (isinstance(model, str) and (model in valid_models or model == self.model)) else self.model
         payload = {"messages": messages, "tools": tools or []}
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
-        reservation = self.budget.reserve(payload, max_tokens)
-        kwargs = {
-            "model": active_model,
-            "messages": messages,
-            "max_tokens": reservation["max_tokens"],
-            "stream": False,
-            "parallel_tool_calls": False,
-            "timeout": left / 1000,
-        }
-        if tools is not None:
-            kwargs["tools"] = tools
-        if tool_choice is not None:
-            kwargs["tool_choice"] = tool_choice
-        started = time.monotonic()
-        create = self.model_connection.chat.completions.create
-        allowed_env = [m.strip() for m in os.environ.get("VNPTAI_MODELS", "").split(",") if m.strip()]
-        fallbacks = [m for m in allowed_env if m != active_model and m in MODELS]
-        fallbacks.sort(key=lambda m: 0 if m.endswith("/v-flash") else (1 if m.endswith("/v-pro") else 2))
-        for attempt, delay in enumerate((0.6, 2.0, 5.0, 10.0, 18.0, 28.0, None)):
-            left = self.remaining_ms()
-            if left <= 0:
-                raise TimeoutError("task deadline exhausted")
-            has_img = any(isinstance(m.get("content"), list) for m in messages)
-            base_t = 38.0 if (attempt == 0 and has_img and tools) else 55.0
-            req_timeout = min(base_t, left / 1000)
-            kwargs["timeout"] = req_timeout
-            if str(kwargs.get("model", "")).endswith("/v-pro"):
-                kwargs["reasoning_effort"] = "low"
-            else:
-                kwargs.pop("reasoning_effort", None)
-            try:
-                async with asyncio.timeout(req_timeout + 5.0):
-                    response = await _await(create(**kwargs))
-                break
-            except asyncio.CancelledError as exc:
-                self.trajectory.append({
-                    "type": "model_error",
-                    "error": f"{type(exc).__name__}: cancelled",
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
-                })
-                raise
-            except Exception as exc:
-                name = type(exc).__name__
-                self.trajectory.append({
-                    "type": "model_error",
-                    "error": name,
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
-                })
-                retryable = (name == "RateLimitError") or (
-                    attempt < 4 and name in {"APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
-                )
-                if retryable and delay is not None:
-                    if name in ("APITimeoutError", "RateLimitError") and fallbacks:
-                        kwargs["model"] = fallbacks[attempt % len(fallbacks)]
-                    wait = delay
-                    hdrs = getattr(getattr(exc, "response", None), "headers", None)
-                    if name == "RateLimitError" and hdrs and hdrs.get("retry-after"):
-                        try:
-                            wait = max(1.0, min(float(hdrs["retry-after"]), 35.0))
-                        except ValueError:
-                            pass
-                    wait = max(1.0, wait * random.uniform(0.75, 1.35))
-                    if self.remaining_ms() > int((wait + 15) * 1000):
-                        await asyncio.sleep(wait)
-                        continue
-                raise
-        usage = _value(response, "usage")
-        used = _value(usage, "total_tokens")
-        self.budget.settle(reservation, used)
+        reservation = self.budget.reserve(payload, max_tokens, context_limit=_model_context_limit(active_model))
+        settled = False
+        try:
+            kwargs = {
+                "model": active_model,
+                "messages": messages,
+                "max_tokens": reservation["max_tokens"],
+                "stream": False,
+                "parallel_tool_calls": False,
+                "timeout": left / 1000,
+            }
+            if tools is not None:
+                kwargs["tools"] = tools
+            if tool_choice is not None:
+                kwargs["tool_choice"] = tool_choice
+            started = time.monotonic()
+            create = self.model_connection.chat.completions.create
+            need_128k = (reservation["estimated_input"] + reservation["max_tokens"]) > 60_000
+            fallbacks = [
+                m for m in allowed_env
+                if m != active_model and (not need_128k or _model_context_limit(m) >= 128_000)
+            ]
+            fallbacks.sort(key=lambda m: 0 if _is_model_role(m, "v-flash") else (1 if _is_model_role(m, "v-pro") else 2))
+            for attempt, delay in enumerate((0.6, 2.0, 5.0, 10.0, 18.0, 28.0, None)):
+                left = self.remaining_ms()
+                if left <= 0:
+                    raise TimeoutError("task deadline exhausted")
+                has_img = any(isinstance(m.get("content"), list) for m in messages)
+                base_t = 40.0 if (attempt == 0 and has_img and tools) else 55.0
+                req_timeout = min(base_t, left / 1000)
+                kwargs["timeout"] = req_timeout
+                if _is_model_role(kwargs.get("model", ""), "v-pro"):
+                    kwargs["reasoning_effort"] = "low"
+                else:
+                    kwargs.pop("reasoning_effort", None)
+                try:
+                    async with asyncio.timeout(req_timeout + 5.0):
+                        # Semaphore wraps ONLY the HTTP call and is released before retry sleep.
+                        async with self._sem:
+                            response = await _await(create(**kwargs))
+                    break
+                except asyncio.CancelledError as exc:
+                    self.trajectory.append({
+                        "type": "model_error",
+                        "error": f"{type(exc).__name__}: cancelled",
+                        "model": kwargs.get("model", active_model),
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    })
+                    raise
+                except Exception as exc:
+                    name = type(exc).__name__
+                    self.trajectory.append({
+                        "type": "model_error",
+                        "error": name,
+                        "model": kwargs.get("model", active_model),
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    })
+                    retryable = (name == "RateLimitError") or (
+                        attempt < 4 and name in {"APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
+                    )
+                    if retryable and delay is not None:
+                        if name in ("APITimeoutError", "RateLimitError") and fallbacks:
+                            kwargs["model"] = fallbacks[attempt % len(fallbacks)]
+                        wait = delay
+                        hdrs = getattr(getattr(exc, "response", None), "headers", None)
+                        if name == "RateLimitError" and hdrs and hdrs.get("retry-after"):
+                            try:
+                                wait = max(1.0, min(float(hdrs["retry-after"]), 30.0))
+                            except ValueError:
+                                pass
+                        wait = max(1.0, wait * random.uniform(0.75, 1.35))
+                        if self.remaining_ms() > int((wait + 15) * 1000):
+                            await asyncio.sleep(wait)
+                            continue
+                    raise
+            usage = _value(response, "usage")
+            used = _value(usage, "total_tokens")
+            self.budget.settle(reservation, used)
+            settled = True
+        except BaseException:
+            if not settled:
+                self.budget.release(reservation)
+            raise
         rid = _value(response, "id")
         if not isinstance(rid, str) or not rid.strip() or rid in self.response_ids:
             self.trajectory.append({"type": "model_error", "error": "missing or duplicate response id",
-                                    "usage": _model_dump(usage)})
+                                    "model": kwargs["model"], "usage": _model_dump(usage)})
             raise ValueError("invalid gateway response id")
         self.response_ids.add(rid)
         self.trajectory.append({
             "type": "model",
             "response_id": _value(response, "id"),
-            "model": _value(response, "model", self.model),
+            "model": _value(response, "model") or kwargs["model"],
             "messages": _safe_messages(messages),
             "response": _model_dump(response),
             "usage": _model_dump(usage),
@@ -250,8 +268,8 @@ class HarborAdapter:
         for image in images:
             parts.append({"type": "image_url", "image_url": {
                 "url": await self._image_url(image, deadline - int((time.monotonic()-started)*1000))}})
-        allowed_env = [m.strip() for m in os.environ.get("VNPTAI_MODELS", "").split(",") if m.strip()]
-        vision_model = next((m for m in allowed_env if m.endswith("/v-flash") and m in MODELS), self.model)
+        allowed_env = _allowed_env_models()
+        vision_model = next((m for m in allowed_env if _is_model_role(m, "v-flash")), self.model)
         async with asyncio.timeout_at(min(self.deadline, started + deadline / 1000)):
             response = await self.complete([
                 {"role": "system", "content": (
@@ -265,7 +283,6 @@ class HarborAdapter:
             raise ValueError("gateway returned no choices")
         message = _value(choices[0], "message")
         return _text(_value(message, "content"))
-
 
 def _model_dump(value):
     if value is None:
@@ -289,14 +306,42 @@ GATEWAY = "https://api.genai.vnpt.vn/llm/v1"
 MODELS = tuple("vnptai-hackathon-2026/v-" + suffix for suffix in ("swift", "flash", "pro"))
 
 
+def _allowed_env_models():
+    return [m.strip() for m in os.environ.get("VNPTAI_MODELS", "").split(",") if m.strip()]
+
+
+def _is_model_role(model, role):
+    return isinstance(model, str) and (model == role or model.endswith("/" + role))
+
+
+def _model_context_limit(model):
+    if _is_model_role(model, "v-flash") or (isinstance(model, str) and "flash" in model.lower()):
+        return 128_000
+    return 64_000
+
+
+def _validated_base_url(base_url):
+    if not isinstance(base_url, str):
+        raise ValueError("unapproved gateway URL")
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("unapproved gateway URL")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError("unapproved gateway URL")
+    return cleaned
+
+
 @contextlib.asynccontextmanager
 async def gateway_client(base_url, api_key, model):
-    if not isinstance(base_url, str) or base_url.rstrip("/") != GATEWAY or model not in MODELS:
+    resolved_url = _validated_base_url(base_url)
+    allowed = _allowed_env_models() or list(MODELS)
+    if not isinstance(model, str) or model not in allowed:
         raise ValueError("unapproved gateway or model")
     if not api_key or AsyncOpenAI is None:
         raise RuntimeError("gateway requires SDK and credentials")
     import httpx
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as transport:
-        async with AsyncOpenAI(base_url=GATEWAY, api_key=api_key, max_retries=0,
+        async with AsyncOpenAI(base_url=resolved_url, api_key=api_key, max_retries=0,
                                http_client=transport) as client:
             yield client

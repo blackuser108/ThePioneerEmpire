@@ -162,13 +162,14 @@ class RunState:
                     and self.profile.copy_dirs <= copied_dirs and out_dirs_ok
                     and (not self.profile.forbid_files or any(k.startswith("ui:") for k in self.written)))
 
-    def compact(self, messages):
-        # Preserve early PDF/document rules; aggressively shrink stale large tool outputs
-        # so prompt token volume stays lean and avoids gateway TPM throttling.
+    def compact(self, messages, force=False):
+        # Preserve early PDF/document rules and SPA blueprints; shrink stale large tool
+        # outputs so prompt tokens stay lean and avoid gateway 64K overflow/TPM throttling.
         import json as _json
-        if len(messages) <= 6:
+        if not force and len(messages) <= 6:
             return messages
         trimmed = list(messages)
+
         def _msg_tokens(msg):
             c = msg.get("content")
             if isinstance(c, list):
@@ -177,51 +178,109 @@ class RunState:
                            for pt in c)
             return len(_json.dumps(msg, ensure_ascii=False).encode("utf-8")) // 3
 
+        def _truncate_tool(msg, *, script_cap, pdf_cap, data_run_cap, older_cap, allow_recent_html):
+            content = msg.get("content")
+            if msg.get("role") != "tool" or not isinstance(content, str) or len(content) <= 1200:
+                return msg
+            try:
+                obj = _json.loads(content)
+            except Exception:
+                return msg
+            data = obj.get("data") if isinstance(obj, dict) else None
+            if not isinstance(data, dict):
+                return msg
+            if "elements" in data:
+                is_script = str(data.get("state", "")).startswith("script:")
+                keep_text = script_cap if is_script else 400
+                text_val = data.get("text") or ""
+                if is_script and len(text_val) <= keep_text:
+                    return msg
+                if not is_script and not allow_recent_html and len(text_val) <= 400 and len(data.get("elements") or []) <= 6:
+                    return msg
+                compact_data = {
+                    "state": data.get("state"),
+                    "elements": (data.get("elements") or [])[:6],
+                    "text": text_val[:keep_text] + ("...[truncated]" if len(text_val) > keep_text else ""),
+                }
+                obj = dict(obj, data=compact_data)
+                return dict(msg, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+            if "values" in data and isinstance(data["values"], dict):
+                if len(content) <= pdf_cap + 500:
+                    return msg
+                vals = {
+                    k: (v[:pdf_cap] + "...[truncated]" if isinstance(v, str) and len(v) > pdf_cap else v)
+                    for k, v in data["values"].items()
+                }
+                obj = dict(obj, data=dict(data, values=vals))
+                return dict(msg, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+            if "result" in data:
+                if len(content) <= data_run_cap:
+                    return msg
+                raw_res = _json.dumps(data["result"], ensure_ascii=False, separators=(",", ":"))
+                obj = dict(obj, data={"result_summary": raw_res[:data_run_cap] + "...[truncated older data.run]"})
+                return dict(msg, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+            if len(content) > older_cap:
+                raw_data = _json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+                obj = dict(obj, data={"summary": raw_data[:older_cap] + "...[truncated]"})
+                return dict(msg, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+            return msg
+
         raw_est = sum(_msg_tokens(m) for m in trimmed)
-        tight = raw_est >= 18_000
-        recent_cutoff = max(2, len(trimmed) - (8 if tight else 10))
-        html_cutoff = max(2, len(trimmed) - 4)
-        data_run_cap = 2400 if tight else 10_000
-        for i in range(2, max(recent_cutoff, html_cutoff)):
+        tight = force or raw_est >= 16_000
+        recent_cutoff = max(2, len(trimmed) - (4 if force else (8 if tight else 10)))
+        html_cutoff = max(2, len(trimmed) - (2 if force else 4))
+        script_cap = 4_000 if force else 12_000
+        pdf_cap = 4_000 if force else 10_000
+        data_run_cap = 1_500 if (force or tight) else 10_000
+        older_cap = 1_500
+        upper = len(trimmed) if force else max(recent_cutoff, html_cutoff)
+        for i in range(2, upper):
             m = trimmed[i]
-            if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 1200:
-                try:
-                    obj = _json.loads(m["content"])
-                    data = obj.get("data") if isinstance(obj, dict) else None
-                    if isinstance(data, dict) and "elements" in data:
-                        is_script = str(data.get("state", "")).startswith("script:")
-                        keep_text = 13800 if is_script else 400
-                        if is_script and len(data.get("text") or "") <= keep_text:
-                            continue
-                        if not is_script and i >= html_cutoff:
-                            continue
-                        compact_data = {
-                            "state": data.get("state"),
-                            "elements": (data.get("elements") or [])[:6],
-                            "text": (data.get("text") or "")[:keep_text] + "...[truncated]",
-                        }
-                        obj = dict(obj, data=compact_data)
-                        trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
-                    elif i >= recent_cutoff:
-                        continue
-                    elif isinstance(data, dict) and "values" in data and len(m["content"]) > 15000:
-                        vals = {k: (v[:14000] + "...[truncated]" if isinstance(v, str) and len(v) > 14000 else v)
-                                for k, v in data["values"].items()}
-                        obj = dict(obj, data=dict(data, values=vals))
-                        trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
-                    elif isinstance(data, dict) and "result" in data and len(m["content"]) > data_run_cap:
-                        raw_res = _json.dumps(data["result"], ensure_ascii=False, separators=(",", ":"))
-                        obj = dict(obj, data={"result_summary": raw_res[:data_run_cap] + "...[truncated older data.run]"})
-                        trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
-                except Exception:
-                    pass
+            if m.get("role") != "tool" or not isinstance(m.get("content"), str):
+                continue
+            try:
+                peek = _json.loads(m["content"])
+                pdata = peek.get("data") if isinstance(peek, dict) else None
+            except Exception:
+                continue
+            if not isinstance(pdata, dict):
+                continue
+            if "elements" in pdata:
+                is_script = str(pdata.get("state", "")).startswith("script:")
+                if not force and not is_script and i >= html_cutoff:
+                    continue
+                trimmed[i] = _truncate_tool(
+                    m, script_cap=script_cap, pdf_cap=pdf_cap,
+                    data_run_cap=data_run_cap, older_cap=older_cap,
+                    allow_recent_html=force,
+                )
+            elif i < recent_cutoff or force:
+                if not force and not tight and "result" not in pdata and "values" not in pdata:
+                    continue
+                trimmed[i] = _truncate_tool(
+                    m, script_cap=script_cap, pdf_cap=pdf_cap,
+                    data_run_cap=data_run_cap, older_cap=older_cap,
+                    allow_recent_html=force,
+                )
+
+        # Leave ~5.6k headroom below 64K for _OPENAI_TOOLS schema (~1.5k) and max_tokens (4k/8k).
         est_tokens = sum(_msg_tokens(m) for m in trimmed)
-        if est_tokens < 42_000 and len(trimmed) < 160:
+        threshold = 18_000 if force else 36_000
+        if est_tokens < threshold and (force or len(trimmed) < 160):
             return trimmed
-        index = max(2, len(trimmed) - 32)
-        while index < len(trimmed) and trimmed[index]["role"] != "assistant":
-            index += 1
-        if index == len(trimmed):
-            return trimmed
+
         note = f"Written {sorted(self.written)}. Verified {sorted(self.verified)}. Outstanding {sorted((self.written | self.profile.outputs) - self.verified)}. Re-observe missing evidence."
-        return trimmed[:2] + [{"role": "user", "content": note}] + trimmed[index:]
+        tail_sizes = (12, 8, 4, 2) if force else (28,)
+        result = trimmed
+        for tail in tail_sizes:
+            index = max(2, len(trimmed) - tail)
+            # Advance to next assistant message so no orphan role="tool" leads the kept tail.
+            while index < len(trimmed) and trimmed[index].get("role") != "assistant":
+                index += 1
+            if index >= len(trimmed):
+                continue
+            candidate = trimmed[:2] + [{"role": "user", "content": note}] + trimmed[index:]
+            result = candidate
+            if not force or sum(_msg_tokens(m) for m in candidate) <= threshold:
+                return candidate
+        return result

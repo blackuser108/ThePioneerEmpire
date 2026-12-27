@@ -214,6 +214,125 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(QuotaExceeded):
             budget.reserve([{"role": "user", "content": "x" * 100}], 8)
 
+    async def test_round2_bare_models_selects_vpro_and_uses_modular_prompt(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(
+            os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}
+        ):
+            gateway = FakeGateway([response("r1", content="Done")])
+            agent = self.make_agent(gateway, logs, {})
+            agent.model_name = "v-flash"
+            await agent.run("Đọc /app/files/a.csv và ghi /app/output/answer.json", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(gateway.requests[0]["model"], "v-pro")
+            sys_prompt = gateway.requests[0]["messages"][0]["content"]
+            self.assertNotIn("Tkinter", sys_prompt)
+            self.assertNotIn("response_forms", sys_prompt)
+
+    async def test_round2_budget_and_deadline_env_defaults(self):
+        seen_budget = []
+        seen_deadline = []
+        with tempfile.TemporaryDirectory() as logs, patch.dict(
+            os.environ, {"VNPTAI_MODELS": "v-pro"}
+        ):
+            os.environ.pop("TEAM_TOKEN_LIMIT", None)
+            os.environ.pop("TEAM_DEADLINE_SEC", None)
+            gateway = FakeGateway([response("r1", content="Done")])
+            agent = self.make_agent(gateway, logs, {})
+            orig_loop = agent._loop
+
+            async def spy_loop(instruction, adapter, trajectory, started, budget):
+                seen_budget.append(budget.limit)
+                seen_deadline.append(adapter.deadline - started)
+                return await orig_loop(instruction, adapter, trajectory, started, budget)
+
+            agent._loop = spy_loop
+            await agent.run("Test.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(seen_budget, [1_200_000])
+            self.assertAlmostEqual(seen_deadline[0], 565, delta=1.0)
+
+    async def test_length_finish_reason_boosts_next_turn_max_tokens_to_8192(self):
+        truncated = SimpleNamespace(
+            id="r1", model="fake-model", usage=SimpleNamespace(total_tokens=10),
+            choices=[SimpleNamespace(finish_reason="length", message=SimpleNamespace(content="", tool_calls=[]))],
+        )
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([truncated, response("r2", content="Done")])
+            agent = self.make_agent(gateway, logs, {})
+            await agent.run("Test.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(gateway.requests[1]["max_tokens"], 8192)
+
+    async def test_bad_request_force_compacts_and_retries_once_then_blocks_cleanly(self):
+        class BadRequestError(Exception):
+            status_code = 400
+
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                BadRequestError("context too long"),
+                response("r2", content="Done after compact"),
+            ])
+            agent = self.make_agent(gateway, logs, {})
+            # Provide dummy run; first BadRequestError triggers force-compact retry once.
+            status = await agent.run("Test.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(len(gateway.requests), 2)
+            self.assertEqual(status, "BLOCKED")  # no output written -> BLOCKED cleanly
+
+        with tempfile.TemporaryDirectory() as logs2, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway2 = FakeGateway([
+                BadRequestError("too long"),
+                BadRequestError("still too long"),
+            ])
+            agent2 = self.make_agent(gateway2, logs2, {})
+            status2 = await agent2.run("Test.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status2, "BLOCKED")
+            record = json.loads((Path(logs2) / "trajectory.json").read_text("utf-8"))
+            self.assertEqual(record["events"][-1]["status"], "BLOCKED")
+
+    async def test_api_error_and_core_call_quota_exceeded_do_not_crash(self):
+        class APITimeoutError(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            agent = self.make_agent(FakeGateway([APITimeoutError("timeout")] * 6), logs, {})
+            status = await agent.run("Test.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "BLOCKED")
+
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            async def quota_doc(req, ctx):
+                raise QuotaExceeded("ocr quota exhausted")
+
+            gateway = FakeGateway([
+                response("r1", calls=[call("tc-doc", "doc_extract", {
+                    "path": "/app/files/invoice.png", "fields": ["total"],
+                })]),
+            ])
+            agent = self.make_agent(gateway, logs, {"doc": quota_doc})
+            status = await agent.run("Extract invoice.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "BLOCKED")
+
+    async def test_local_64k_quota_exceeded_retries_once_but_exhausted_quota_stops(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                QuotaExceeded("task context or token quota exhausted"),
+                response("r2", content="Recovered after force compact"),
+            ])
+            agent = self.make_agent(gateway, logs, {})
+            status = await agent.run("Test.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "BLOCKED")
+            self.assertEqual(len(gateway.requests), 2)
+            record = json.loads((Path(logs) / "trajectory.json").read_text("utf-8"))
+            self.assertTrue(any(e.get("error") == "force_compact_retry" for e in record["events"]))
+
+        with tempfile.TemporaryDirectory() as logs2, patch.dict(
+            os.environ, {"VNPTAI_MODELS": "fake-model", "TEAM_TOKEN_LIMIT": "10000"}
+        ):
+            gateway2 = FakeGateway([
+                QuotaExceeded("task context or token quota exhausted"),
+                response("r-should-not-run", content="Should not retry"),
+            ])
+            agent2 = self.make_agent(gateway2, logs2, {})
+            status2 = await agent2.run("Test.", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status2, "BLOCKED")
+            self.assertEqual(len(gateway2.requests), 1)
+
 
 def route_data(process, write):
     async def handler(req, ctx):

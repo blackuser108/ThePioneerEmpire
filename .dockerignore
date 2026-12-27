@@ -3,6 +3,8 @@
 !Dockerfile
 !requirements-check.txt
 !requirements-runtime.txt
+!requirements.txt
+!submission.json
 !README.md
 !demo.py
 !test_*.py

@@ -1,0 +1,142 @@
+"""Tests for modular 4-block prompts and 2-tier + force compaction."""
+import json
+import unittest
+
+from team_agent.core.hybrid import RunState, TaskProfile
+from team_agent.core.prompts import build_system_prompt
+
+
+class PromptsAndCompactionTests(unittest.TestCase):
+    def test_pure_file_prompt_excludes_gui_and_web_rules(self):
+        prof = TaskProfile.parse("Đọc /app/files/data.csv và ghi /app/output/answer.json")
+        prompt = build_system_prompt(prof)
+        self.assertIn("data_write", prompt)
+        self.assertIn("data_run", prompt)
+        self.assertIn("doc_extract", prompt)
+        self.assertIn("qa_verify", prompt)
+        self.assertNotIn("Tkinter", prompt)
+        self.assertNotIn("ctrl+w", prompt)
+        self.assertNotIn("response_forms", prompt)
+        self.assertNotIn("web_get", prompt)
+        self.assertLess(len(prompt), 5000)
+
+    def test_hybrid_gui_pdf_excel_keeps_doc_data_write_and_forbids_web_get(self):
+        prof = TaskProfile.parse(
+            "Mở gui.local đọc quy chế PDF và tính Excel /app/files/orders.xlsx, ghi /app/output/answer.json"
+        )
+        prompt = build_system_prompt(prof)
+        self.assertIn("doc_extract", prompt)
+        self.assertIn("data_write", prompt)
+        self.assertIn("data_run", prompt)
+        self.assertIn("Tkinter", prompt)
+        self.assertIn("NEVER call web_get/web_download", prompt)
+        self.assertNotIn("response_forms", prompt)
+
+    def test_web_channel_includes_http_rules_without_gui_rules(self):
+        prof = TaskProfile.parse("Tra cứu http://shop.local:8080/ và ghi /app/output/answer.json")
+        prompt = build_system_prompt(prof)
+        self.assertIn("web_get", prompt)
+        self.assertIn("response_forms", prompt)
+        self.assertNotIn("Tkinter", prompt)
+        self.assertNotIn("ctrl+w", prompt)
+
+    def test_pure_gui_forbid_files_keeps_gui_and_core(self):
+        prof = TaskProfile.parse("Trên gui.local duyệt đơn; không cần ghi /app/output/")
+        prompt = build_system_prompt(prof)
+        self.assertIn("Tkinter", prompt)
+        self.assertIn("qa_verify", prompt)
+        self.assertIn("NEVER call web_get/web_download", prompt)
+
+    def test_compact_preserves_10kb_script_normal_and_shrinks_40_turns_no_orphan_tool(self):
+        prof = TaskProfile.parse("Xử lý tại http://shop.local:8080/ và ghi /app/output/answer.json")
+        st = RunState(prof)
+        script_10k = "API_PATHS: []\n" + ("a" * 10_000) + "\nEND_ENDPOINT"
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "s0", "type": "function", "function": {"name": "ui_observe", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({
+                "success": True, "data": {"state": "script:/assets/app.js", "elements": [], "text": script_10k}
+            })},
+        ]
+        # Normal compaction keeps 10KB script intact
+        normal = st.compact(msgs + [{"role": "assistant", "content": f"ok {i}"} for i in range(6)])
+        self.assertIn("END_ENDPOINT", normal[3]["content"])
+
+        # 40 turns of heavy HTML/JSON -> compact keeps under 20k est tokens & no orphan tool msgs
+        heavy = [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
+        for i in range(40):
+            tid = f"c{i}"
+            heavy.append({"role": "assistant", "content": None, "tool_calls": [
+                {"id": tid, "type": "function", "function": {"name": "ui_observe", "arguments": "{}"}}
+            ]})
+            heavy.append({"role": "tool", "tool_call_id": tid, "content": json.dumps({
+                "success": True, "data": {"state": f"/page/{i}", "elements": [{"id": str(j)} for j in range(20)], "text": "H" * 6000}
+            })})
+        compacted = st.compact(heavy)
+        est = sum(len(json.dumps(m).encode("utf-8")) // 3 for m in compacted)
+        self.assertLess(est, 20_000)
+        self._assert_no_orphan_tools(compacted)
+
+    def test_force_compact_reduces_below_18k_and_preserves_tool_pairs(self):
+        prof = TaskProfile.parse("Đọc PDF và http://shop.local:8080/ ghi /app/output/answer.json")
+        st = RunState(prof)
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
+        for i in range(20):
+            tid = f"f{i}"
+            msgs.append({"role": "assistant", "content": None, "tool_calls": [
+                {"id": tid, "type": "function", "function": {"name": "doc_extract", "arguments": "{}"}}
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": tid, "content": json.dumps({
+                "success": True, "data": {"values": {"text": "V" * 14_000}, "uncertain": []}
+            })})
+        forced = st.compact(msgs, force=True)
+        est = sum(len(json.dumps(m).encode("utf-8")) // 3 for m in forced)
+        self.assertLessEqual(est, 18_000)
+        self._assert_no_orphan_tools(forced)
+
+    def test_pure_file_includes_excel_sql_linux_operations(self):
+        prof = TaskProfile.parse("Đọc /app/files/data.xlsx và ghi /app/output/answer.json")
+        prompt = build_system_prompt(prof)
+        for token in ("Excel", "SQL", "linux", "recursive", "sha256", "tar_list"):
+            self.assertIn(token, prompt)
+
+    def test_pure_gui_includes_target_syntax_and_ui_qa_verify(self):
+        prof = TaskProfile.parse("Trên gui.local duyệt đơn; không cần ghi /app/output/")
+        prompt = build_system_prompt(prof)
+        self.assertIn("gui.local:desktop", prompt)
+        self.assertIn("xvfb:99:current", prompt)
+        self.assertIn('artifact="ui:<target>"', prompt)
+        self.assertIn('mode="subset"', prompt)
+
+    def test_compact_trims_many_elements_even_when_html_text_is_short(self):
+        prof = TaskProfile.parse("Xử lý tại http://shop.local:8080/ và ghi /app/output/answer.json")
+        st = RunState(prof)
+        many_elements = [{"id": f"btn-{i}", "role": "button", "text": f"Item {i}"} for i in range(50)]
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "h0", "type": "function", "function": {"name": "ui_observe", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "h0", "content": json.dumps({
+                "success": True,
+                "data": {"state": "/orders", "elements": many_elements, "text": "Short page"},
+            })},
+        ] + [{"role": "assistant", "content": f"step {i}"} for i in range(6)]
+        compacted = st.compact(msgs)
+        data = json.loads(compacted[3]["content"])["data"]
+        self.assertLessEqual(len(data["elements"]), 6)
+
+    def _assert_no_orphan_tools(self, msgs):
+        seen_ids = set()
+        for m in msgs:
+            if m.get("role") == "assistant":
+                for tc in m.get("tool_calls") or []:
+                    seen_ids.add(tc["id"])
+            elif m.get("role") == "tool":
+                self.assertIn(m["tool_call_id"], seen_ids)
+
+
+if __name__ == "__main__":
+    unittest.main()
