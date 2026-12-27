@@ -943,7 +943,7 @@ def _transform(inputs, params):
             if not isinstance(node, _NODES):
                 raise DataError("INVALID_INPUT", f"unsupported transform syntax: {type(node).__name__}")
             if isinstance(node, ast.Name) and node.id.startswith("_"):
-                raise DataError("INVALID_INPUT", "private names are forbidden")
+                raise DataError("INVALID_INPUT", f"private name forbidden: {node.id} (do not start names with '_')")
             if isinstance(node, ast.Attribute):
                 if node.attr.startswith("_"):
                     raise DataError("INVALID_INPUT", "private attributes are forbidden")
