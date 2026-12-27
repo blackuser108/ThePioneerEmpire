@@ -318,5 +318,14 @@ class PromptsAndCompactionTests(unittest.TestCase):
         r2 = asyncio.run(qa_handle(req2, FakeCtx()))
         self.assertEqual(r2.data["verdict"], "PASS")
 
+        req3 = Request(version="2.1", call_id="x3", timeout_ms=5000, args=Verify(
+            tool="qa.verify", artifact="/app/output/data.xlsx",
+            expected={"sheets": {"S1": [["A"]], "S2": [["B"], [2]]}}, observed={},
+            evidence=["/app/files/data.xlsx"], uncertain=[], mode="exact",
+        ))
+        r3 = asyncio.run(qa_handle(req3, FakeCtx()))
+        self.assertEqual(r3.data["verdict"], "REPAIR")
+        self.assertIn("mode='subset'", " ".join(r3.data["issues"]))
+
 if __name__ == "__main__":
     unittest.main()

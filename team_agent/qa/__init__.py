@@ -145,7 +145,8 @@ async def handle(req, ctx):
                         if diff_idx is not None:
                             issues = [*issues, f"hint: sheet {sn!r} row {diff_idx} expected={erows[diff_idx]!r} vs observed={orows[diff_idx]!r}"]
                         else:
-                            issues = [*issues, f"hint: sheet {sn!r} row count expected={len(erows)} vs observed={len(orows)}"]
+                            sub_tip = "; pass mode='subset' to verify only these top rows" if (a.mode != "subset" and len(erows) < len(orows)) else ""
+                            issues = [*issues, f"hint: sheet {sn!r} row count expected={len(erows)} vs observed={len(orows)}{sub_tip}"]
                     break
     return _result(req, a, verdict, issues)
 
