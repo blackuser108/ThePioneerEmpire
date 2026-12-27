@@ -444,7 +444,7 @@ class TeamAgent(BaseAgent):
                     state.profile.guard(tool, args)
                     if tool == "data.write" and isinstance(args.get("path"), str) and args["path"].lower().endswith(".xlsx") and not args.get("source"):
                         base_name = args["path"].rsplit("/", 1)[-1].lower()
-                        matching_src = next((s for s in sorted(adapter.sources) if s.lower().endswith("/" + base_name)), None)
+                        matching_src = next((s for s in sorted(adapter.sources) if not s.startswith("/app/output/") and s.lower().endswith("/" + base_name)), None)
                         if matching_src:
                             raise ValueError(f"must pass source={matching_src!r} and content={{'cells': [...]}} to preserve existing sheets and unchanged rows")
                     if tool == "ui.act":

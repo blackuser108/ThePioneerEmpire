@@ -490,6 +490,49 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args["target"], "gui.local:desktop")
         self.assertEqual(args["expected_after"], "screen_changed")
 
+    async def test_xlsx_rewrite_ignores_self_output_in_adapter_sources(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                response("r1", calls=[call("tc-w1", "data_write", {
+                    "path": "/app/output/bang_ke.xlsx",
+                    "content": {"header": ["A", "B"], "rows": [["x", 1]]},
+                })]),
+                response("r2", calls=[call("tc-run", "data_run", {
+                    "engine": "python", "task": "check",
+                    "inputs": ["/app/output/bang_ke.xlsx"],
+                    "params": {"operation": "transform", "code": "result = {'ok': True}"},
+                })]),
+                response("r3", calls=[call("tc-w2", "data_write", {
+                    "path": "/app/output/bang_ke.xlsx",
+                    "content": {"sheets": [{"name": "Tong hop", "rows": [["A", "B"], ["x", 2]]}]},
+                })]),
+                response("r4", calls=[call("tc-qa", "qa_verify", {
+                    "artifact": "/app/output/bang_ke.xlsx",
+                    "expected": {"sheets": {"Tong hop": [["A", "B"], ["x", 2]]}},
+                    "observed": {"sheets": {"Tong hop": [["A", "B"], ["x", 2]]}},
+                    "evidence": ["instruction:Ghi /app/output/bang_ke.xlsx"], "uncertain": [],
+                })]),
+                response("r5", content="Done"),
+            ])
+            writes = []
+
+            async def data_fn(req, ctx):
+                if req.args.tool == "data.write":
+                    writes.append(req.args.path)
+                    return Result(version=req.version, call_id=req.call_id, success=True,
+                                  data={"path": req.args.path, "verified": True}, evidence=["readback"], error=None)
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"result": {"ok": True}}, evidence=["run"], error=None)
+
+            async def qa_fn(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verdict": "PASS", "issues": []}, evidence=["check"], error=None)
+
+            agent = self.make_agent(gateway, logs, {"data": data_fn, "qa": qa_fn})
+            status = await agent.run("Ghi /app/output/bang_ke.xlsx", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "PASS")
+            self.assertEqual(writes, ["/app/output/bang_ke.xlsx", "/app/output/bang_ke.xlsx"])
+
 
 def route_data(process, write):
     async def handler(req, ctx):
