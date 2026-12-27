@@ -286,5 +286,41 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             await adapter.complete([{"role": "user", "content": "final-done"}], max_tokens=128)
         self.assertEqual(seen, ["v-pro", "v-swift"])
 
+    async def test_exponential_429_cooldown_scales_with_streak(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if kwargs["model"] == "v-pro":
+                raise RateLimitError("429", retry_after=1)
+            return _ok_resp(f"ok-{len(seen)}", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            t0 = time.monotonic()
+            await adapter.complete([{"role": "user", "content": "burst"}], max_tokens=128)
+            cd_after_2 = adapter._model_cooldown["v-pro"] - t0
+            self.assertGreaterEqual(cd_after_2, 20.0)
+
+    async def test_vision_turn_fallback_prefers_vflash_over_vswift(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if kwargs["model"] == "v-pro":
+                raise RateLimitError("429", retry_after=1)
+            return _ok_resp(f"ok-vis-{len(seen)}", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        vis_msgs = [{"role": "user", "content": [
+            {"type": "text", "text": "click button"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        ]}]
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            await adapter.complete(vis_msgs, max_tokens=256)
+        self.assertEqual(seen[-1], "v-flash")
+
 if __name__ == "__main__":
     unittest.main()

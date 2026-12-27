@@ -276,6 +276,7 @@ class PromptsAndCompactionTests(unittest.TestCase):
         prompt = build_system_prompt(prof)
         self.assertIn("nextOffset", prompt)
         self.assertIn('"requests":[', prompt)
+        self.assertIn("cancel/re-submit", prompt)
         st = RunState(prof)
         script_14k = "API_PATHS: []\n" + ("x" * 13_600) + "\nTAIL_PRICE_ENDPOINT"
         msgs = [
