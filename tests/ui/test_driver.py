@@ -503,5 +503,51 @@ class DriverTransportTests(unittest.IsolatedAsyncioTestCase):
                 ctx.cleanup()
                 srv.close()
 
+    async def test_xvfb_key_sequence_macro_and_invalid_json_key_fails_cleanly(self):
+        with tempfile.TemporaryDirectory() as td_dir:
+            td_path = Path(td_dir)
+            bin_dir = td_path / "bin"
+            bin_dir.mkdir()
+            state_file = td_path / "xvfb_state.json"
+            state_file.write_text(json.dumps({"win_id": "2097715", "win_name": "TkApp", "screen_tag": 1, "actions": []}), encoding="utf-8")
+            _install_xvfb_shims(bin_dir, state_file)
+            ctx = SubprocessDriverContext(
+                env_overrides={"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "TEAM_UI_TMP_DIR": "/tmp"},
+                allowed_channels={"xvfb"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="xvfb:99:current")
+                self.assertTrue(obs.success, obs.error)
+
+                # Invalid JSON shape fails closed with INVALID_INPUT (not UNKNOWN_EFFECT!)
+                bad = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value=json.dumps({"bogus": 1}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-bad-1",
+                )
+                self.assertFalse(bad.success)
+                self.assertEqual(bad.error.code, "INVALID_INPUT")
+                self.assertFalse(core.blocked)
+
+                # Valid click + key sequence executes cleanly in 1 call
+                ok = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value=json.dumps({"click": [355, 370], "sequence": ["down", "down", "return"]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-seq-1",
+                )
+                self.assertTrue(ok.success, ok.error)
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertEqual(st["actions"], [
+                    ["mousemove", "--sync", "355", "370", "click", "1"],
+                    ["key", "--", "Down"],
+                    ["key", "--", "Down"],
+                    ["key", "--", "Return"],
+                ])
+            finally:
+                ctx.cleanup()
+
 if __name__ == "__main__":
     unittest.main()

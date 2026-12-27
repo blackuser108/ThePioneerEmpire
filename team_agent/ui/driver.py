@@ -884,17 +884,54 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
 
     # act via xdotool
     action, val = payload["action"], payload.get("value", "")
+    _x11_map = {
+        "enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape",
+        "backspace": "BackSpace", "tab": "Tab", "space": "space",
+        "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+        "pagedown": "Page_Down", "page_down": "Page_Down", "pgdn": "Page_Down",
+        "pageup": "Page_Up", "page_up": "Page_Up", "pgup": "Page_Up",
+        "home": "Home", "end": "End", "delete": "Delete", "del": "Delete",
+        "-": "minus", "dash": "minus", "=": "equal", "equals": "equal",
+        "+": "plus", "/": "slash", "control": "ctrl", "cmd": "Super_L",
+    }
+    def _map_x11_chord(raw_spec: str) -> str | None:
+        ps = [p.strip() for p in re.split(r"[+\s]+", raw_spec.strip()) if p.strip()]
+        if not ps:
+            return None
+        return "+".join(_x11_map.get(p.lower(), p) for p in ps)
+
     cmds: list[list[str]] = []
+    step_delay = 0.0
     if action in ("click", "double_click"):
-        if val.strip():
-            xy = _parse_xy(val)
-            if not xy:
-                return _fail("INVALID_INPUT", f"invalid xvfb coordinates for {action}")
-            cmds.append([xdotool, "mousemove", "--sync", str(xy[0]), str(xy[1])])
-        if action == "click":
-            cmds.append([xdotool, "click", "1"])
-        else:
-            cmds.append([xdotool, "click", "--repeat", "2", "--delay", "80", "1"])
+        raw_c = val.strip()
+        if action == "click" and raw_c.startswith("{"):
+            try:
+                obj_c = json.loads(raw_c)
+            except ValueError:
+                obj_c = None
+            if isinstance(obj_c, dict) and isinstance(obj_c.get("clicks"), list):
+                pts = obj_c["clicks"]
+                if not pts or len(pts) > 5:
+                    return _fail("INVALID_INPUT", "xvfb clicks must contain 1..5 points")
+                for pt in pts:
+                    if isinstance(pt, list) and len(pt) == 2 and type(pt[0]) is int and type(pt[1]) is int:
+                        px, py = pt[0], pt[1]
+                    elif isinstance(pt, dict) and type(pt.get("x")) is int and type(pt.get("y")) is int:
+                        px, py = pt["x"], pt["y"]
+                    else:
+                        return _fail("INVALID_INPUT", "each xvfb click point needs integer x, y")
+                    cmds.append([xdotool, "mousemove", "--sync", str(px), str(py), "click", "1"])
+                step_delay = 0.25
+        if not cmds:
+            if raw_c:
+                xy = _parse_xy(raw_c)
+                if not xy:
+                    return _fail("INVALID_INPUT", f"invalid xvfb coordinates for {action}")
+                cmds.append([xdotool, "mousemove", "--sync", str(xy[0]), str(xy[1])])
+            if action == "click":
+                cmds.append([xdotool, "click", "1"])
+            else:
+                cmds.append([xdotool, "click", "--repeat", "2", "--delay", "80", "1"])
     elif action == "drag":
         coords = _parse_drag(val)
         if not coords:
@@ -904,37 +941,81 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
                      "mousemove", "--sync", str(coords[2]), str(coords[3]),
                      "sleep", "0.05", "mouseup", "1"])
     elif action == "type":
-        cmds.append([xdotool, "type", "--delay", "20", "--", val])
+        raw_t = val.strip()
+        handled_macro = False
+        if raw_t.startswith("{"):
+            try:
+                obj_t = json.loads(raw_t)
+            except ValueError:
+                obj_t = None
+            if isinstance(obj_t, dict) and (isinstance(obj_t.get("fields"), list) or ("x" in obj_t and "y" in obj_t and isinstance(obj_t.get("text"), str))):
+                items = obj_t["fields"] if isinstance(obj_t.get("fields"), list) else [obj_t]
+                if not items or len(items) > 12:
+                    return _fail("INVALID_INPUT", "xvfb form fields must contain 1..12 entries")
+                for it in items:
+                    if not isinstance(it, dict) or type(it.get("x")) is not int or type(it.get("y")) is not int or not isinstance(it.get("text"), str):
+                        return _fail("INVALID_INPUT", "each xvfb form field needs integer x, y and string text")
+                    cmds.append([xdotool, "mousemove", "--sync", str(it["x"]), str(it["y"]), "click", "1"])
+                    if it.get("clear", True):
+                        cmds.append([xdotool, "key", "--", "ctrl+a"])
+                        cmds.append([xdotool, "key", "--", "BackSpace"])
+                    if it["text"]:
+                        cmds.append([xdotool, "type", "--delay", "20", "--", it["text"]])
+                if obj_t.get("enter"):
+                    cmds.append([xdotool, "key", "--", "Return"])
+                sub = obj_t.get("submit")
+                if sub is not None:
+                    if not isinstance(sub, dict) or type(sub.get("x")) is not int or type(sub.get("y")) is not int:
+                        return _fail("INVALID_INPUT", "xvfb form submit needs integer x and y")
+                    cmds.append([xdotool, "mousemove", "--sync", str(sub["x"]), str(sub["y"]), "click", "1"])
+                step_delay = 0.08
+                handled_macro = True
+        if not handled_macro:
+            cmds.append([xdotool, "type", "--delay", "20", "--", val])
     elif action == "key":
         raw_k = val.strip()
         if not raw_k:
             return _fail("INVALID_INPUT", "empty xvfb key value")
         parts = None
+        handled_seq = False
         if raw_k.startswith(("[", "{")):
             try:
                 obj = json.loads(raw_k)
-                if isinstance(obj, list):
-                    parts = [str(k).strip() for k in obj if str(k).strip()]
-                elif isinstance(obj, dict) and isinstance(obj.get("keys"), list):
-                    parts = [str(k).strip() for k in obj["keys"] if str(k).strip()]
-                elif isinstance(obj, dict) and isinstance(obj.get("key"), str):
-                    parts = [p.strip() for p in re.split(r"[+\s]+", obj["key"].strip()) if p.strip()]
             except ValueError:
-                pass
-        if not parts:
-            parts = [p.strip() for p in re.split(r"[+\s]+", raw_k) if p.strip()]
-        _x11_map = {
-            "enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape",
-            "backspace": "BackSpace", "tab": "Tab", "space": "space",
-            "up": "Up", "down": "Down", "left": "Left", "right": "Right",
-            "pagedown": "Page_Down", "page_down": "Page_Down", "pgdn": "Page_Down",
-            "pageup": "Page_Up", "page_up": "Page_Up", "pgup": "Page_Up",
-            "home": "Home", "end": "End", "delete": "Delete", "del": "Delete",
-            "-": "minus", "dash": "minus", "=": "equal", "equals": "equal",
-            "+": "plus", "/": "slash", "control": "ctrl", "cmd": "Super_L",
-        }
-        mapped = [_x11_map.get(p.lower(), p) for p in parts]
-        cmds.append([xdotool, "key", "--", "+".join(mapped)])
+                return _fail("INVALID_INPUT", "invalid xvfb key JSON value")
+            if isinstance(obj, dict) and isinstance(obj.get("sequence"), list):
+                seq_keys = obj["sequence"]
+                if not seq_keys or len(seq_keys) > 10:
+                    return _fail("INVALID_INPUT", "xvfb key sequence must contain 1..10 entries")
+                clk = obj.get("click")
+                if clk is not None:
+                    if isinstance(clk, list) and len(clk) == 2 and type(clk[0]) is int and type(clk[1]) is int:
+                        cx, cy = clk[0], clk[1]
+                    elif isinstance(clk, dict) and type(clk.get("x")) is int and type(clk.get("y")) is int:
+                        cx, cy = clk["x"], clk["y"]
+                    else:
+                        return _fail("INVALID_INPUT", "xvfb key sequence click needs integer x, y")
+                    cmds.append([xdotool, "mousemove", "--sync", str(cx), str(cy), "click", "1"])
+                for sk in seq_keys:
+                    chord = _map_x11_chord(str(sk))
+                    if not chord:
+                        return _fail("INVALID_INPUT", f"invalid key in sequence: {sk!r}")
+                    cmds.append([xdotool, "key", "--", chord])
+                step_delay = 0.18
+                handled_seq = True
+            elif isinstance(obj, list):
+                parts = [str(k).strip() for k in obj if str(k).strip()]
+            elif isinstance(obj, dict) and isinstance(obj.get("keys"), list):
+                parts = [str(k).strip() for k in obj["keys"] if str(k).strip()]
+            elif isinstance(obj, dict) and isinstance(obj.get("key"), str):
+                parts = [p.strip() for p in re.split(r"[+\s]+", obj["key"].strip()) if p.strip()]
+            else:
+                return _fail("INVALID_INPUT", "unsupported xvfb key JSON shape (use keys, key, or sequence)")
+        if not handled_seq:
+            if not parts:
+                parts = [p.strip() for p in re.split(r"[+\s]+", raw_k) if p.strip()]
+            mapped = [_x11_map.get(p.lower(), p) for p in parts]
+            cmds.append([xdotool, "key", "--", "+".join(mapped)])
     elif action == "scroll":
         raw_s = val.strip()
         sx, sy, dy = None, None, 3
@@ -970,10 +1051,12 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
         return _fail("INVALID_INPUT", f"unsupported xvfb action {action}")
 
     try:
-        for argv in cmds:
+        for idx_c, argv in enumerate(cmds):
             r = _run_cmd(argv, env, timeout)
             if r.returncode != 0:
                 return _fail("UNKNOWN_EFFECT", f"xdotool exited {r.returncode}", dispatched=True)
+            if step_delay > 0 and idx_c + 1 < len(cmds):
+                time.sleep(step_delay)
     except (subprocess.TimeoutExpired, OSError) as exc:
         return _fail("UNKNOWN_EFFECT", f"xvfb act failed: {type(exc).__name__}", dispatched=True)
     return {"ok": True, "evidence": f"xvfb {action} on {wname}"}
