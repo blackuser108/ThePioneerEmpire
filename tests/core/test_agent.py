@@ -702,5 +702,64 @@ def route_data(process, write):
             last_tool_msg = [m for m in gateway.requests[2]["messages"] if m.get("role") == "tool"][-1]
             self.assertIn("ALL_REQUIRED_TARGETS_VERIFIED", last_tool_msg["content"])
 
+    async def test_data_inspect_on_output_does_not_pollute_sources_and_qa_tolerance_none_sanitized(self):
+        args = _tool_arguments("qa.verify", json.dumps({
+            "artifact": "/app/output/answer.json", "expected": {"a": 1}, "observed": {},
+            "evidence": ["instruction:test prompt line here"], "uncertain": [], "tolerance": None,
+        }))
+        self.assertNotIn("tolerance", args)
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                response("r1", calls=[call("tc-o1", "ui_observe", {"target": "gui.local:desktop"})]),
+                response("r2", calls=[call("tc-a1", "ui_act", {
+                    "target": "gui.local:desktop", "action": "click", "value": "10,20",
+                    "expected_before": "gui.local|screen:1", "expected_after": "screen_changed", "operation_id": "op1",
+                })]),
+                response("r3", calls=[call("tc-w", "data_write", {
+                    "path": "/app/output/answer.json", "content": {"ok": True},
+                })]),
+                response("r4", calls=[call("tc-ins", "data_inspect", {"path": "/app/output/answer.json"})]),
+                response("r5", calls=[call("tc-qa1", "qa_verify", {
+                    "artifact": "/app/output/answer.json", "expected": {"ok": True},
+                    "observed": {}, "evidence": ["instruction:bad"], "uncertain": [],
+                })]),
+                response("r6", calls=[call("tc-qa2", "qa_verify", {
+                    "artifact": "ui:gui.local:desktop", "mode": "subset", "expected": {"state": "gui.local|screen:2"},
+                    "observed": {"state": "gui.local|screen:2"}, "evidence": ["instruction:Xu ly phieu chi gui.local"], "uncertain": [],
+                })]),
+                response("r7", content="Done"),
+                response("r8", calls=[call("tc-qa3", "qa_verify", {
+                    "artifact": "/app/output/answer.json", "expected": {"ok": True},
+                    "observed": {"ok": True}, "evidence": ["instruction:Xu ly phieu chi gui.local"], "uncertain": [],
+                })]),
+                response("r9", content="All done"),
+            ])
+            async def ui_fn(req, ctx):
+                if req.args.tool == "ui.observe":
+                    return Result(version=req.version, call_id=req.call_id, success=True,
+                                  data={"state": "gui.local|screen:1", "elements": []}, evidence=["e"], error=None)
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verified": True, "state": "screen_changed", "operation_id": req.args.operation_id},
+                              evidence=["e"], error=None)
+            async def data_fn(req, ctx):
+                if req.args.tool == "data.write":
+                    return Result(version=req.version, call_id=req.call_id, success=True,
+                                  data={"path": req.args.path, "verified": True}, evidence=["w"], error=None)
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"summary": "JSON"}, evidence=["i"], error=None)
+            async def qa_fn(req, ctx):
+                if req.args.evidence == ["instruction:bad"]:
+                    return Result(version=req.version, call_id=req.call_id, success=True,
+                                  data={"verdict": "BLOCKED", "issues": ["uncertain: unverified instruction excerpt"]},
+                                  evidence=req.args.evidence, error=None)
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verdict": "PASS", "issues": []}, evidence=req.args.evidence, error=None)
+            agent = self.make_agent(gateway, logs, {"ui": ui_fn, "data": data_fn, "qa": qa_fn})
+            status = await agent.run(
+                "Xu ly phieu chi gui.local va ghi /app/output/answer.json",
+                FakeEnvironment(), SimpleNamespace(),
+            )
+            self.assertEqual(status, "PASS")
+
 if __name__ == "__main__":
     unittest.main()

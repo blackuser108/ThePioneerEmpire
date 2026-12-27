@@ -188,6 +188,8 @@ def _tool_arguments(tool, raw):
         if str(args.get("target") or "").startswith(("gui.local", "xvfb")) and args.get("expected_after") == args.get("expected_before"):
             args["expected_after"] = "screen_changed"
     if tool == "qa.verify":
+        if args.get("tolerance") is None or args.get("tolerance") == "":
+            args.pop("tolerance", None)
         if "uncertain" not in args or args["uncertain"] is None:
             args["uncertain"] = []
         if "observed" not in args or args["observed"] is None:
@@ -392,8 +394,14 @@ class TeamAgent(BaseAgent):
                 missing_mut = sorted(state.profile.mutations - acted_ch)
                 pending_ver = state.unverified() & state.written
                 _repaired = set(state.repairs) & (state.written | state.profile.outputs)
-                _allow_gui_citation_retry = bool(_repaired) and not adapter.sources and all(state.repairs.get(t, 0) < 2 for t in _repaired)
-                if not done and not core.blocked and (not _repaired or _allow_gui_citation_retry) and nudges < 8 and (not state.written or bool(missing_mut) or bool(pending_ver)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 4_000:
+                _real_sources = {s for s in adapter.sources if isinstance(s, str) and not s.startswith("/app/output/")}
+                _allow_retry_nudge = bool(_repaired) and all(state.repairs.get(t, 0) < 2 for t in _repaired) and (
+                    not _real_sources
+                    or last_verdict == "PASS"
+                    or bool(pending_ver - _repaired)
+                    or all(t.startswith("ui:") for t in _repaired)
+                )
+                if not done and not core.blocked and (not _repaired or _allow_retry_nudge) and nudges < 8 and (not state.written or bool(missing_mut) or bool(pending_ver)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 4_000:
                     nudges += 1
                     seen_ui_ch = set()
                     missing_ver = []
@@ -485,16 +493,20 @@ class TeamAgent(BaseAgent):
                             adapter.copies[args["path"]] = args["source"]
                             adapter.sources.add(args["source"])
                     if result.success and tool in ("data.inspect", "doc.extract", "data.run"):
+                        _add_src = lambda p: adapter.sources.add(p) if isinstance(p, str) and not p.startswith("/app/output/") else None
                         if tool == "data.run":
-                            adapter.sources.update(args["inputs"])
+                            for _p in args["inputs"]:
+                                _add_src(_p)
                         elif tool == "doc.extract":
-                            adapter.sources.add(args["path"])
+                            _add_src(args["path"])
                             if isinstance(args.get("extra_paths"), list):
-                                adapter.sources.update(p for p in args["extra_paths"] if isinstance(p, str))
+                                for _p in args["extra_paths"]:
+                                    _add_src(_p)
                         else:
-                            adapter.sources.add(args["path"])
+                            _add_src(args["path"])
                         if tool == "data.run" and isinstance(result.data.get("sources"), list):
-                            adapter.sources.update(s for s in result.data["sources"] if isinstance(s, str))
+                            for _p in result.data["sources"]:
+                                _add_src(_p)
                     if tool == "ui.screenshot" and result.success:
                         screenshots.append(result.data["path"])
                     elif tool in ("ui.act", "ui.observe") and result.success and isinstance(result.data.get("screenshot_path"), str):
