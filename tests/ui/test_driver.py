@@ -469,5 +469,39 @@ class DriverTransportTests(unittest.IsolatedAsyncioTestCase):
                 ctx.cleanup()
                 srv.close()
 
+    async def test_gui_local_key_sequence_macro_with_optional_click(self):
+        srv = _MockServer()
+        with tempfile.TemporaryDirectory() as td_dir:
+            tok = Path(td_dir) / ".gui_token"
+            tok.write_text(srv.gui_token, encoding="utf-8")
+            ctx = SubprocessDriverContext(
+                env_overrides={
+                    "TEAM_GUI_BASE_URL": f"http://127.0.0.1:{srv.port}",
+                    "TEAM_GUI_TOKEN_FILE": str(tok),
+                    "TEAM_UI_TMP_DIR": "/tmp",
+                },
+                allowed_channels={"gui.local"},
+                allowed_hosts={"127.0.0.1"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="gui.local:desktop")
+                self.assertTrue(obs.success)
+                act = await core.call(
+                    tool="ui.act", target="gui.local:desktop", action="key",
+                    value=json.dumps({"click": [55, 640], "sequence": ["down", "return"]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="gui-seq-1",
+                )
+                self.assertTrue(act.success, act.error)
+                self.assertEqual(srv.gui_actions, [
+                    {"type": "click", "x": 55, "y": 640},
+                    {"type": "key", "keys": ["down"]},
+                    {"type": "key", "keys": ["return"]},
+                ])
+            finally:
+                ctx.cleanup()
+                srv.close()
+
 if __name__ == "__main__":
     unittest.main()

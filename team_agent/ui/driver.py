@@ -731,6 +731,34 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                 steps.append({"type": "click", "x": gx, "y": gy})
             seq_bodies = steps
 
+    elif payload["action"] == "key" and (payload.get("value") or "").strip().startswith("{"):
+        try:
+            obj = json.loads(payload["value"])
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("sequence"), list):
+            seq_keys = obj["sequence"]
+            if not seq_keys or len(seq_keys) > 10:
+                return _fail("INVALID_INPUT", "gui.local key sequence must contain 1..10 entries")
+            steps = []
+            clk = obj.get("click")
+            if clk is not None:
+                if isinstance(clk, list) and len(clk) == 2 and type(clk[0]) is int and type(clk[1]) is int:
+                    cx, cy = clk[0], clk[1]
+                elif isinstance(clk, dict) and type(clk.get("x")) is int and type(clk.get("y")) is int:
+                    cx, cy = clk["x"], clk["y"]
+                else:
+                    return _fail("INVALID_INPUT", "gui.local key sequence click needs integer x, y")
+                gx = min(1279, max(0, cx)) if -8 <= cx <= 1288 else cx
+                gy = min(719, max(0, cy)) if -8 <= cy <= 728 else cy
+                steps.append({"type": "click", "x": gx, "y": gy})
+            for sk in seq_keys:
+                kb = _build_gui_action("key", str(sk))
+                if kb is None:
+                    return _fail("INVALID_INPUT", f"invalid key in sequence: {sk!r}")
+                steps.append(kb)
+            seq_bodies = steps
+
     if seq_bodies is None:
         body = _build_gui_action(payload["action"], payload.get("value", ""))
         if body is None:
@@ -755,7 +783,7 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
             return _fail("UNKNOWN_EFFECT" if dispatched_any else "VERIFY_FAILED", msg, dispatched=dispatched_any)
         dispatched_any = True
         if idx_b + 1 < len(seq_bodies):
-            time.sleep(0.35 if (payload["action"] == "click" and len(seq_bodies) > 1) else 0.08)
+            time.sleep(0.35 if (payload["action"] == "click" and len(seq_bodies) > 1) else (0.18 if payload["action"] == "key" else 0.08))
     return {"ok": True, "evidence": f"gui.local {seq_bodies[-1]['type']} ({len(seq_bodies)} steps) HTTP 200"}
 
 
