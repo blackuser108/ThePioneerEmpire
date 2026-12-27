@@ -270,5 +270,23 @@ class PromptsAndCompactionTests(unittest.TestCase):
         self.assertIn("N" * 800, compacted[-2]["content"])
         self._assert_no_orphan_tools(compacted)
 
+
+    def test_compact_preserves_14kb_spa_script_blueprint_and_web_prompt_mentions_pagination_loop(self):
+        prof = TaskProfile.parse("Tra cứu http://shop.local:8080/ và ghi /app/output/answer.json")
+        prompt = build_system_prompt(prof)
+        self.assertIn("nextOffset", prompt)
+        st = RunState(prof)
+        script_14k = "API_PATHS: []\n" + ("x" * 13_600) + "\nTAIL_PRICE_ENDPOINT"
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "assistant", "content": None, "tool_calls": [{"id": "s0", "type": "function", "function": {"name": "ui_observe", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({
+                "success": True, "data": {"state": "script:/assets/app.js", "elements": [], "text": script_14k}
+            })},
+        ] + [{"role": "assistant", "content": f"step {i}"} for i in range(6)]
+        normal = st.compact(msgs)
+        self.assertIn("TAIL_PRICE_ENDPOINT", normal[3]["content"])
+
 if __name__ == "__main__":
     unittest.main()

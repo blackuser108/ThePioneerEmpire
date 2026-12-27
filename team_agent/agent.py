@@ -395,7 +395,15 @@ class TeamAgent(BaseAgent):
                 _allow_gui_citation_retry = bool(_repaired) and not adapter.sources and all(state.repairs.get(t, 0) < 2 for t in _repaired)
                 if not done and not core.blocked and (not _repaired or _allow_gui_citation_retry) and nudges < 8 and (not state.written or bool(missing_mut) or bool(pending_ver)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 4_000:
                     nudges += 1
-                    missing_ver = sorted(pending_ver)
+                    seen_ui_ch = set()
+                    missing_ver = []
+                    for tgt in sorted(pending_ver):
+                        if tgt.startswith('ui:'):
+                            ch = _pt(tgt[3:])[0]
+                            if ch in seen_ui_ch:
+                                continue
+                            seen_ui_ch.add(ch)
+                        missing_ver.append(tgt)
                     valid_ev = sorted(adapter.sources)[:6]
                     ev_hint = (
                         f"Valid evidence paths already read: {valid_ev}."

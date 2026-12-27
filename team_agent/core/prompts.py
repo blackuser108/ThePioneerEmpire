@@ -12,7 +12,7 @@ Scan /app/chia_se/, /app/logs/, /app/backup/, /app/config/ in ONE python call wi
 
 _WEB_HTTP = """Web HTTP/SPA (targets: shop:/path#id, erp:/path#id, mail:/path#id):
 - Inside data_run python, use web_get('http://(shop|erp|mail).local:8080/...') (GET-only, 1 arg; for POST/PUT use ui_act) for text/CSV/XML/JSON/API endpoints and web_download(...) for binary PDF/PNG/JPG -> /tmp/web_att_* for doc_extract.
-- Call ui_observe on <channel>:<href> ONCE (ui_observe on /assets/app.js auto-extracts API_PATHS & MUTATIONS; never slice app.js repeatedly or observe #/... hash routes). Aggregate multi-SKU/paginated GET APIs in one data_run python call.
+- Call ui_observe on <channel>:<href> ONCE (ui_observe on /assets/app.js auto-extracts API_PATHS & MUTATIONS; never slice app.js repeatedly or observe #/... hash routes). For paginated JSON APIs (nextOffset/page), fetch ALL pages and filter/join/compute in ONE data_run python loop (never probe one page or key per turn).
 - For POST API endpoints: ui_act target="<channel>:/" (observed), expected_before=<exact state>, expected_after="screen_changed", value JSON {"path":"/api/...","method":"POST","json":{...}}.
 - For HTML forms: observe once, submit hidden+edited fields in one ui_act action="click" with value JSON {"path":"/form/action","method":"POST","data":{...}}. If response_forms (2-step confirmation) appears, submit it immediately with expected_before=response_state.
 - Multi-page shop/erp/mail: once ONE mutated ui:<channel> target and all /app/output/* pass qa_verify, stop immediately."""

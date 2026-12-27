@@ -195,6 +195,22 @@ class QaAndHybridRegressionTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+
+    async def test_qa_matches_case_insensitive_instruction_excerpt_ge_15_chars(self):
+        class Ctx:
+            instruction = "Với mỗi phiếu của Phòng Kế toán: duyệt hoặc từ chối theo quy chế."
+            async def exec(self, command, timeout_ms):
+                return 0, '{"ok": true}', ""
+
+        req = Request(version="2.1", call_id="q2", timeout_ms=5000, args={
+            "tool": "qa.verify", "artifact": "/app/output/answer.json",
+            "expected": {"ok": True}, "observed": {},
+            "evidence": ["instruction:với mỗi phiếu của phòng kế toán: duyệt hoặc từ chối"],
+            "uncertain": [],
+        })
+        res = check(req, await qa.handle(req, Ctx()))
+        self.assertEqual(res.data["verdict"], "PASS")
+
 class GuiActionSchemaTests(unittest.TestCase):
     def test_build_gui_action_matches_btc_env_api_schema(self):
         from team_agent.ui.driver import DRIVER_SOURCE

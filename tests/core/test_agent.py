@@ -562,6 +562,58 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(gateway2.requests[1]["max_tokens"], 3072)
             self.assertEqual(gateway2.requests[2]["max_tokens"], 8192)
 
+
+    async def test_completion_nudge_deduplicates_multi_page_ui_targets_per_channel(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                response("r1", calls=[call("tc-o1", "ui_observe", {"target": "shop:/p1"})]),
+                response("r2", calls=[call("tc-o2", "ui_observe", {"target": "shop:/p2"})]),
+                response("r3", calls=[call("tc-a1", "ui_act", {
+                    "target": "shop:/p1", "action": "click", "value": "",
+                    "expected_before": "s1", "expected_after": "s1b", "operation_id": "op1",
+                })]),
+                response("r4", calls=[call("tc-a2", "ui_act", {
+                    "target": "shop:/p2", "action": "click", "value": "",
+                    "expected_before": "s2", "expected_after": "s2b", "operation_id": "op2",
+                })]),
+                response("r5", calls=[call("tc-w", "data_write", {
+                    "path": "/app/output/answer.json", "content": {"ok": True},
+                })]),
+                response("r6", calls=[call("tc-qa1", "qa_verify", {
+                    "artifact": "/app/output/answer.json", "expected": {"ok": True},
+                    "observed": {"ok": True}, "evidence": ["instruction:cap nhat"], "uncertain": [],
+                })]),
+                response("r7", content="Done early"),
+                response("r8", calls=[call("tc-qa2", "qa_verify", {
+                    "artifact": "ui:shop:/p1", "expected": {"state": "s1b"},
+                    "observed": {"state": "s1b"}, "evidence": ["instruction:cap nhat"], "uncertain": [],
+                })]),
+                response("r9", content="All done"),
+            ])
+            async def ui_fn(req, ctx):
+                if req.args.tool == "ui.observe":
+                    st = "s1" if req.args.target.endswith("/p1") else "s2"
+                    return Result(version=req.version, call_id=req.call_id, success=True,
+                                  data={"state": st, "elements": []}, evidence=["e"], error=None)
+                st = "s1b" if req.args.target.endswith("/p1") else "s2b"
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verified": True, "state": st, "operation_id": req.args.operation_id},
+                              evidence=["e"], error=None)
+            async def write_fn(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"path": req.args.path, "verified": True}, evidence=["r"], error=None)
+            async def qa_fn(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verdict": "PASS", "issues": []}, evidence=["q"], error=None)
+            agent = self.make_agent(gateway, logs, {"ui": ui_fn, "data": route_data(write_fn, write_fn), "qa": qa_fn})
+            status = await agent.run("Tren http://shop.local/p1 cap nhat gia va ghi /app/output/answer.json", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "PASS")
+            # Nudge message before r8 must list only ONE ui:shop:* target, not both!
+            nudge_msg = next(m["content"] for m in gateway.requests[7]["messages"] if "Unverified targets:" in str(m.get("content", "")))
+            self.assertEqual(nudge_msg.count("ui:shop:"), 1)
+            self.assertIn("ui:shop:/p1", nudge_msg)
+            self.assertNotIn("ui:shop:/p2", nudge_msg)
+
 def route_data(process, write):
     async def handler(req, ctx):
         return await (process if req.args.tool == "data.run" else write)(req, ctx)

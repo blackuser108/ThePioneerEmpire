@@ -43,11 +43,12 @@ def _instruction_matches(excerpt, instr):
         return True
     norm_in = " ".join(re.sub(r"[*`]+", "", instr).split())
     norm_ex = " ".join(re.sub(r"[*`]+", "", excerpt).split())
-    if norm_ex and norm_ex in norm_in:
+    if norm_ex and (norm_ex in norm_in or (len(norm_ex) >= 15 and norm_ex.casefold() in norm_in.casefold())):
         return True
+    norm_in_cf = norm_in.casefold()
     for clause in re.split(r"[;\n]+", norm_ex):
         part = clause.strip()
-        if len(part) >= 20 and part in norm_in:
+        if len(part) >= 20 and (part in norm_in or part.casefold() in norm_in_cf):
             return True
     return False
 

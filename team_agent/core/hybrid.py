@@ -239,7 +239,7 @@ class RunState:
         tight = force or raw_est >= 16_000
         recent_cutoff = max(2, len(trimmed) - (4 if force else (8 if tight else 10)))
         html_cutoff = max(2, len(trimmed) - (2 if force else 4))
-        script_cap = 4_000 if force else 12_000
+        script_cap = 4_000 if force else 16_000
         pdf_cap = 4_000 if force else 10_000
         data_run_cap = 1_500 if (force or tight) else 10_000
         older_cap = 1_500
