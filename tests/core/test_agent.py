@@ -620,5 +620,60 @@ def route_data(process, write):
     return handler
 
 
+    async def test_citation_only_qa_blocked_still_nudges_with_concrete_evidence(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                response("r1", calls=[call("tc-o1", "ui_observe", {"target": "shop:/"})]),
+                response("r2", calls=[call("tc-a1", "ui_act", {
+                    "target": "shop:/", "action": "type", "value": '{"path":"/api/v1/x","method":"POST","json":{}}',
+                    "expected_before": "s0", "expected_after": "screen_changed", "operation_id": "op1",
+                })]),
+                response("r3", calls=[call("tc-w", "data_write", {
+                    "path": "/app/output/answer.json", "content": {"ok": True},
+                })]),
+                # First qa_verify on ui:shop:/ fails ONLY on citation format
+                response("r4", calls=[call("tc-qa-ui-bad", "qa_verify", {
+                    "artifact": "ui:shop:/", "mode": "subset", "expected": {"state": "s0"},
+                    "observed": {}, "evidence": ["/app/output/answer.json"], "uncertain": [],
+                })]),
+                # Answer passes qa_verify, then model tries to stop without re-verifying ui:shop:/
+                response("r5", calls=[call("tc-qa-ans", "qa_verify", {
+                    "artifact": "/app/output/answer.json", "expected": {"ok": True},
+                    "observed": {"ok": True}, "evidence": ["instruction:Cap nhat gia ban tren shop"], "uncertain": [],
+                })]),
+                response("r6", content="Done early"),
+                # Nudge must fire and provide concrete instruction:... evidence, leading to PASS!
+                response("r7", calls=[call("tc-qa-ui-ok", "qa_verify", {
+                    "artifact": "ui:shop:/", "mode": "subset", "expected": {"state": "s0"},
+                    "observed": {"state": "s0"}, "evidence": ["instruction:Cap nhat gia ban tren shop"], "uncertain": [],
+                })]),
+                response("r8", content="All verified"),
+            ])
+            async def ui_fn(req, ctx):
+                if req.args.tool == "ui.observe":
+                    return Result(version=req.version, call_id=req.call_id, success=True,
+                                  data={"state": "s0", "elements": []}, evidence=["e"], error=None)
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verified": True, "state": "screen_changed", "operation_id": req.args.operation_id},
+                              evidence=["e"], error=None)
+            async def write_fn(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"path": req.args.path, "verified": True}, evidence=["w"], error=None)
+            async def qa_fn(req, ctx):
+                if req.args.evidence == ["/app/output/answer.json"]:
+                    return Result(version=req.version, call_id=req.call_id, success=True,
+                                  data={"verdict": "BLOCKED", "issues": ["uncertain: expected has no independent source"]},
+                                  evidence=req.args.evidence, error=None)
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verdict": "PASS", "issues": []}, evidence=req.args.evidence, error=None)
+            agent = self.make_agent(gateway, logs, {"ui": ui_fn, "data": route_data(write_fn, write_fn), "qa": qa_fn})
+            status = await agent.run(
+                "Cap nhat gia ban tren http://shop.local:8080/ va ghi /app/output/answer.json",
+                FakeEnvironment(), SimpleNamespace(),
+            )
+            self.assertEqual(status, "PASS")
+            nudge_msgs = [m["content"] for m in gateway.requests[6]["messages"] if m.get("role") == "user"]
+            self.assertTrue(any("instruction:Cap nhat gia ban" in str(c) for c in nudge_msgs))
+
 if __name__ == "__main__":
     unittest.main()

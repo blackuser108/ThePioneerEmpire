@@ -36,6 +36,16 @@ def _valid_known_sources(ctx):
     )[:4]
 
 
+def sample_instruction_evidence(ctx):
+    instr = getattr(ctx, "instruction", "") or ""
+    for line in instr.splitlines():
+        clean = " ".join(re.sub(r"[*`]+", "", line).split()).strip()
+        if len(clean) >= 20:
+            return "instruction:" + clean[:80]
+    clean = " ".join(re.sub(r"[*`]+", "", instr).split()).strip()
+    return ("instruction:" + clean[:80]) if len(clean) >= 15 else ""
+
+
 def _instruction_matches(excerpt, instr):
     if not excerpt:
         return False
@@ -57,8 +67,14 @@ async def _blocked_uncertain(a, ctx):
     """Uncertain entries that must keep this verify from passing. Empty means go."""
     kinds = [_source_kind(e, a.artifact) for e in a.evidence]
     known = _valid_known_sources(ctx)
+    sample = sample_instruction_evidence(ctx)
     if not any(kinds):
-        hint = f" (use evidence={known!r} or ['instruction:<exact substring from prompt>'])" if known else " (use evidence=['instruction:<exact literal substring from prompt>'])"
+        if known:
+            hint = f" (use evidence={known!r})"
+        elif sample:
+            hint = f" (use evidence=[{sample!r}])"
+        else:
+            hint = " (use evidence=['instruction:<exact literal substring from prompt>'])"
         return ["expected has no independent source" + hint]
     out = []
     instr_ok = False
@@ -88,7 +104,8 @@ async def _blocked_uncertain(a, ctx):
         if code != 0:
             out.append(f"expected source missing: {text}")
     if instr_bad and not instr_ok:
-        out.extend(["unverified instruction excerpt" + (f" (or use evidence={known!r})" if known else "")] * instr_bad)
+        alt = f" (use evidence={known!r})" if known else (f" (use evidence=[{sample!r}])" if sample else "")
+        out.extend(["unverified instruction excerpt" + alt] * instr_bad)
     return out
 
 

@@ -96,6 +96,7 @@ class RunState:
     actions: set = field(default_factory=set)
     copied: set = field(default_factory=set)
     repairs: dict = field(default_factory=dict)
+    citation_retries: dict = field(default_factory=dict)
     ids: set = field(default_factory=set)
     failures: int = 0
 
@@ -138,9 +139,29 @@ class RunState:
             if result.success and result.data.get("verdict") == "PASS" and args.get("mode","exact") != "schema":
                 self.verified.add(target)
                 self.repairs.pop(target, None)
+                self.citation_retries.pop(target, None)
             else:
                 self.verified.discard(target)
-                self.repairs[target] = self.repairs.get(target, 0) + 1
+                issues = result.data.get("issues") if (result.success and isinstance(result.data, dict)) else []
+                citation_only = (
+                    result.success
+                    and result.data.get("verdict") == "BLOCKED"
+                    and bool(issues)
+                    and all(
+                        any(tok in str(iss) for tok in (
+                            "expected has no independent source",
+                            "not an independent input",
+                        ))
+                        for iss in issues
+                    )
+                )
+                if citation_only:
+                    cnt = self.citation_retries.get(target, 0) + 1
+                    self.citation_retries[target] = cnt
+                    if cnt >= 3:
+                        self.repairs[target] = self.repairs.get(target, 0) + 1
+                else:
+                    self.repairs[target] = self.repairs.get(target, 0) + 1
         self.failures = 0 if result.success else self.failures + 1
 
     def unverified(self):

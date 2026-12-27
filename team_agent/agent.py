@@ -404,11 +404,13 @@ class TeamAgent(BaseAgent):
                                 continue
                             seen_ui_ch.add(ch)
                         missing_ver.append(tgt)
-                    valid_ev = sorted(adapter.sources)[:6]
+                    from .qa import sample_instruction_evidence as _sample_ev
+                    valid_ev = sorted(s for s in adapter.sources if s.startswith(("/app/", "/tmp/web_att_")) and not s.startswith("/app/output/") and "/." not in s)[:6]
+                    sample_ev = _sample_ev(adapter)
                     ev_hint = (
-                        f"Valid evidence paths already read: {valid_ev}."
+                        f"Use evidence={valid_ev!r} in qa_verify."
                         if valid_ev
-                        else "No /app file sources read yet; copy an exact literal substring (>=20 chars) from the task prompt as 'instruction:<excerpt>'."
+                        else (f"Use evidence=[{sample_ev!r}] (literal substring from prompt) in qa_verify." if sample_ev else "Copy an exact literal substring (>=20 chars) from the task prompt as 'instruction:<excerpt>'.")
                     )
                     messages.append({
                         "role": "user",

@@ -228,5 +228,27 @@ class GuiActionSchemaTests(unittest.TestCase):
         self.assertEqual(build("wait", "2"), {"type": "wait", "seconds": 2.0})
 
 
+    def test_qa_verify_missing_source_hint_gives_concrete_instruction_excerpt_when_no_files(self):
+        from team_agent.contracts import Request, Verify
+        from team_agent.qa import handle as qa_handle
+        class FakeCtx:
+            sources = set()
+            instruction = "Bạn là kế toán trưởng.\nHãy xử lý tất cả phiếu chi của Phòng Kỹ thuật đang chờ duyệt."
+            async def exec(self, cmd, timeout_ms):
+                return 0, '{"ok": true}', ''
+        req = Request(
+            version="2.1", call_id="c1", timeout_ms=5000,
+            args=Verify(
+                tool="qa.verify", artifact="/app/output/answer.json",
+                expected={"ok": True}, observed={"ok": True},
+                evidence=["/app/output/answer.json"], uncertain=[],
+            ),
+        )
+        import asyncio
+        res = asyncio.run(qa_handle(req, FakeCtx()))
+        self.assertEqual(res.data["verdict"], "BLOCKED")
+        joined = " ".join(res.data["issues"])
+        self.assertIn("instruction:Bạn là kế toán trưởng.", joined)
+
 if __name__ == "__main__":
     unittest.main()
