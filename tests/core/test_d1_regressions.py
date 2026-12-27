@@ -250,5 +250,29 @@ class GuiActionSchemaTests(unittest.TestCase):
         joined = " ".join(res.data["issues"])
         self.assertIn("instruction:Bạn là kế toán trưởng.", joined)
 
+    def test_qa_verify_ui_mismatch_returns_exact_observed_state_hint(self):
+        import asyncio
+        from team_agent.contracts import Request, Verify
+        from team_agent.qa import handle as qa_handle
+        class FakeCtx:
+            sources = set()
+            instruction = "Bạn là kế toán trưởng của Công ty Cổ phần Vật tư Đông Đô."
+            async def readback(self, target, timeout_ms):
+                return {"state": "gui.local|screen:abc123", "elements": []}
+        req = Request(
+            version="2.1", call_id="c2", timeout_ms=5000,
+            args=Verify(
+                tool="qa.verify", artifact="ui:gui.local:desktop",
+                expected={"PC-4526": "TC"}, observed={},
+                evidence=["instruction:Bạn là kế toán trưởng của Công ty Cổ phần Vật tư Đông Đô."],
+                uncertain=[], mode="subset",
+            ),
+        )
+        res = asyncio.run(qa_handle(req, FakeCtx()))
+        self.assertNotEqual(res.data["verdict"], "PASS")
+        joined = " ".join(res.data["issues"])
+        self.assertIn("gui.local|screen:abc123", joined)
+        self.assertIn("mode='subset'", joined)
+
 if __name__ == "__main__":
     unittest.main()

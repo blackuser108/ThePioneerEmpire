@@ -126,6 +126,8 @@ async def handle(req, ctx):
         verdict, issues = compare(a)
     except ValueError:
         verdict, issues = "BLOCKED", ["unreadable readback"]
+    if verdict != "PASS" and a.artifact.startswith("ui:") and isinstance(a.observed, dict) and isinstance(a.observed.get("state"), str):
+        issues = [*issues, f"hint: for ui: targets pass mode='subset', expected={{'state': {a.observed['state']!r}}}, observed={{}}"]
     return _result(req, a, verdict, issues)
 
 
