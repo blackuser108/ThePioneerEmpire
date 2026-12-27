@@ -290,5 +290,33 @@ class PromptsAndCompactionTests(unittest.TestCase):
         normal = st.compact(msgs)
         self.assertIn("TAIL_PRICE_ENDPOINT", normal[3]["content"])
 
+    def test_qa_verify_xlsx_mismatch_sheets_returns_subset_and_first_row_diff_hint(self):
+        import asyncio
+        from team_agent.contracts import Request, Verify
+        from team_agent.qa import handle as qa_handle
+        class FakeCtx:
+            sources = {"/app/files/data.xlsx"}
+            copies = {}
+            async def exec(self, cmd, timeout_ms):
+                if cmd.startswith("test -f"):
+                    return 0, "", ""
+                return 0, json.dumps({"sheets": {"S1": [["A"], [1]], "S2": [["B"], [2]]}}), ""
+        req1 = Request(version="2.1", call_id="x1", timeout_ms=5000, args=Verify(
+            tool="qa.verify", artifact="/app/output/data.xlsx",
+            expected={"sheets": {"S1": [["A"], [1]]}}, observed={},
+            evidence=["/app/files/data.xlsx"], uncertain=[], mode="exact",
+        ))
+        r1 = asyncio.run(qa_handle(req1, FakeCtx()))
+        self.assertEqual(r1.data["verdict"], "REPAIR")
+        self.assertIn("mode='subset'", " ".join(r1.data["issues"]))
+
+        req2 = Request(version="2.1", call_id="x2", timeout_ms=5000, args=Verify(
+            tool="qa.verify", artifact="/app/output/data.xlsx",
+            expected={"sheets": {"S1": [["A"], [1]]}}, observed={},
+            evidence=["/app/files/data.xlsx"], uncertain=[], mode="subset",
+        ))
+        r2 = asyncio.run(qa_handle(req2, FakeCtx()))
+        self.assertEqual(r2.data["verdict"], "PASS")
+
 if __name__ == "__main__":
     unittest.main()

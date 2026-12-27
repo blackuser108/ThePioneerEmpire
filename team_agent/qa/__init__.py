@@ -128,6 +128,25 @@ async def handle(req, ctx):
         verdict, issues = "BLOCKED", ["unreadable readback"]
     if verdict != "PASS" and a.artifact.startswith("ui:") and isinstance(a.observed, dict) and isinstance(a.observed.get("state"), str):
         issues = [*issues, f"hint: for ui: targets pass mode='subset', expected={{'state': {a.observed['state']!r}}}, observed={{}}"]
+    if (verdict == "REPAIR" and a.artifact.lower().endswith(".xlsx") and "mismatch: sheets" in issues
+            and isinstance(a.expected, dict) and isinstance(a.observed, dict)
+            and isinstance(a.expected.get("sheets"), dict) and isinstance(a.observed.get("sheets"), dict)):
+        exp_s, obs_s = a.expected["sheets"], a.observed["sheets"]
+        if set(exp_s) != set(obs_s) and a.mode != "subset":
+            issues = [*issues, f"hint: workbook has sheets {sorted(obs_s)}; pass mode='subset' to verify only modified sheets, or include all sheets"]
+        else:
+            for sn, erows in exp_s.items():
+                orows = obs_s.get(sn)
+                if erows != orows:
+                    if not isinstance(erows, list) or not isinstance(orows, list):
+                        issues = [*issues, f"hint: sheet {sn!r} must be a list of rows"]
+                    else:
+                        diff_idx = next((idx for idx, (er, orow) in enumerate(zip(erows, orows)) if er != orow), None)
+                        if diff_idx is not None:
+                            issues = [*issues, f"hint: sheet {sn!r} row {diff_idx} expected={erows[diff_idx]!r} vs observed={orows[diff_idx]!r}"]
+                        else:
+                            issues = [*issues, f"hint: sheet {sn!r} row count expected={len(erows)} vs observed={len(orows)}"]
+                    break
     return _result(req, a, verdict, issues)
 
 
