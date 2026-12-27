@@ -284,6 +284,12 @@ async def handle(req: Request, ctx: Context) -> Result:
             path = unquote(urlsplit(urljoin(record_id, str(spec.get("path") or record_id))).path)
         except ValueError:
             return _fail(req.call_id, "INVALID_INPUT", "Expected a valid web action object.")
+        if isinstance(spec, dict) and isinstance(spec.get("requests"), list):
+            for it in spec["requests"]:
+                if isinstance(it, dict):
+                    ip = unquote(urlsplit(urljoin(record_id, str(it.get("path") or ""))).path)
+                    if ip.rstrip("/") == "/mail/send":
+                        return _fail(req.call_id, "INVALID_INPUT", "Batch requests cannot target /mail/send.")
         if channel == "mail" and path.rstrip("/") == "/mail/send":
             fields = spec.get("data")
             if (a.action != "click" or str(spec.get("method", "POST")).upper() != "POST"

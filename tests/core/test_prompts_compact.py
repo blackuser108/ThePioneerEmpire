@@ -275,6 +275,7 @@ class PromptsAndCompactionTests(unittest.TestCase):
         prof = TaskProfile.parse("Tra cứu http://shop.local:8080/ và ghi /app/output/answer.json")
         prompt = build_system_prompt(prof)
         self.assertIn("nextOffset", prompt)
+        self.assertIn('"requests":[', prompt)
         st = RunState(prof)
         script_14k = "API_PATHS: []\n" + ("x" * 13_600) + "\nTAIL_PRICE_ENDPOINT"
         msgs = [

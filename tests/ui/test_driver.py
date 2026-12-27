@@ -93,6 +93,7 @@ class _MockServer:
         self.web_posts = []
         self.fail_gui_500 = False
         self.fail_erp_502 = False
+        self.fail_api_path = None
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -115,6 +116,8 @@ class _MockServer:
 
                 if self.headers.get("Cookie") != outer.session_cookie:
                     return self._send(401, "unauthorized", "text/plain")
+                if self.path == "/":
+                    return self._send(200, "<html><title>Shop SPA</title><script src=\"/assets/app.js\"></script></html>", "text/html")
                 if self.path.startswith("/order/101"):
                     html = f'<html><title>Shop</title><div data-state="{outer.shop_state}"><button id="cancel">Cancel</button></div></html>'
                     return self._send(200, html, "text/html")
@@ -158,6 +161,10 @@ class _MockServer:
                         return self._send(502, '{"error":"bad gateway"}')
                     outer.erp_state = "approved"
                     return self._send(200, '{"ok":true}')
+                if self.path.startswith("/api/v1/items/"):
+                    if outer.fail_api_path and self.path == outer.fail_api_path:
+                        return self._send(400, '{"error":"invalid item"}')
+                    return self._send(200, json.dumps({"ok": True, "path": self.path}))
                 return self._send(404, '{"error":"not found"}')
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -397,6 +404,70 @@ class DriverTransportTests(unittest.IsolatedAsyncioTestCase):
                 ctx.cleanup()
                 srv.close()
 
+
+    async def test_web_batch_api_requests_atomic_validation_and_partial_failure(self):
+        srv = _MockServer()
+        with tempfile.TemporaryDirectory() as td:
+            sess = Path(td) / ".session"
+            sess.write_text(srv.session_cookie, encoding="utf-8")
+            base_map = json.dumps({"shop": f"http://127.0.0.1:{srv.port}"})
+            ctx = SubprocessDriverContext(
+                env_overrides={"TEAM_SESSION_FILE": str(sess), "TEAM_WEB_BASE_URLS": base_map, "PATH": ""},
+                allowed_channels={"shop"},
+                allowed_hosts={"127.0.0.1"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="shop:/")
+                self.assertTrue(obs.success)
+                st = obs.data["state"]
+
+                # Upfront validation: one non-/api/ path in batch rejects BEFORE dispatching ANY item.
+                bad = await core.call(
+                    tool="ui.act", target="shop:/", action="type",
+                    value=json.dumps({"requests": [
+                        {"path": "/api/v1/items/1", "method": "POST", "json": {"price": 100}},
+                        {"path": "/order/101", "method": "POST", "json": {"x": 1}},
+                    ]}),
+                    expected_before=st, expected_after="screen_changed", operation_id="batch-bad-1",
+                )
+                self.assertFalse(bad.success)
+                self.assertEqual(bad.error.code, "INVALID_INPUT")
+                self.assertEqual(len(srv.web_posts), 0)
+
+                # Valid 3-item API batch completes in ONE ui.act call.
+                ok = await core.call(
+                    tool="ui.act", target="shop:/", action="type",
+                    value=json.dumps({"requests": [
+                        {"path": "/api/v1/items/1", "method": "POST", "json": {"price": 100}},
+                        {"path": "/api/v1/items/2", "method": "POST", "json": {"price": 200}},
+                        {"path": "/api/v1/items/3", "method": "POST", "json": {"price": 300}},
+                    ]}),
+                    expected_before=st, expected_after="screen_changed", operation_id="batch-ok-1",
+                )
+                self.assertTrue(ok.success, ok.error)
+                self.assertEqual([p for p, _ in srv.web_posts], ["/api/v1/items/1", "/api/v1/items/2", "/api/v1/items/3"])
+                resp = json.loads(ok.data["api_response"])
+                self.assertEqual(resp["completed"], 3)
+
+                # Partial failure on item index 1 returns UNKNOWN_EFFECT (dispatched=True) and stops immediately.
+                srv.web_posts.clear()
+                srv.fail_api_path = "/api/v1/items/2"
+                partial = await core.call(
+                    tool="ui.act", target="shop:/", action="type",
+                    value=json.dumps({"requests": [
+                        {"path": "/api/v1/items/1", "method": "POST", "json": {"price": 111}},
+                        {"path": "/api/v1/items/2", "method": "POST", "json": {"price": 222}},
+                        {"path": "/api/v1/items/3", "method": "POST", "json": {"price": 333}},
+                    ]}),
+                    expected_before=st, expected_after="screen_changed", operation_id="batch-part-1",
+                )
+                self.assertFalse(partial.success)
+                self.assertEqual(partial.error.code, "UNKNOWN_EFFECT")
+                self.assertEqual([p for p, _ in srv.web_posts], ["/api/v1/items/1", "/api/v1/items/2"])
+            finally:
+                ctx.cleanup()
+                srv.close()
 
 if __name__ == "__main__":
     unittest.main()

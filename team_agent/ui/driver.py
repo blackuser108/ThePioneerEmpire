@@ -474,6 +474,65 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             spec = json.loads(val)
         except ValueError:
             return _fail("INVALID_INPUT", "invalid web act JSON value")
+        if isinstance(spec, dict) and isinstance(spec.get("requests"), list):
+            reqs = spec["requests"]
+            if not reqs or len(reqs) > 60:
+                return _fail("INVALID_INPUT", "web batch requests must contain 1..60 entries")
+            base_netloc = urllib.parse.urlsplit(url).netloc
+            prepared = []
+            for idx_r, item in enumerate(reqs):
+                if not isinstance(item, dict):
+                    return _fail("INVALID_INPUT", f"web batch item {idx_r} must be an object")
+                m = str(item.get("method", "POST")).upper()
+                if m not in ("POST", "PUT", "PATCH"):
+                    return _fail("INVALID_INPUT", f"disallowed web batch method {m} at item {idx_r}")
+                rp = str(item.get("path") or "").strip()
+                if not rp or any(part.startswith(".") for part in urllib.parse.unquote(urllib.parse.urlsplit(rp).path).split("/")):
+                    return _fail("INVALID_INPUT", f"disallowed web batch path at item {idx_r}")
+                item_url = rp if rp.startswith(("http://", "https://")) else urllib.parse.urljoin(url, rp)
+                item_parts = urllib.parse.urlsplit(item_url)
+                if (item_parts.netloc != base_netloc
+                        or not item_parts.path.startswith("/api/")
+                        or item_parts.path.rstrip("/") == "/mail/send"
+                        or not _is_allowed_url(item_url, payload)):
+                    return _fail("INVALID_INPUT", f"web batch item {idx_r} must target same-host /api/ endpoint")
+                ihdr = dict(headers)
+                ibody = None
+                if "json" in item:
+                    ibody = json.dumps(item["json"]).encode("utf-8")
+                    ihdr["Content-Type"] = "application/json"
+                elif "data" in item:
+                    ibody = urllib.parse.urlencode(item["data"]).encode("utf-8")
+                    ihdr["Content-Type"] = "application/x-www-form-urlencoded"
+                else:
+                    extra_i = {k: v for k, v in item.items() if k not in ("path", "method")}
+                    if extra_i:
+                        ibody = json.dumps(extra_i).encode("utf-8")
+                        ihdr["Content-Type"] = "application/json"
+                prepared.append((m, item_url, ihdr, ibody, item_parts.path))
+            results = []
+            for idx_r, (m, item_url, ihdr, ibody, rel_path) in enumerate(prepared):
+                try:
+                    st_i, _, rb_i = _http_req(item_url, method=m, headers=ihdr, body=ibody, timeout=timeout)
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    return _fail("UNKNOWN_EFFECT", f"web batch transport error at item {idx_r} ({idx_r}/{len(prepared)} applied): {type(exc).__name__}", dispatched=True)
+                if 300 <= st_i < 400 or st_i >= 500:
+                    return _fail("UNKNOWN_EFFECT", f"web batch HTTP {st_i} at item {idx_r} ({idx_r}/{len(prepared)} applied)", dispatched=True)
+                if st_i in (409, 412):
+                    if idx_r == 0:
+                        return _fail("STATE_CHANGED", f"web batch conflict HTTP {st_i} at item 0", dispatched=False)
+                    return _fail("UNKNOWN_EFFECT", f"web batch conflict HTTP {st_i} at item {idx_r} ({idx_r}/{len(prepared)} applied)", dispatched=True)
+                if st_i >= 400:
+                    detail_i = " ".join(re.sub(r"<[^>]+>", " ", rb_i.decode("utf-8", errors="replace")).split())[:200]
+                    if idx_r == 0:
+                        return _fail("VERIFY_FAILED", f"web batch rejected HTTP {st_i} at item 0: {detail_i}", dispatched=False)
+                    return _fail("UNKNOWN_EFFECT", f"web batch rejected HTTP {st_i} at item {idx_r} ({idx_r}/{len(prepared)} applied): {detail_i}", dispatched=True)
+                results.append({"i": idx_r, "path": rel_path, "status": st_i, "body": rb_i.decode("utf-8", errors="replace")[:100]})
+            return {
+                "ok": True,
+                "evidence": f"web batch {len(results)} API requests OK",
+                "api_response": json.dumps({"completed": len(results), "results": results}, ensure_ascii=False)[:1900],
+            }
         method = str(spec.get("method", "POST")).upper()
         if method not in ("POST", "PUT", "PATCH"):
             return _fail("INVALID_INPUT", f"disallowed web act method {method}; for GET forms/links use ui_observe with query params instead of ui_act")
