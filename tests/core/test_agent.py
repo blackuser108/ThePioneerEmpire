@@ -8,8 +8,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import ANY, patch
 
-from team_agent.agent import TeamAgent, run_task
-from team_agent.contracts import Result
+from team_agent.agent import TeamAgent, _tool_arguments, run_task
+from team_agent.contracts import Failure, Result
 from team_agent.core import Core
 from team_agent.core.budget import QuotaExceeded, TokenBudget
 
@@ -332,6 +332,163 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             status2 = await agent2.run("Test.", FakeEnvironment(), SimpleNamespace())
             self.assertEqual(status2, "BLOCKED")
             self.assertEqual(len(gateway2.requests), 1)
+
+    async def test_single_qa_citation_block_nudges_once_instead_of_stopping(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                response("r1", calls=[call("tc-write", "data_write", {
+                    "path": "/app/output/answer.json", "content": {"ok": True},
+                })]),
+                response("r2", calls=[call("tc-qa1", "qa_verify", {
+                    "artifact": "/app/output/answer.json",
+                    "expected": {"ok": True}, "observed": {"ok": True},
+                    "evidence": ["instruction:paraphrased bad excerpt"], "uncertain": [],
+                })]),
+                response("r3", content="Done summary"),
+                response("r4", calls=[call("tc-qa2", "qa_verify", {
+                    "artifact": "/app/output/answer.json",
+                    "expected": {"ok": True}, "observed": {"ok": True},
+                    "evidence": ["instruction:Write exact answer.json"], "uncertain": [],
+                })]),
+                response("r5", content="Completed cleanly"),
+            ])
+            verdicts = iter(["BLOCKED", "PASS"])
+
+            async def write(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"path": req.args.path, "verified": True},
+                              evidence=["readback"], error=None)
+
+            async def qa(req, ctx):
+                v = next(verdicts)
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verdict": v, "issues": [] if v == "PASS" else ["uncertain: unverified instruction excerpt"]},
+                              evidence=["check"], error=None)
+
+            agent = self.make_agent(gateway, logs, {"data": route_data(write, write), "qa": qa})
+            status = await agent.run("Write exact answer.json to /app/output/answer.json", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "PASS")
+            self.assertEqual(len(gateway.requests), 5)
+            self.assertTrue(any("literal substring" in str(m.get("content", "")) for m in gateway.requests[3]["messages"]))
+
+    def test_qa_verify_strips_common_type_prefixes_before_app_path(self):
+        for pfx in ("file:", "json:", "csv:", "txt:", "xlsx:", "JSON:"):
+            args = _tool_arguments("qa.verify", json.dumps({
+                "artifact": f"{pfx}/app/output/answer.json",
+                "expected": {"ok": True},
+            }))
+            self.assertEqual(args["artifact"], "/app/output/answer.json")
+        # Non-/app prefix stays untouched so guard can reject it.
+        ui_args = _tool_arguments("qa.verify", json.dumps({
+            "artifact": "ui:shop:/admin/don-mua/DMH-1",
+            "expected": {"state": "x"},
+        }))
+        self.assertEqual(ui_args["artifact"], "ui:shop:/admin/don-mua/DMH-1")
+
+    async def test_non_mutating_ui_act_failure_preserves_last_verdict_pass(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                response("r1", calls=[call("tc-obs", "ui_observe", {"target": "shop:/admin"})]),
+                response("r2", calls=[call("tc-act1", "ui_act", {
+                    "target": "shop:/admin", "action": "click", "value": "",
+                    "expected_before": "before", "expected_after": "after",
+                    "operation_id": "op1",
+                })]),
+                response("r3", calls=[call("tc-write", "data_write", {
+                    "path": "/app/output/answer.json", "content": {"ok": True},
+                })]),
+                response("r4", calls=[call("tc-qaui", "qa_verify", {
+                    "artifact": "ui:shop:/admin", "expected": {"state": "after"},
+                    "observed": {"state": "after"}, "evidence": ["instruction:Write exact answer.json"], "uncertain": [],
+                })]),
+                response("r5", calls=[call("tc-qa", "qa_verify", {
+                    "artifact": "/app/output/answer.json", "expected": {"ok": True},
+                    "observed": {"ok": True}, "evidence": ["instruction:Write exact answer.json"], "uncertain": [],
+                })]),
+                response("r6", calls=[call("tc-act2", "ui_act", {
+                    "target": "shop:/admin", "action": "click", "value": "",
+                    "expected_before": "stale", "expected_after": "after2",
+                    "operation_id": "op2",
+                })]),
+                response("r7", content="All done"),
+            ])
+            acts = iter([
+                Result(version="2.1", call_id="c2", success=True, data={"verified": True, "state": "after", "operation_id": "op1"}, evidence=["e"], error=None),
+                Result(version="2.1", call_id="c6", success=False, data={}, evidence=[],
+                       error=Failure(code="STATE_CHANGED", message="stale", retryable=False)),
+            ])
+
+            async def ui(req, ctx):
+                if req.args.tool == "ui.observe":
+                    return Result(version=req.version, call_id=req.call_id, success=True,
+                                  data={"state": "before", "elements": []}, evidence=["e"], error=None)
+                r = next(acts)
+                return r.model_copy(update={"call_id": req.call_id})
+
+            async def write(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"path": req.args.path, "verified": True}, evidence=["readback"], error=None)
+
+            async def qa(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verdict": "PASS", "issues": []}, evidence=["check"], error=None)
+
+            agent = self.make_agent(gateway, logs, {"ui": ui, "data": route_data(write, write), "qa": qa})
+            status = await agent.run("Trên http://shop.local/admin, cập nhật đơn và ghi /app/output/answer.json", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "PASS")
+            tr = json.loads((Path(logs) / "trajectory.json").read_text("utf-8"))
+            err_codes = [(e["result"].get("error") or {}).get("code") for e in tr["events"] if e["type"] == "tool" and not e["result"]["success"]]
+            self.assertEqual(err_codes, ["STATE_CHANGED"])
+
+    async def test_unknown_effect_ui_act_clears_last_verdict(self):
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                response("r1", calls=[call("tc-obs", "ui_observe", {"target": "shop:/admin"})]),
+                response("r2", calls=[call("tc-write", "data_write", {
+                    "path": "/app/output/answer.json", "content": {"ok": True},
+                })]),
+                response("r3", calls=[call("tc-qa", "qa_verify", {
+                    "artifact": "/app/output/answer.json", "expected": {"ok": True},
+                    "observed": {"ok": True}, "evidence": ["instruction:Write exact answer.json"], "uncertain": [],
+                })]),
+                response("r4", calls=[call("tc-act", "ui_act", {
+                    "target": "shop:/admin", "action": "click", "value": "",
+                    "expected_before": "before", "expected_after": "after",
+                    "operation_id": "op-unk",
+                })]),
+                response("r5", content="Claim done"),
+            ])
+
+            async def ui(req, ctx):
+                if req.args.tool == "ui.observe":
+                    return Result(version=req.version, call_id=req.call_id, success=True,
+                                  data={"state": "before", "elements": []}, evidence=["e"], error=None)
+                return Result(version=req.version, call_id=req.call_id, success=False, data={}, evidence=[],
+                              error=Failure(code="UNKNOWN_EFFECT", message="timeout", retryable=False))
+
+            async def write(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"path": req.args.path, "verified": True}, evidence=["readback"], error=None)
+
+            async def qa(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verdict": "PASS", "issues": []}, evidence=["check"], error=None)
+
+            agent = self.make_agent(gateway, logs, {"ui": ui, "data": route_data(write, write), "qa": qa})
+            status = await agent.run("Trên http://shop.local/admin, cập nhật đơn và ghi /app/output/answer.json", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "BLOCKED")
+            tr = json.loads((Path(logs) / "trajectory.json").read_text("utf-8"))
+            err_codes = [(e["result"].get("error") or {}).get("code") for e in tr["events"] if e["type"] == "tool" and not e["result"]["success"]]
+            self.assertEqual(err_codes, ["UNKNOWN_EFFECT"])
+
+    def test_ui_act_infers_gui_local_target_from_expected_before(self):
+        args = _tool_arguments("ui.act", json.dumps({
+            "action": "click", "value": "100,200",
+            "expected_before": "gui.local|screen:abc123", "expected_after": "gui.local|screen:abc123",
+            "operation_id": "op1",
+        }))
+        self.assertEqual(args["target"], "gui.local:desktop")
+        self.assertEqual(args["expected_after"], "screen_changed")
 
 
 def route_data(process, write):

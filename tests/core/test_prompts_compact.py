@@ -128,6 +128,40 @@ class PromptsAndCompactionTests(unittest.TestCase):
         data = json.loads(compacted[3]["content"])["data"]
         self.assertLessEqual(len(data["elements"]), 6)
 
+    def test_hard_trim_pins_early_doc_and_script_digests(self):
+        prof = TaskProfile.parse("Xử lý tại http://shop.local:8080/ và ghi /app/output/answer.json")
+        st = RunState(prof)
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "d0", "type": "function", "function": {"name": "doc_extract", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "d0", "content": json.dumps({
+                "success": True, "data": {"values": {"text": "RULE_MARKER_991 " + ("r" * 2000)}, "uncertain": []}
+            })},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "s0", "type": "function", "function": {"name": "ui_observe", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "s0", "content": json.dumps({
+                "success": True, "data": {"state": "script:/assets/app.js", "elements": [], "text": "POST /api/v1/prices " + ("a" * 2000)}
+            })},
+        ]
+        # Force hard-trim by adding 40 heavy turns
+        for i in range(40):
+            tid = f"h{i}"
+            msgs.append({"role": "assistant", "content": None, "tool_calls": [
+                {"id": tid, "type": "function", "function": {"name": "data_run", "arguments": "{}"}}
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": tid, "content": json.dumps({
+                "success": True, "data": {"result": {"blob": "Z" * 8000}}
+            })})
+        trimmed = st.compact(msgs, force=True)
+        note_text = trimmed[2]["content"]
+        self.assertIn("RULE_MARKER_991", note_text)
+        self.assertIn("POST /api/v1/prices", note_text)
+        self._assert_no_orphan_tools(trimmed)
+
     def _assert_no_orphan_tools(self, msgs):
         seen_ids = set()
         for m in msgs:

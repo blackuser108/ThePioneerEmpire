@@ -131,6 +131,8 @@ def _tool_arguments(tool, raw):
                 params.setdefault(k, val_k)
         if "inputs" not in args:
             args["inputs"] = []
+        if not args.get("engine") and "code" in params:
+            args["engine"] = "python"
         if not args.get("task"):
             args["task"] = str(params.get("operation", "run"))
     path, content = args.get("path"), args.get("content")
@@ -171,6 +173,8 @@ def _tool_arguments(tool, raw):
         parsed = json.loads(content, object_pairs_hook=_unique_object)
         if set(parsed) & {"cells", "operation", "sheets", "rows", "header"}:
             args["content"] = parsed
+    if tool == "ui.act" and not args.get("target") and str(args.get("expected_before") or "").startswith("gui.local|"):
+        args["target"] = "gui.local:desktop"
     if tool == "ui.act" and isinstance(args.get("action"), str):
         args["action"] = {
             "triple_click": "double_click",
@@ -187,10 +191,13 @@ def _tool_arguments(tool, raw):
             args["observed"] = {}
         if isinstance(args.get("artifact"), str):
             art = args["artifact"]
-            if art.startswith("file:/app/"):
-                args["artifact"] = art[5:]
-            elif not art.startswith(("/", "ui:")) and "/" not in art:
-                args["artifact"] = "/app/output/" + art
+            for pfx in ("file:", "json:", "csv:", "txt:", "xlsx:"):
+                if art.lower().startswith(pfx + "/app/"):
+                    args["artifact"] = art[len(pfx):]
+                    break
+            else:
+                if not art.startswith(("/", "ui:")) and "/" not in art:
+                    args["artifact"] = "/app/output/" + art
     # Reject nonfinite literals and overflow such as 1e999, including nested values.
     json.dumps(args, allow_nan=False)
     return args
@@ -381,16 +388,23 @@ class TeamAgent(BaseAgent):
                 acted_ch = {_pt(t[3:])[0] for t in state.actions & state.verified}
                 missing_mut = sorted(state.profile.mutations - acted_ch)
                 pending_ver = state.unverified() & state.written
-                if not done and not core.blocked and not (set(state.repairs) & (state.written | state.profile.outputs)) and nudges < 8 and (not state.written or bool(missing_mut) or bool(pending_ver)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 4_000:
+                _repaired = set(state.repairs) & (state.written | state.profile.outputs)
+                _allow_gui_citation_retry = bool(_repaired) and not adapter.sources and all(state.repairs.get(t, 0) < 2 for t in _repaired)
+                if not done and not core.blocked and (not _repaired or _allow_gui_citation_retry) and nudges < 8 and (not state.written or bool(missing_mut) or bool(pending_ver)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 4_000:
                     nudges += 1
                     missing_ver = sorted(pending_ver)
                     valid_ev = sorted(adapter.sources)[:6]
+                    ev_hint = (
+                        f"Valid evidence paths already read: {valid_ev}."
+                        if valid_ev
+                        else "No /app file sources read yet; copy an exact literal substring (>=20 chars) from the task prompt as 'instruction:<excerpt>'."
+                    )
                     messages.append({
                         "role": "user",
                         "content": (
                             f"Task is not complete yet. Unverified targets: {missing_ver}. "
                             f"Missing required software mutations on channels: {missing_mut}. "
-                            f"Valid evidence paths already read: {valid_ev}. "
+                            f"{ev_hint} "
                             "Do not stop with text only; perform all required mutations with ui_act, write required outputs, and call qa_verify for EACH unverified target (for ui: targets use mode='subset', expected={'state': '<exact observed state>'}, observed={}, evidence=[<valid path or instruction:excerpt>])."
                         ),
                     })
@@ -423,8 +437,6 @@ class TeamAgent(BaseAgent):
                                        "reason": "task deadline exhausted"})
                     return "BLOCKED"
                 tool = _TOOL_MAP.get(external_name)
-                if tool in ("data.write", "ui.act"):
-                    last_verdict = None
                 try:
                     args = _tool_arguments(tool, _value(function, "arguments", "{}"))
                     if tool is None or external_name not in {item["function"]["name"] for item in tools}:
@@ -435,8 +447,11 @@ class TeamAgent(BaseAgent):
                         matching_src = next((s for s in sorted(adapter.sources) if s.lower().endswith("/" + base_name)), None)
                         if matching_src:
                             raise ValueError(f"must pass source={matching_src!r} and content={{'cells': [...]}} to preserve existing sheets and unchanged rows")
-                    if tool == "ui.act" and args.get("target") not in state.observed and str(args.get("target") or "").partition("#")[0] not in state.observed:
-                        raise ValueError("observe this target first")
+                    if tool == "ui.act":
+                        if not args.get("target"):
+                            raise ValueError("missing required field: target")
+                        if args["target"] not in state.observed and str(args["target"]).partition("#")[0] not in state.observed:
+                            raise ValueError("observe this target first")
                     if (tool == "ui.act" and adapter.remaining_ms() < 5000) or (tool == "data.write" and adapter.remaining_ms() < 4000):
                         raise ValueError("readback only near deadline")
                     result = await core.call(
@@ -444,6 +459,12 @@ class TeamAgent(BaseAgent):
                         tool=tool,
                         **args,
                     )
+                    if tool in ("data.write", "ui.act") and (
+                        result.success
+                        or not result.error
+                        or result.error.code not in ("INVALID_INPUT", "STATE_CHANGED")
+                    ):
+                        last_verdict = None
                     state.record(tool, args, result)
                     if tool == "data.write":
                         adapter.copies.pop(args["path"], None)

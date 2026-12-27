@@ -104,6 +104,8 @@ class HarborAdapter:
         self.copies = {}
         self.instruction = ""
         self._sem = asyncio.Semaphore(4)
+        self._model_cooldown = {}
+        self._consec_429 = {}
 
     async def readback(self, target, timeout_ms):
         from ..contracts import Request, check
@@ -158,6 +160,18 @@ class HarborAdapter:
         payload = {"messages": messages, "tools": tools or []}
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
+        est_in = max(1, self.budget._estimate(payload))
+        now = time.monotonic()
+        need_128k_init = (est_in + max_tokens) > 60_000
+        init_fallbacks = [
+            m for m in allowed_env
+            if m != active_model and (not need_128k_init or _model_context_limit(m) >= 128_000)
+        ]
+        init_fallbacks.sort(key=lambda m: 0 if _is_model_role(m, "v-flash") else (1 if _is_model_role(m, "v-pro") else 2))
+        if self._model_cooldown.get(active_model, 0.0) > now:
+            healthy = next((m for m in init_fallbacks if self._model_cooldown.get(m, 0.0) <= now), None)
+            if healthy:
+                active_model = healthy
         reservation = self.budget.reserve(payload, max_tokens, context_limit=_model_context_limit(active_model))
         settled = False
         try:
@@ -181,7 +195,7 @@ class HarborAdapter:
                 if m != active_model and (not need_128k or _model_context_limit(m) >= 128_000)
             ]
             fallbacks.sort(key=lambda m: 0 if _is_model_role(m, "v-flash") else (1 if _is_model_role(m, "v-pro") else 2))
-            for attempt, delay in enumerate((0.6, 2.0, 5.0, 10.0, 18.0, 28.0, None)):
+            for attempt, delay in enumerate((1.5, 4.0, 8.0, 14.0, 22.0, 32.0, None)):
                 left = self.remaining_ms()
                 if left <= 0:
                     raise TimeoutError("task deadline exhausted")
@@ -198,6 +212,7 @@ class HarborAdapter:
                         # Semaphore wraps ONLY the HTTP call and is released before retry sleep.
                         async with self._sem:
                             response = await _await(create(**kwargs))
+                    self._consec_429[kwargs.get("model", active_model)] = 0
                     break
                 except asyncio.CancelledError as exc:
                     self.trajectory.append({
@@ -219,8 +234,6 @@ class HarborAdapter:
                         attempt < 4 and name in {"APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
                     )
                     if retryable and delay is not None:
-                        if name in ("APITimeoutError", "RateLimitError") and fallbacks:
-                            kwargs["model"] = fallbacks[attempt % len(fallbacks)]
                         wait = delay
                         hdrs = getattr(getattr(exc, "response", None), "headers", None)
                         if name == "RateLimitError" and hdrs and hdrs.get("retry-after"):
@@ -228,9 +241,25 @@ class HarborAdapter:
                                 wait = max(1.0, min(float(hdrs["retry-after"]), 30.0))
                             except ValueError:
                                 pass
+                        cur_model = kwargs.get("model", active_model)
+                        if name == "RateLimitError":
+                            # Short cooldown prevents hammering a throttled model across consecutive turns.
+                            self._consec_429[cur_model] = self._consec_429.get(cur_model, 0) + 1
+                            self._model_cooldown[cur_model] = time.monotonic() + min(max(wait, 4.0), 10.0)
                         wait = max(1.0, wait * random.uniform(0.75, 1.35))
-                        if self.remaining_ms() > int((wait + 15) * 1000):
+                        rem_ms = self.remaining_ms()
+                        # Retry active_model once unless it is already in a 429 streak or deadline is tight.
+                        if fallbacks and name in ("APITimeoutError", "RateLimitError") and (
+                            attempt >= 1
+                            or (name == "RateLimitError" and (self._consec_429.get(cur_model, 0) >= 2 or rem_ms <= int((wait + 15) * 1000)))
+                        ):
+                            other = [m for m in fallbacks if m != cur_model] or fallbacks
+                            kwargs["model"] = other[0]
+                        if rem_ms > int((wait + 15) * 1000):
                             await asyncio.sleep(wait)
+                            continue
+                        if name == "RateLimitError" and kwargs.get("model", active_model) != cur_model and rem_ms > 5_000:
+                            await asyncio.sleep(min(wait, max(0.2, (rem_ms - 6_000) / 1000)))
                             continue
                     raise
             usage = _value(response, "usage")

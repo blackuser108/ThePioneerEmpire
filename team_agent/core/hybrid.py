@@ -265,11 +265,37 @@ class RunState:
 
         # Leave ~5.6k headroom below 64K for _OPENAI_TOOLS schema (~1.5k) and max_tokens (4k/8k).
         est_tokens = sum(_msg_tokens(m) for m in trimmed)
-        threshold = 18_000 if force else 36_000
+        threshold = 18_000 if force else 46_000
         if est_tokens < threshold and (force or len(trimmed) < 160):
             return trimmed
 
+        pinned_parts = []
+        seen_keys = set()
+        for m in trimmed[2:]:
+            if m.get("role") != "tool" or not isinstance(m.get("content"), str):
+                continue
+            try:
+                pdata = (_json.loads(m["content"]) or {}).get("data")
+            except Exception:
+                continue
+            if not isinstance(pdata, dict):
+                continue
+            st_key = str(pdata.get("state", ""))
+            if st_key.startswith("script:") and st_key not in seen_keys:
+                seen_keys.add(st_key)
+                txt = str(pdata.get("text") or "")
+                if txt:
+                    pinned_parts.append(f"[{st_key}] {txt[:4000]}")
+            elif "values" in pdata and isinstance(pdata["values"], dict):
+                raw_v = _json.dumps(pdata["values"], ensure_ascii=False, separators=(",", ":"))
+                sig = raw_v[:40]
+                if sig not in seen_keys and len([k for k in seen_keys if not k.startswith("script:")]) < 3:
+                    seen_keys.add(sig)
+                    pinned_parts.append(f"[doc] {raw_v[:3000]}")
         note = f"Written {sorted(self.written)}. Verified {sorted(self.verified)}. Outstanding {sorted((self.written | self.profile.outputs) - self.verified)}. Re-observe missing evidence."
+        if pinned_parts:
+            pinned_blob = "\n".join(pinned_parts)[:8500]
+            note += "\nPinned earlier facts (do NOT re-extract):\n" + pinned_blob
         tail_sizes = (12, 8, 4, 2) if force else (28,)
         result = trimmed
         for tail in tail_sizes:
