@@ -128,6 +128,10 @@ async def handle(req, ctx):
         verdict, issues = "BLOCKED", ["unreadable readback"]
     if verdict != "PASS" and a.artifact.startswith("ui:") and isinstance(a.observed, dict) and isinstance(a.observed.get("state"), str):
         issues = [*issues, f"hint: for ui: targets pass mode='subset', expected={{'state': {a.observed['state']!r}}}, observed={{}}"]
+    if (verdict == "BLOCKED" and a.artifact.lower().endswith(".xlsx")
+            and any(str(i).startswith("missing:") for i in issues)
+            and isinstance(a.observed, dict) and isinstance(a.observed.get("sheets"), dict)):
+        issues = [*issues, f"hint: for .xlsx pass expected={{'sheets': {{'<Sheet>': [[...from row 1 col A...]]}}}} with mode='subset'; observed sheets={sorted(a.observed['sheets'])}"]
     if (verdict == "REPAIR" and a.artifact.lower().endswith(".xlsx") and "mismatch: sheets" in issues
             and isinstance(a.expected, dict) and isinstance(a.observed, dict)
             and isinstance(a.expected.get("sheets"), dict) and isinstance(a.observed.get("sheets"), dict)):
