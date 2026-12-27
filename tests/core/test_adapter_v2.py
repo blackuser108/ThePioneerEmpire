@@ -303,7 +303,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             cd_after_2 = adapter._model_cooldown["v-pro"] - t0
             self.assertGreaterEqual(cd_after_2, 20.0)
 
-    async def test_vision_turn_fallback_prefers_vflash_over_vswift(self):
+    async def test_vision_turn_fallback_prefers_vswift_under_60k(self):
         seen = []
 
         async def create(**kwargs):
@@ -320,7 +320,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         ]}]
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             await adapter.complete(vis_msgs, max_tokens=256)
-        self.assertEqual(seen[-1], "v-flash")
+        self.assertEqual(seen[-1], "v-swift")
 
 if __name__ == "__main__":
     unittest.main()
