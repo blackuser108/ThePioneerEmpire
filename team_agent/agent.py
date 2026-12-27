@@ -79,7 +79,7 @@ _TOOLS = [
             "value": {"type": "string"},
             "expected_before": {"type": "string"}, "expected_after": {"type": "string"},
             "operation_id": {"type": "string"},
-        }, "required": ["target", "action", "expected_before", "expected_after", "operation_id"]}),
+        }, "required": ["target", "action", "value", "expected_before", "expected_after", "operation_id"]}),
     ("doc_extract", "doc.extract", {
         "type": "object", "properties": {
             "path": {"type": "string"},
@@ -518,10 +518,21 @@ class TeamAgent(BaseAgent):
                     raise
                 if external_name == "qa_verify":
                     last_verdict = result.data.get("verdict") if result.success else None
+                payload_out = result.model_dump(mode="json")
+                if external_name == "qa_verify" and last_verdict == "PASS" and state.complete() and not core.blocked:
+                    if adapter.remaining_ms() < 25_000:
+                        trajectory.append({
+                            "type": "finished", "status": "PASS",
+                            "answer": "All required outputs and UI mutations verified.",
+                            "elapsed_ms": int((time.monotonic() - started) * 1000),
+                            "remaining_tokens": budget.remaining,
+                        })
+                        return "PASS"
+                    payload_out = dict(payload_out, status_hint="ALL_REQUIRED_TARGETS_VERIFIED: stop immediately with a concise summary; do NOT mutate or call more tools.")
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call_id,
-                    "content": json.dumps(result.model_dump(mode="json"), ensure_ascii=False,
+                    "content": json.dumps(payload_out, ensure_ascii=False,
                                           allow_nan=False, separators=(",", ":")),
                 })
             if any(n > 4 for n in state.repairs.values()) or state.failures >= 16:

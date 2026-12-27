@@ -675,5 +675,32 @@ def route_data(process, write):
             nudge_msgs = [m["content"] for m in gateway.requests[6]["messages"] if m.get("role") == "user"]
             self.assertTrue(any("instruction:Cap nhat gia ban" in str(c) for c in nudge_msgs))
 
+    async def test_ui_act_schema_requires_value_and_qa_pass_emits_stop_hint(self):
+        from team_agent.agent import _OPENAI_TOOLS
+        ui_act_schema = next(t["function"]["parameters"] for t in _OPENAI_TOOLS if t["function"]["name"] == "ui_act")
+        self.assertIn("value", ui_act_schema["required"])
+        with tempfile.TemporaryDirectory() as logs, patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}):
+            gateway = FakeGateway([
+                response("r1", calls=[call("tc-w", "data_write", {
+                    "path": "/app/output/answer.json", "content": {"ok": True},
+                })]),
+                response("r2", calls=[call("tc-qa", "qa_verify", {
+                    "artifact": "/app/output/answer.json", "expected": {"ok": True},
+                    "observed": {"ok": True}, "evidence": ["instruction:Write /app/output/answer.json"], "uncertain": [],
+                })]),
+                response("r3", content="Done"),
+            ])
+            async def write_fn(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"path": req.args.path, "verified": True}, evidence=["w"], error=None)
+            async def qa_fn(req, ctx):
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"verdict": "PASS", "issues": []}, evidence=req.args.evidence, error=None)
+            agent = self.make_agent(gateway, logs, {"data": route_data(write_fn, write_fn), "qa": qa_fn})
+            status = await agent.run("Write /app/output/answer.json", FakeEnvironment(), SimpleNamespace())
+            self.assertEqual(status, "PASS")
+            last_tool_msg = [m for m in gateway.requests[2]["messages"] if m.get("role") == "tool"][-1]
+            self.assertIn("ALL_REQUIRED_TARGETS_VERIFIED", last_tool_msg["content"])
+
 if __name__ == "__main__":
     unittest.main()
