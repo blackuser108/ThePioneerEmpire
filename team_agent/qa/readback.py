@@ -242,5 +242,9 @@ async def re_read(a, ctx, timeout_ms):
     if not ui and a.artifact.lower().endswith(".xlsx"):
         _canonical_sheets(a.expected, wrapped=True)
         _canonical_sheets(values)
+        if set(a.expected) == {"header", "rows"} and isinstance(values.get("sheets"), dict) and len(values["sheets"]) == 1:
+            only_rows = next(iter(values["sheets"].values()))
+            if isinstance(only_rows, list):
+                values = {"header": only_rows[0] if only_rows else [], "rows": only_rows[1:]}
     a.observed = values
     return None

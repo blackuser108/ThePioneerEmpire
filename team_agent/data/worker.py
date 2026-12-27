@@ -930,7 +930,7 @@ def _transform(inputs, params):
             elif isinstance(node, ast.Import):
                 for alias in node.names:
                     if alias.name not in _SAFE_MODS:
-                        raise DataError("INVALID_INPUT", f"unsupported import: {alias.name}")
+                        raise DataError("INVALID_INPUT", f"unsupported import: {alias.name} (use pre-parsed inputs[0] or read_file('/app/...'))")
                     imported_names.add(alias.asname or alias.name)
             elif isinstance(node, ast.ImportFrom):
                 if node.level != 0 or node.module not in _SAFE_MODS:
@@ -953,7 +953,7 @@ def _transform(inputs, params):
                 if not (isinstance(node.func, ast.Attribute) or
                         isinstance(node.func, ast.Name) and (node.func.id in _BUILTINS or node.func.id in defined_funcs or node.func.id in imported_names)):
                     fname = node.func.id if isinstance(node.func, ast.Name) else type(node.func).__name__
-                    raise DataError("INVALID_INPUT", f"unsupported transform function: {fname}")
+                    raise DataError("INVALID_INPUT", f"unsupported transform function: {fname} (use inputs[0] or read_file('/app/...'))")
         def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
             if level != 0 or name not in _SAFE_MODS:
                 raise ImportError(f"import not allowed: {name}")

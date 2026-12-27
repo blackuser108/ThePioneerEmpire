@@ -172,5 +172,41 @@ class PromptsAndCompactionTests(unittest.TestCase):
                 self.assertIn(m["tool_call_id"], seen_ids)
 
 
+    def test_xlsx_readback_supports_header_rows_for_single_sheet_exact_compare(self):
+        import asyncio
+        from types import SimpleNamespace
+        from team_agent.contracts import Verify
+        from team_agent.qa.readback import re_read
+
+        class FakeCtx:
+            copies = {}
+            async def exec(self, command, timeout_ms):
+                return 0, json.dumps({"sheets": {"Bảng lương": [["Mã NV", "Lương"], ["NV1", 100]]}}), ""
+
+        req = Verify(
+            tool="qa.verify",
+            artifact="/app/output/bang_luong.xlsx",
+            expected={"header": ["Mã NV", "Lương"], "rows": [["NV1", 100]]},
+            observed={},
+            evidence=["/app/files/cham_cong.xlsx"],
+            uncertain=[],
+        )
+        note = asyncio.run(re_read(req, FakeCtx(), 5000))
+        self.assertIsNone(note)
+        self.assertEqual(req.observed, {"header": ["Mã NV", "Lương"], "rows": [["NV1", 100]]})
+        from team_agent.data.validation import compare
+        self.assertEqual(compare(req), ("PASS", []))
+
+        bad = Verify(
+            tool="qa.verify",
+            artifact="/app/output/bang_luong.xlsx",
+            expected={"header": ["Mã NV", "Lương"], "rows": [["NV1", 999]]},
+            observed={},
+            evidence=["/app/files/cham_cong.xlsx"],
+            uncertain=[],
+        )
+        self.assertIsNone(asyncio.run(re_read(bad, FakeCtx(), 5000)))
+        self.assertEqual(compare(bad), ("REPAIR", ["mismatch: rows"]))
+
 if __name__ == "__main__":
     unittest.main()
