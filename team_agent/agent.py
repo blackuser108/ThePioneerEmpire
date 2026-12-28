@@ -349,6 +349,7 @@ class TeamAgent(BaseAgent):
         boost_max = False
         last_screenshot = None
         clicked_on_screen = {}
+        missed_on_screen = {}
         ctrlf_on_screen = {}
         visited_screens = {}
         web_obs_count = {}
@@ -559,8 +560,11 @@ class TeamAgent(BaseAgent):
                                                 "use in-app links or 'alt+left' to go back. Only retry y>=685 on a genuinely blank desktop with no browser open."
                                             )
                                         taskbar_clicks += 1
-                                _prev_pts = clicked_on_screen.get(args["expected_before"], [])
-                                if any(abs(_cx - _px) <= 6 and abs(_cy - _py) <= 6 for _px, _py in _prev_pts):
+                                _prev_miss = missed_on_screen.get(args["expected_before"], [])
+                                _prev_ok = clicked_on_screen.get(args["expected_before"], [])
+                                _miss_hit = any(abs(_cx - _px) <= 6 and abs(_cy - _py) <= 6 for _px, _py in _prev_miss)
+                                _ok_hits = sum(1 for _px, _py in _prev_ok if abs(_cx - _px) <= 6 and abs(_cy - _py) <= 6)
+                                if _miss_hit or _ok_hits >= 2:
                                     raise ValueError(
                                         f"You ALREADY clicked ({_cx},{_cy}) on this exact screen! STOP repeating the same coordinates. "
                                         'For HTML text links (<a href>), you can use action="key" {"sequence":["ctrl+f","ctrl+a","backspace","type:<exact link text>","escape","return"]}; '
@@ -695,7 +699,7 @@ class TeamAgent(BaseAgent):
                                 click_mark = (int(_parts[0].strip()), int(_parts[1].strip()))
                                 click_missed = True
                                 if isinstance(args.get("expected_before"), str):
-                                    clicked_on_screen.setdefault(args["expected_before"], []).append(click_mark)
+                                    missed_on_screen.setdefault(args["expected_before"], []).append(click_mark)
                         elif (args.get("action") == "key"
                                 and isinstance(args.get("value"), str) and "ctrl+f" in args["value"].lower()
                                 and isinstance(args.get("expected_before"), str)):

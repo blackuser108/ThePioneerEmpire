@@ -873,10 +873,20 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
                 "target": "gui.local:desktop", "action": "key", "value": '{"sequence":["ctrl+f","type:Hộp thư","escape","return"]}',
                 "expected_before": "gui.local|screen:mail602", "expected_after": "screen_changed", "operation_id": "op2",
             })]),
-            # Try clicking the EXACT same spot (30,265) on the EXACT same inbox1 screen again -> MUST be blocked pre-exec!
+            # 2nd click on a previously working nav link (30,265) on inbox1 is allowed (legitimate return)
             resp("r4", calls=[mkc("c4", "ui_act", {
                 "target": "gui.local:desktop", "action": "click", "value": "30,265",
                 "expected_before": "gui.local|screen:inbox1", "expected_after": "screen_changed", "operation_id": "op3",
+            })]),
+            # Go back to inbox1 again
+            resp("r4b", calls=[mkc("c4b", "ui_act", {
+                "target": "gui.local:desktop", "action": "key", "value": '{"sequence":["alt+left"]}',
+                "expected_before": "gui.local|screen:mail602", "expected_after": "screen_changed", "operation_id": "op3b",
+            })]),
+            # 3rd click on the EXACT same spot (30,265) on inbox1 -> MUST be blocked pre-exec!
+            resp("r4c", calls=[mkc("c4c", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "30,265",
+                "expected_before": "gui.local|screen:inbox1", "expected_after": "screen_changed", "operation_id": "op4",
             })]),
             resp("r5", content="done"),
         ]
@@ -901,7 +911,7 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
                 return Result(version="2.1", call_id=req.call_id, success=True,
                               data={"state": "gui.local|screen:inbox1", "elements": [], "screenshot_path": "/tmp/s1.png"},
                               evidence=["ok"], error=None)
-            st = "gui.local|screen:mail602" if req.args.operation_id == "op1" else "gui.local|screen:inbox1"
+            st = "gui.local|screen:mail602" if req.args.operation_id in ("op1", "op3") else "gui.local|screen:inbox1"
             return Result(version="2.1", call_id=req.call_id, success=True,
                           data={"state": "screen_changed", "operation_id": req.args.operation_id, "page_state": st, "verified": True, "screenshot_path": "/tmp/s2.png"},
                           evidence=["ok"], error=None)
@@ -916,7 +926,8 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             )
             with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
                 await agent.run(instr, FakeEnv(), SimpleNamespace())
-            self.assertNotIn("op3", ui_calls)
+            self.assertIn("op3", ui_calls)
+            self.assertNotIn("op4", ui_calls)
             tool_msgs = [m["content"] for m in seen_msgs[-1] if m.get("role") == "tool"]
             self.assertTrue(any("ctrl+f" in c.lower() and "already clicked" in c.lower() for c in tool_msgs), tool_msgs)
 
