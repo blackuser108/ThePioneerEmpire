@@ -1806,5 +1806,24 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         sys_prompt = build_system_prompt(prof)
         self.assertIn("consistently", sys_prompt.lower())
 
+    def test_profile_guard_rejects_empty_sentinel_list_in_json_array_field(self):
+        from team_agent.core.hybrid import TaskProfile
+
+        instr = """Ghi `/app/output/answer.json` theo dạng:
+```json
+{"hop_le": ["GPKD"], "het_han": []}
+```"""
+        prof = TaskProfile.parse(instr)
+        with self.assertRaises(ValueError) as cm:
+            prof.guard("data.write", {
+                "path": "/app/output/answer.json",
+                "content": {"hop_le": ["GPKD"], "het_han": ["Không"]},
+            })
+        self.assertIn("[]", str(cm.exception))
+        prof.guard("data.write", {
+            "path": "/app/output/answer.json",
+            "content": {"hop_le": ["GPKD"], "het_han": []},
+        })
+
 if __name__ == "__main__":
     unittest.main()

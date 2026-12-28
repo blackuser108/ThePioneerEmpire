@@ -105,6 +105,10 @@ class TaskProfile:
                         raise ValueError(f"JSON key {kname!r} must be a JSON array [...] per instruction schema (use [] when empty, never {kval!r})")
                     if kname in self.non_null_array_keys and kval is None:
                         raise ValueError(f"JSON key {kname!r} must be a JSON array [...] per instruction schema (use [] when empty, never null)")
+                    if (kname in self.array_keys and isinstance(kval, list) and len(kval) == 1
+                            and isinstance(kval[0], str)
+                            and kval[0].strip().lower() in {"không", "khong", "none", "null", "n/a", "na", "không có", "khong co", ""}):
+                        raise ValueError(f"JSON array {kname!r} must be empty [] when there are no items, never {kval!r}")
         target = args.get("target") if tool.startswith("ui.") else None
         artifact = args.get("artifact")
         if tool == "qa.verify" and isinstance(artifact, str) and artifact.startswith("ui:"):

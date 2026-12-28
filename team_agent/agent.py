@@ -573,7 +573,7 @@ class TeamAgent(BaseAgent):
                                     raise ValueError(
                                         f"You ALREADY clicked ({_cx},{_cy}) on this exact screen! STOP repeating the same coordinates. "
                                         'For HTML text links (<a href>), you can use action="key" {"sequence":["ctrl+f","ctrl+a","backspace","type:<exact link text>","escape","return"]}; '
-                                        "on a PDF tab press 'ctrl+w'; to go back press 'alt+left'; or shift coordinates >=30px using the green crosshair and red 100px grid."
+                                        "on a PDF tab press 'ctrl+1'; to go back press 'alt+left'; or shift coordinates >=30px using the green crosshair and red 100px grid."
                                     )
                                 if (len(recent_gui_clicks) >= 4
                                         and abs(_cx - recent_gui_clicks[-2][0]) <= 10 and abs(_cy - recent_gui_clicks[-2][1]) <= 10
@@ -602,7 +602,7 @@ class TeamAgent(BaseAgent):
                                 raise ValueError(
                                     "You ALREADY tried that exact Ctrl+F search on this screen! "
                                     "Ctrl+F -> Escape -> Return only opens <a href> text links (NOT <button>/<div>/SPA tabs or PDF tabs). "
-                                    "If on a PDF tab press 'ctrl+w'; to go back press 'alt+left'; otherwise click the actual target pixel from the red 100px grid."
+                                    "If on a PDF tab press 'ctrl+1'; to go back press 'alt+left'; otherwise click the actual target pixel from the red 100px grid."
                                 )
                     if tool == "qa.verify" and isinstance(args.get("artifact"), str):
                         _art = args["artifact"]
