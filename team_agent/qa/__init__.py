@@ -91,10 +91,16 @@ async def _blocked_uncertain(a, ctx):
         if kind != "path":
             continue
         text = entry.strip().partition("#")[0]
+        known_sources = getattr(ctx, "sources", None)
+        if (text.endswith("/") and text.startswith(("/app/", "/tmp/web_att_"))
+                and not text.startswith("/app/output/") and "/." not in text and "//" not in text
+                and known_sources is not None and any(s.startswith(text) for s in known_sources)):
+            continue
         if (not text.startswith(("/app/", "/tmp/web_att_")) or text.startswith("/app/output/") or "/." in text
                 or "//" in text or "api-keys.json" in text
-                or text not in getattr(ctx, "sources", {text})):
-            out.append("not an independent input")
+                or (known_sources is not None and text not in known_sources)):
+            hint = f" (invalid={text!r}; use read input files like {known!r})" if known else f" (invalid={text!r})"
+            out.append("not an independent input" + hint)
             continue
         try:
             code, _, _ = await ctx.exec(f"test -f '{text}'", 5000)
@@ -152,6 +158,13 @@ async def handle(req, ctx):
                             sub_tip = "; pass mode='subset' to verify only these top rows" if (a.mode != "subset" and len(erows) < len(orows)) else ""
                             issues = [*issues, f"hint: sheet {sn!r} row count expected={len(erows)} vs observed={len(orows)}{sub_tip}"]
                     break
+    if (verdict != "PASS" and a.artifact.lower().endswith(".json")
+            and any(str(i).startswith("missing:") for i in issues)
+            and isinstance(a.observed, dict) and a.observed):
+        issues = [
+            *issues,
+            f"hint: {a.artifact} has top-level keys {sorted(a.observed.keys())}; pass actual JSON keys/values (never *_count summaries), or use mode='subset' with a real key/value",
+        ]
     return _result(req, a, verdict, issues)
 
 

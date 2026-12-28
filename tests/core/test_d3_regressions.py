@@ -279,5 +279,77 @@ class D3RuntimeAndCompletionTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("/app/output/khoi_phuc/", all_text)
 
 
+    async def test_qa_verify_accepts_read_input_directory_in_evidence_and_hints_on_bad_path(self):
+        from team_agent import qa
+
+        class Ctx:
+            sources = {"/app/chia_se/a.txt", "/app/files/rule.pdf"}
+            instruction = "Sort files into /app/output/answer.json"
+            async def exec(self, command, timeout_ms):
+                if command.startswith("test -f"):
+                    return 0, "", ""
+                return 0, json.dumps({"trung_lap": [], "giu_lai": []}), ""
+
+        req_ok = Request(
+            version="2.1", call_id="qa-dir-ok", timeout_ms=5000,
+            args={
+                "tool": "qa.verify",
+                "artifact": "/app/output/answer.json",
+                "expected": {"trung_lap": [], "giu_lai": []},
+                "observed": {"trung_lap": [], "giu_lai": []},
+                "evidence": ["/app/chia_se/", "/app/files/rule.pdf"],
+                "uncertain": [],
+                "mode": "exact",
+            },
+        )
+        res_ok = check(req_ok, await qa.handle(req_ok, Ctx()))
+        self.assertEqual(res_ok.data["verdict"], "PASS", res_ok.data)
+
+        req_bad = Request(
+            version="2.1", call_id="qa-bad-ev", timeout_ms=5000,
+            args={
+                "tool": "qa.verify",
+                "artifact": "/app/output/answer.json",
+                "expected": {"trung_lap": [], "giu_lai": []},
+                "observed": {"trung_lap": [], "giu_lai": []},
+                "evidence": ["/app/output/other.json"],
+                "uncertain": [],
+                "mode": "exact",
+            },
+        )
+        res_bad = check(req_bad, await qa.handle(req_bad, Ctx()))
+        self.assertEqual(res_bad.data["verdict"], "BLOCKED", res_bad.data)
+        joined = " ".join(res_bad.data["issues"])
+        self.assertIn("/app/output/other.json", joined)
+        self.assertIn("/app/files/rule.pdf", joined)
+
+    async def test_qa_verify_json_missing_key_returns_observed_keys_hint(self):
+        from team_agent import qa
+
+        class Ctx:
+            sources = {"/app/files/rule.pdf"}
+            instruction = "Write /app/output/answer.json"
+            async def exec(self, command, timeout_ms):
+                if command.startswith("test -f"):
+                    return 0, "", ""
+                return 0, json.dumps({"tep_du_lieu_ca_nhan": [{"tep": "a.txt", "loai": ["SDT"]}], "khong_chuyen": []}), ""
+
+        req = Request(
+            version="2.1", call_id="qa-json-hint", timeout_ms=5000,
+            args={
+                "tool": "qa.verify",
+                "artifact": "/app/output/answer.json",
+                "expected": {"tep_du_lieu_ca_nhan_count": 1},
+                "observed": {},
+                "evidence": ["/app/files/rule.pdf"],
+                "uncertain": [],
+                "mode": "exact",
+            },
+        )
+        res = check(req, await qa.handle(req, Ctx()))
+        self.assertEqual(res.data["verdict"], "BLOCKED", res.data)
+        joined = " ".join(res.data["issues"])
+        self.assertIn("top-level keys ['khong_chuyen', 'tep_du_lieu_ca_nhan']", joined)
+
 if __name__ == "__main__":
     unittest.main()
