@@ -575,6 +575,8 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         if (post_url != url and post_url not in allowed_actions and not same_host_api) or not _is_allowed_url(post_url, payload):
             return _fail("INVALID_INPUT", "web act must target the observed record")
         if "json" in spec:
+            if not isinstance(spec["json"], dict):
+                return _fail("INVALID_INPUT", 'web API json body must be a JSON object {...}, not a list — to send multiple items use {"requests":[{"path":"/api/...","method":"POST","json":{...}},...]}')
             body_bytes = json.dumps(spec["json"]).encode("utf-8")
             post_headers["Content-Type"] = "application/json"
         elif "data" in spec:
@@ -710,6 +712,8 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
             items = obj["fields"] if isinstance(obj.get("fields"), list) else [obj]
             if not items or len(items) > 12:
                 return _fail("INVALID_INPUT", "gui.local form fields must contain 1..12 entries")
+            if len(items) >= 3 and (obj.get("submit") is not None or obj.get("enter")):
+                return _fail("INVALID_INPUT", "For gui.local forms with >=3 fields, omit submit/enter first so you can visually verify every field on the screenshot before clicking Send/Submit in a separate call.")
             steps = []
             for it in items:
                 if not isinstance(it, dict) or type(it.get("x")) is not int or type(it.get("y")) is not int or not isinstance(it.get("text"), str):

@@ -1091,5 +1091,51 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         p_mixed = TaskProfile.parse("Đọc `/app/files/policy.pdf` rồi nhập vào http://gui.local:8000.")
         p_mixed.guard("doc.extract", {"path": "/app/files/policy.pdf", "fields": ["text"]})
 
+    def test_web_act_rejects_list_json_body_and_gui_3plus_fields_requires_visual_check_before_submit(self):
+        ns = _load_driver()
+        with patch.dict(os.environ, {"TEAM_WEB_BASE_URLS": json.dumps({"shop": "http://shop.local:8080"})}):
+            r_list = ns["_handle_web"]({
+                "op": "act", "channel": "shop", "record_id": "/", "action": "click",
+                "value": json.dumps({"path": "/api/v1/orders/DH-1/lines", "method": "POST", "json": [{"sku": "A"}]}),
+                "allowed_hosts": ["shop.local"],
+            }, 5.0)
+        self.assertIn("error", r_list)
+        self.assertEqual(r_list["error"]["code"], "INVALID_INPUT")
+        self.assertIn("requests", r_list["error"]["message"])
+
+        with tempfile.TemporaryDirectory() as td:
+            tf = Path(td) / "tok"
+            tf.write_text("tok", encoding="utf-8")
+            with patch.dict(os.environ, {"TEAM_GUI_BASE_URL": "http://gui.local:8000", "TEAM_GUI_TOKEN_FILE": str(tf)}):
+                r_gui = ns["_handle_gui_local"]({
+                    "op": "act", "channel": "gui.local", "action": "type",
+                    "value": json.dumps({
+                        "fields": [
+                            {"x": 100, "y": 500, "text": "a@b.vn"},
+                            {"x": 200, "y": 500, "text": "Subject"},
+                            {"x": 300, "y": 500, "text": "M-1"},
+                        ],
+                        "submit": {"x": 500, "y": 600},
+                    }),
+                    "allowed_hosts": ["gui.local"],
+                }, 5.0)
+        self.assertIn("error", r_gui)
+        self.assertEqual(r_gui["error"]["code"], "INVALID_INPUT")
+        self.assertIn("visually", r_gui["error"]["message"].lower())
+
+    def test_worker_re_helpers_accept_optional_flags_arg(self):
+        import subprocess, sys, tempfile
+        from team_agent.data.worker import WORKER
+
+        with tempfile.TemporaryDirectory() as td:
+            root_d = Path(td)
+            (root_d / "app" / "files").mkdir(parents=True)
+            code = "result = {'f': re_findall('abc', 'ABC abc', re.I), 's': re_sub('a', 'x', 'AbA', re.I), 'm': bool(re_search('hello', 'HELLO', re.I))}"
+            p = {"version": "2.1", "call_id": "c-re", "args": {"tool": "data.run", "engine": "python", "task": "t", "inputs": [], "params": {"operation": "transform", "code": code}}}
+            runner = WORKER.replace('_FS_ROOT = Path("/")', f'_FS_ROOT = Path({str(root_d)!r})')
+            out = json.loads(subprocess.run([sys.executable, "-c", runner, json.dumps(p)], capture_output=True, text=True, check=True).stdout)
+            self.assertTrue(out["success"], out)
+            self.assertEqual(out["data"]["result"]["value"], {"f": ["ABC", "abc"], "s": "xbx", "m": True})
+
 if __name__ == "__main__":
     unittest.main()

@@ -896,12 +896,12 @@ def _web_download(url, _unused=None):
     return out_str
 
 
-def _re_findall(pattern, text):
-    return re.findall(pattern, text)
+def _re_findall(pattern, text, flags=0):
+    return re.findall(pattern, text, flags)
 
 
-def _re_sub(pattern, repl, text):
-    return re.sub(pattern, repl, text)
+def _re_sub(pattern, repl, text, flags=0):
+    return re.sub(pattern, repl, text, flags=flags)
 
 
 def _json_loads(text):
@@ -934,8 +934,8 @@ _BUILTINS.update({
     "Exception": Exception,
     "re_findall": _re_findall,
     "re_sub": _re_sub,
-    "re_search": (lambda pat, txt: re.search(pat, txt)),
-    "re_match": (lambda pat, txt: re.match(pat, txt)),
+    "re_search": (lambda pat, txt, flags=0: re.search(pat, txt, flags)),
+    "re_match": (lambda pat, txt, flags=0: re.match(pat, txt, flags)),
     "json_loads": _json_loads,
     "json_dumps": (lambda obj: json.dumps(obj, ensure_ascii=False)),
     "repr": repr,
