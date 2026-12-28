@@ -586,7 +586,7 @@ def _handle_web(payload: dict, timeout: float) -> dict:
                 urllib.parse.urlsplit(post_url),
             )
             same = parts.path == before.path
-            inbox = payload["channel"] == "mail" and parts.path == "/mail"
+            inbox = payload["channel"] == "mail" and (parts.path == "/mail" or (parts.path == post_parts.path and parts.path != "/mail/send" and bool(parts.query)))
             same_host_app = (
                 payload["channel"] in ("shop", "erp", "web")
                 and (parts.path != post_parts.path or parts.path == before.path)

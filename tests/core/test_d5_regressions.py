@@ -507,5 +507,39 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         res = check(req, await ui_handle(req, ctx))
         self.assertTrue(res.success, res.error)
 
+    def test_profile_guard_lists_allowed_channels_on_wrong_channel(self):
+        from team_agent.core.hybrid import TaskProfile
+        prof = TaskProfile.parse("Mở http://shop.local:8080/ để xử lý đơn hàng và hộp thư.")
+        with self.assertRaises(ValueError) as ctx:
+            prof.guard("ui.observe", {"target": "mail:/"})
+        self.assertIn("shop", str(ctx.exception))
+
+    def test_mail_post_erp_303_to_erp_with_query_has_safe_readback(self):
+        ns = _load_driver()
+        orig = ns["_http_req"]
+        seen = []
+        def fake_req(url, *, method="GET", headers=None, body=None, timeout=10.0):
+            seen.append((method, url))
+            if method == "POST":
+                return 303, "/erp?m=thu&sent=1", b""
+            return 200, "text/html", b"<title>Hop thu</title><p>Da gui thu</p>"
+        ns["_http_req"] = fake_req
+        try:
+            with patch.dict(os.environ, {"TEAM_WEB_BASE_URLS": json.dumps({"mail": "http://mail.local:8080"})}):
+                res = ns["_handle_web"]({
+                    "op": "act",
+                    "channel": "mail",
+                    "record_id": "/",
+                    "action": "click",
+                    "value": json.dumps({"path": "/erp", "method": "POST", "data": {"m": "thu", "body": "ok"}}),
+                    "allowed_actions": ["/erp"],
+                    "allowed_hosts": ["mail.local"],
+                }, 5.0)
+        finally:
+            ns["_http_req"] = orig
+        self.assertTrue(res.get("ok"), res)
+        self.assertIn("readback", res)
+        self.assertEqual(seen, [("POST", "http://mail.local:8080/erp"), ("GET", "http://mail.local:8080/erp?m=thu&sent=1")])
+
 if __name__ == "__main__":
     unittest.main()
