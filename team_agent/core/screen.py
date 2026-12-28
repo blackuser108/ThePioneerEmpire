@@ -26,7 +26,7 @@ def screen_geometry(rgb, width, height):
                     for i in ((y-1)*stride, (y+1)*stride)
                 ):
                     links.append((x + span//2, y-6))
-            if 30 <= span < width * 0.95 and max(color) <= 215 and min(color) <= 165:
+            if 30 <= span < width * 0.95 and max(color) <= 226 and min(color) <= 215:
                 key = (x, span, color)
                 if key in edges or len(edges) < 2048:
                     ys = edges.setdefault(key, [])

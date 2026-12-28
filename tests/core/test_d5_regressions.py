@@ -1686,5 +1686,54 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(r2.success)
         self.assertEqual(r2.error.code, "STATE_CHANGED")
 
+    async def test_ui_rejects_typo_html_form_field_name_before_dispatch(self):
+        from team_agent.contracts import Request
+        from team_agent.ui import handle as ui_handle
+
+        dispatched = []
+        class FakeCtx:
+            instruction = "Trả lời thư tại http://mail.local:8080/erp"
+            async def exec(self, cmd, timeout_ms):
+                import shlex
+                p_arg = json.loads(shlex.split(cmd)[-1])
+                if p_arg.get("op") == "observe":
+                    return 0, json.dumps({
+                        "state": "Thư điện tử",
+                        "elements": [
+                            {"id": "f1", "role": "form", "text": "", "action": "/erp", "method": "POST"},
+                            {"id": "i1", "role": "input", "text": "", "form": "f1", "name": "MOI[DEN]"},
+                            {"id": "i2", "role": "input", "text": "", "form": "f1", "name": "MOI[NOI_DUNG]"},
+                        ],
+                        "text": "ok",
+                    }), ""
+                dispatched.append(p_arg)
+                return 0, json.dumps({"ok": True, "evidence": "POST 303"}), ""
+
+        ctx = FakeCtx()
+        r0 = await ui_handle(Request(version="2.1", call_id="c0", timeout_ms=5000,
+                                     args={"tool": "ui.observe", "target": "mail:/erp"}), ctx)
+        self.assertTrue(r0.success, r0)
+        r1 = await ui_handle(Request(version="2.1", call_id="c1", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "mail:/erp", "action": "click",
+            "value": json.dumps({"path": "/erp", "method": "POST", "data": {"MOI[DEN]": "a@b.vn", "MOI[NOI_DUNG": "hi"}}),
+            "expected_before": "Thư điện tử", "expected_after": "screen_changed", "operation_id": "op-typo",
+        }), ctx)
+        self.assertFalse(r1.success)
+        self.assertEqual(r1.error.code, "INVALID_INPUT")
+        self.assertIn("MOI[NOI_DUNG]", r1.error.message)
+        self.assertEqual(dispatched, [])
+
+    def test_screen_geometry_detects_light_gray_css_input_borders(self):
+        from team_agent.core.screen import GEOMETRY_SCRIPT
+        ns = {}
+        exec(GEOMETRY_SCRIPT, ns)
+        w, h = 640, 400
+        rgb = bytearray(b"\xff" * (3 * w * h))
+        for y in (180, 204):
+            i = 3 * (w * y + 200)
+            rgb[i:i + 220 * 3] = bytes((204, 204, 204)) * 220
+        out = ns["screen_geometry"](bytes(rgb), w, h)
+        self.assertEqual(out["boxes"], [(310, 192, 220, 24)])
+
 if __name__ == "__main__":
     unittest.main()

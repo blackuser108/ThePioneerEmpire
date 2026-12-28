@@ -323,6 +323,27 @@ async def handle(req: Request, ctx: Context) -> Result:
         if form_key is not None and form_key in session.posted_forms:
             return _fail(req.call_id, "STATE_CHANGED",
                          "Identical form already dispatched. Observe the result; do not submit it again.")
+        if (isinstance(spec, dict) and "json" not in spec and isinstance(spec.get("data"), dict)
+                and not path.startswith("/api/")
+                and a.expected_before != session.last_post_state.get(a.target)):
+            known_fields = {
+                str(el["name"]) for el in pre_elements
+                if isinstance(el, dict) and isinstance(el.get("name"), str) and el["name"]
+            }
+            if len(known_fields) >= 2:
+                _norm_known = {re.sub(r"[^a-z0-9]", "", f.lower()): f for f in known_fields}
+                bad_fields = [
+                    k for k in spec["data"]
+                    if k not in known_fields and (
+                        k.count("[") != k.count("]")
+                        or re.sub(r"[^a-z0-9]", "", k.lower()) in _norm_known
+                    )
+                ]
+                if bad_fields:
+                    return _fail(
+                        req.call_id, "INVALID_INPUT",
+                        f"malformed HTML form field(s) {sorted(bad_fields)} — observed form fields on this page are {sorted(known_fields)}",
+                    )
         if channel == "mail" and path.rstrip("/") == "/mail/send":
             fields = spec.get("data")
             if (a.action != "click" or str(spec.get("method", "POST")).upper() != "POST"
