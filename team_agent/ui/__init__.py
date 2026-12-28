@@ -33,14 +33,22 @@ _SESSIONS: WeakKeyDictionary[object, _UiSession] = WeakKeyDictionary()
 
 
 def _form_post_key(channel: str, record_id: str, spec: dict) -> bytes | None:
-    """Identify the form submission independently of the page and operation ID."""
-    if ("json" in spec or isinstance(spec.get("requests"), list)
-            or str(spec.get("method", "POST")).upper() != "POST"):
+    """Identify form or JSON outbox/mail POST submissions independently of operation ID."""
+    if isinstance(spec.get("requests"), list) or str(spec.get("method", "POST")).upper() != "POST":
         return None
+    endpoint = urlsplit(urljoin(record_id, str(spec.get("path") or record_id)))
+    if "json" in spec:
+        jbody = spec.get("json")
+        if not isinstance(jbody, dict) or not jbody:
+            return None
+        ep_low = endpoint.path.lower()
+        if not any(tok in ep_low for tok in ("/outbox", "/mail", "/messages", "/email")):
+            return None
+        payload = (channel, endpoint.path, endpoint.query, json.dumps(jbody, sort_keys=True, ensure_ascii=False))
+        return sha256(json.dumps(payload).encode()).digest()
     fields = spec.get("data", {k: v for k, v in spec.items() if k not in ("path", "method")})
     if not isinstance(fields, dict) or not fields:
         return None
-    endpoint = urlsplit(urljoin(record_id, str(spec.get("path") or record_id)))
     if endpoint.path.startswith("/api/"):
         return None
     # Field order and URL fragments do not identify a different form submission.

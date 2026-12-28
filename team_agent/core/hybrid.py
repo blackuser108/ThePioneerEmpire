@@ -309,8 +309,9 @@ class RunState:
             if (tight or force) and i < recent_cutoff and m.get("role") == "assistant" and m.get("tool_calls"):
                 new_m = m
                 ac = m.get("content")
-                if isinstance(ac, str) and len(ac) > 420:
-                    new_m = dict(new_m, content=ac[:400].rstrip() + "...[trimmed]")
+                _ac_cap = 850 if (not force and (self.profile.channels & {"gui.local", "xvfb"})) else 400
+                if isinstance(ac, str) and len(ac) > _ac_cap + 20:
+                    new_m = dict(new_m, content=ac[:_ac_cap].rstrip() + "...[trimmed]")
                 tcs = m.get("tool_calls") or []
                 new_tcs = None
                 for idx_tc, tc in enumerate(tcs):

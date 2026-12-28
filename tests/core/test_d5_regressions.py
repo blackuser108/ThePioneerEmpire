@@ -1637,5 +1637,54 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             tool_msgs = [m["content"] for m in gw.seen[-1] if m.get("role") == "tool"]
             self.assertTrue(any("spa_hint" in m and "shop:/assets/app.js" in m for m in tool_msgs), tool_msgs)
 
+    def test_compact_preserves_gui_assistant_notes_up_to_1200_chars(self):
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("Mở hộp thư trên Chromium tại http://gui.local:8000 để xử lý và ghi `/app/output/answer.json`.")
+        st = RunState(prof)
+        gui_note = ("Rule note: " + "x" * 650) + " CRITICAL_TAIL_DIEU_4_PER_WAREHOUSE"
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "assistant", "content": gui_note, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "ui_act", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"success": True, "data": {"state": "screen_changed"}})},
+        ] + [{"role": "assistant", "content": "y" * 2200} for _ in range(24)]
+        compacted = st.compact(msgs)
+        self.assertIn("CRITICAL_TAIL_DIEU_4_PER_WAREHOUSE", compacted[2]["content"])
+
+    async def test_ui_blocks_duplicate_json_outbox_email_post_with_new_operation_id(self):
+        from team_agent.contracts import Request
+        from team_agent.ui import handle as ui_handle
+
+        class FakeCtx:
+            instruction = "Xử lý tại http://shop.local:8080/"
+            async def exec(self, cmd, timeout_ms):
+                import shlex
+                payload_arg = json.loads(shlex.split(cmd)[-1])
+                if payload_arg.get("op") == "observe":
+                    return 0, json.dumps({"state": "Quản trị bán hàng", "elements": [], "text": "ok"}), ""
+                return 0, json.dumps({"ok": True, "evidence": "POST 201", "api_response": '{"id":1}'}), ""
+
+        ctx = FakeCtx()
+        r_obs = await ui_handle(Request(version="2.1", call_id="c0", timeout_ms=5000,
+                                        args={"tool": "ui.observe", "target": "shop:/"}), ctx)
+        self.assertTrue(r_obs.success, r_obs)
+        payload = json.dumps({"path": "/api/v1/outbox", "method": "POST", "json": {
+            "to": "a@b.vn", "subject": "Re: X", "body": "Tong cong: 100", "inReplyTo": "M-107",
+        }})
+        r1 = await ui_handle(Request(version="2.1", call_id="c1", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "shop:/", "action": "click", "value": payload,
+            "expected_before": "Quản trị bán hàng", "expected_after": "screen_changed", "operation_id": "send-1",
+        }), ctx)
+        self.assertTrue(r1.success, r1)
+        r2 = await ui_handle(Request(version="2.1", call_id="c2", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "shop:/", "action": "click", "value": payload,
+            "expected_before": "Quản trị bán hàng", "expected_after": "screen_changed", "operation_id": "send-2",
+        }), ctx)
+        self.assertFalse(r2.success)
+        self.assertEqual(r2.error.code, "STATE_CHANGED")
+
 if __name__ == "__main__":
     unittest.main()

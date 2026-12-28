@@ -265,7 +265,7 @@ class PromptsAndCompactionTests(unittest.TestCase):
             })})
         compacted = st.compact(msgs)
         # Early assistant visual note should be trimmed while preserving tool_calls; last assistant kept verbatim.
-        self.assertLess(len(compacted[2]["content"]), 500)
+        self.assertLess(len(compacted[2]["content"]), 900)
         self.assertEqual(compacted[2]["tool_calls"][0]["id"], "g0")
         self.assertIn("N" * 800, compacted[-2]["content"])
         self._assert_no_orphan_tools(compacted)
