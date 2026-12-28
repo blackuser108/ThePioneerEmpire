@@ -362,6 +362,19 @@ async def handle(req: Request, ctx: Context) -> Result:
             if not ids or (hidden and hidden != {reply_id}):
                 return _fail(req.call_id, "STATE_CHANGED", "Observe the correct reply form and message first.")
             session.replied.add(reply_id)
+        elif reply_id is None and isinstance(spec, dict) and str(spec.get("method", "POST")).upper() == "POST":
+            src = spec.get("json") if isinstance(spec.get("json"), dict) else (spec.get("data") if isinstance(spec.get("data"), dict) else None)
+            if isinstance(src, dict):
+                rep = next((str(src[k]).strip() for k in ("in_reply_to", "MOI[TRA_LOI]", "tra_loi", "reply_to")
+                            if isinstance(src.get(k), str) and src[k].strip()), None)
+                recip = next((str(src[k]).strip().lower() for k in ("to", "to_addr", "MOI[DEN]", "nguoi_nhan", "recipient")
+                              if isinstance(src.get(k), str) and src[k].strip()), None)
+                if rep and recip:
+                    reply_id = f"{channel}:{recip}:{rep}"
+                    if reply_id in session.replied:
+                        return _fail(req.call_id, "STATE_CHANGED",
+                                     "Already dispatched a reply to this message. Observe sent mail; do not send a duplicate.")
+                    session.replied.add(reply_id)
     # Reserve before awaiting dispatch. An uncertain response must not permit replay.
     if form_key is not None:
         session.posted_forms.add(form_key)
@@ -422,7 +435,7 @@ async def handle(req: Request, ctx: Context) -> Result:
             session.operations.pop(a.operation_id, None)
             return _fail(
                 req.call_id, "VERIFY_FAILED",
-                f"screen unchanged after GUI {a.action} (still {post_state!r}); " + ("already at page edge? try opposite dy sign or PageDown/PageUp" if a.action == "scroll" else "verify coordinates/focus or take a fresh screenshot"),
+                f"screen unchanged after GUI {a.action} (still {post_state!r}); " + ("already at page edge? try opposite dy sign or PageDown/PageUp" if a.action == "scroll" else ("if the input box already contains that exact text, move to the next field instead of re-typing it; otherwise verify coordinates/focus" if a.action in ("type", "key") else "verify coordinates/focus or take a fresh screenshot")),
                 retryable=False, evidence=[post_ev],
             )
     elif channel in ("shop", "erp", "mail") and post_state != a.expected_after:

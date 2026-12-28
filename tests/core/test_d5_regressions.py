@@ -1825,5 +1825,53 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             "content": {"hop_le": ["GPKD"], "het_han": []},
         })
 
+    async def test_ui_blocks_reworded_duplicate_reply_to_same_recipient_and_in_reply_to(self):
+        from team_agent.contracts import Request
+        from team_agent.ui import handle as ui_handle
+
+        calls = []
+        class FakeCtx:
+            instruction = "Trả lời thư tại http://mail.local:8080/erp"
+            async def exec(self, cmd, timeout_ms):
+                import shlex
+                p_arg = json.loads(shlex.split(cmd)[-1])
+                if p_arg.get("op") == "observe":
+                    st = "Thư điện tử - Đã gửi" if calls else "Thư M-401"
+                    return 0, json.dumps({
+                        "state": st,
+                        "elements": [
+                            {"id": "f1", "role": "form", "text": "", "action": "/erp", "method": "POST"},
+                            {"id": "i1", "role": "input", "text": "", "form": "f1", "name": "MOI[DEN]"},
+                            {"id": "i2", "role": "input", "text": "", "form": "f1", "name": "MOI[TRA_LOI]"},
+                            {"id": "i3", "role": "input", "text": "", "form": "f1", "name": "MOI[NOI_DUNG]"},
+                        ],
+                        "text": st,
+                    }), ""
+                calls.append(p_arg)
+                return 0, json.dumps({"ok": True, "evidence": "POST 303", "response_state": "Thư điện tử - Đã gửi"}), ""
+
+        ctx = FakeCtx()
+        r0 = await ui_handle(Request(version="2.1", call_id="c0", timeout_ms=5000,
+                                     args={"tool": "ui.observe", "target": "mail:/erp?m=thu&id=M-401"}), ctx)
+        self.assertTrue(r0.success, r0)
+        r1 = await ui_handle(Request(version="2.1", call_id="c1", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "mail:/erp?m=thu&id=M-401", "action": "click",
+            "value": json.dumps({"path": "/erp", "method": "POST", "data": {
+                "MOI[DEN]": "a@b.vn", "MOI[TRA_LOI]": "M-401", "MOI[NOI_DUNG]": "Body 1",
+            }}),
+            "expected_before": "Thư M-401", "expected_after": "screen_changed", "operation_id": "reply-1",
+        }), ctx)
+        self.assertTrue(r1.success, r1)
+        r2 = await ui_handle(Request(version="2.1", call_id="c2", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "mail:/erp?m=thu&id=M-401", "action": "click",
+            "value": json.dumps({"path": "/erp", "method": "POST", "data": {
+                "MOI[DEN]": "a@b.vn", "MOI[TRA_LOI]": "M-401", "MOI[NOI_DUNG]": "Body 2 reworded",
+            }}),
+            "expected_before": "Thư điện tử - Đã gửi", "expected_after": "screen_changed", "operation_id": "reply-2",
+        }), ctx)
+        self.assertFalse(r2.success)
+        self.assertEqual(r2.error.code, "STATE_CHANGED")
+        self.assertEqual(len(calls), 1)
+
 if __name__ == "__main__":
     unittest.main()
