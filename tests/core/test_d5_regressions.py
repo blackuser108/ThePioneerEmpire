@@ -1510,5 +1510,121 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
                 await agent.run(instr, FakeEnv(), SimpleNamespace())
             self.assertEqual(dispatched, ["op2"])
 
+    async def test_agent_blocks_gui_ping_pong_click_loop_across_changing_screen_hashes(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở hộp thư trên Chromium tại http://gui.local:8000."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        # Alternating (411,416) <-> (100,22) with a brand-new screen hash every turn (like opening extra PDF tabs)
+        clicks = [("411,416", "s0"), ("100,22", "s1"), ("412,415", "s2"), ("99,23", "s3"), ("411,416", "s4")]
+        responses = [resp("r0", calls=[mkc("c0", "ui_observe", {"target": "gui.local:desktop"})])] + [
+            resp(f"r{i}", calls=[mkc(f"c{i}", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": xy,
+                "expected_before": f"gui.local|screen:{sh}", "expected_after": "screen_changed", "operation_id": f"op{i}",
+            })])
+            for i, (xy, sh) in enumerate(clicks, 1)
+        ] + [resp("r-end", content="done")]
+
+        dispatched = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else resp("r-stop", content="done")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                dispatched.append(req.args.operation_id)
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": f"gui.local|screen:s{len(dispatched)}",
+                                    "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:s0", "elements": [{"id": "d", "role": "window", "text": "x"}]},
+                          evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"ui": fake_ui}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            self.assertEqual(dispatched, ["op1", "op2", "op3", "op4"])
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
+            self.assertTrue(any("PING-PONG LOOP" in m for m in errs), errs)
+
+    async def test_agent_emits_spa_hint_when_data_run_fetches_app_js_without_ui_observe(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Xử lý đơn hàng tại http://shop.local:8080/ và ghi `/app/output/answer.json`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "data_run", {
+                "engine": "python", "task": "read app.js", "inputs": [],
+                "params": {"operation": "transform", "code": "js = web_get('http://shop.local:8080/assets/app.js')\nresult = {'len': len(js)}"},
+            })]),
+            resp("r2", content="done"),
+        ]
+        class FakeGW:
+            def __init__(self):
+                self.seen = []
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                self.seen.append(kwargs["messages"])
+                return responses.pop(0) if responses else resp("r-stop", content="done")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+        async def fake_data(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"result": {"value": {"len": 5000}}}, evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            gw = FakeGW()
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: gw
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"data": fake_data}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            tool_msgs = [m["content"] for m in gw.seen[-1] if m.get("role") == "tool"]
+            self.assertTrue(any("spa_hint" in m and "shop:/assets/app.js" in m for m in tool_msgs), tool_msgs)
+
 if __name__ == "__main__":
     unittest.main()

@@ -355,6 +355,7 @@ class TeamAgent(BaseAgent):
         taskbar_warned = set()
         taskbar_clicks = 0
         ctrlw_warned = set()
+        recent_gui_clicks = []
 
         for _ in range(96):
             try:
@@ -565,6 +566,16 @@ class TeamAgent(BaseAgent):
                                         'For HTML text links (<a href>), you can use action="key" {"sequence":["ctrl+f","ctrl+a","backspace","type:<exact link text>","escape","return"]}; '
                                         "on a PDF tab press 'ctrl+w'; to go back press 'alt+left'; or shift coordinates >=30px using the green crosshair and red 100px grid."
                                     )
+                                if (len(recent_gui_clicks) >= 4
+                                        and abs(_cx - recent_gui_clicks[-2][0]) <= 10 and abs(_cy - recent_gui_clicks[-2][1]) <= 10
+                                        and abs(_cx - recent_gui_clicks[-4][0]) <= 10 and abs(_cy - recent_gui_clicks[-4][1]) <= 10
+                                        and abs(recent_gui_clicks[-1][0] - recent_gui_clicks[-3][0]) <= 10
+                                        and abs(recent_gui_clicks[-1][1] - recent_gui_clicks[-3][1]) <= 10):
+                                    raise ValueError(
+                                        f"PING-PONG LOOP DETECTED: you are alternating clicks between ({_cx},{_cy}) and {recent_gui_clicks[-1]} without progress! "
+                                        "That link/button is NOT doing what you think (e.g. opening an attachment tab instead of a compose/action form). "
+                                        f"STOP clicking ({_cx},{_cy}) — navigate to the main inbox/list page and scroll down to find the compose/action form."
+                                    )
                         elif (str(args["target"]).startswith("gui.local")
                                 and args.get("action") == "key"
                                 and isinstance(args.get("value"), str) and "ctrl+w" in args["value"].lower()
@@ -604,6 +615,15 @@ class TeamAgent(BaseAgent):
                         **args,
                     )
                     state.record(tool, args, result)
+                    if (tool == "ui.act" and result.success
+                            and str(args.get("target") or "").startswith(("gui.local", "xvfb"))
+                            and args.get("action") in ("click", "double_click")
+                            and isinstance(args.get("value"), str) and "," in args["value"]):
+                        _gp = args["value"].split(",")
+                        if len(_gp) == 2 and _gp[0].strip().isdigit() and _gp[1].strip().isdigit():
+                            recent_gui_clicks.append((int(_gp[0].strip()), int(_gp[1].strip())))
+                            if len(recent_gui_clicks) > 12:
+                                del recent_gui_clicks[:-12]
                     if tool in ("data.write", "ui.act") and (
                         result.success
                         or not result.error
@@ -716,6 +736,20 @@ class TeamAgent(BaseAgent):
                                     f"STOP calling ui_observe one-by-one on GET pages — read ALL remaining list/detail pages & attachments in ONE data_run python call "
                                     f"using web_get('http://{_obs_ch}.local:8080/...') and web_download(...) (session cookie is auto-injected!). "
                                     "Only call ui_observe on a detail page right before submitting an HTML form on it."
+                                ),
+                            )
+                if tool == "data.run" and result.success:
+                    import re as _re_spa
+                    _dr_code = str((args.get("params") or {}).get("code") or "")
+                    _js_m = _re_spa.search(r"web_get\(\s*['\"]https?://(shop|erp|mail)\.local:8080(/[^\s'\"]*\.js)", _dr_code)
+                    if _js_m:
+                        _js_tgt = f"{_js_m.group(1)}:{_js_m.group(2)}"
+                        if _js_tgt not in state.observed:
+                            payload_out = dict(
+                                payload_out,
+                                spa_hint=(
+                                    f"TIP: Instead of slicing {_js_m.group(2)} in data_run, call ui_observe(target={_js_tgt!r}) ONCE — "
+                                    "it auto-extracts ALL API_PATHS and MUTATIONS payloads and pins them permanently in context!"
                                 ),
                             )
                 if tool == "data.write" and result.success and isinstance(args.get("path"), str):
