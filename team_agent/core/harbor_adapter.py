@@ -263,7 +263,7 @@ class HarborAdapter:
                         "model": kwargs.get("model", active_model),
                         "elapsed_ms": int((time.monotonic() - started) * 1000),
                     })
-                    _transient = {"RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
+                    _transient = {"RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError"}
                     if name != "RateLimitError" and name in _transient:
                         non_429_errors += 1
                     retryable = (name == "RateLimitError") or (name in _transient and non_429_errors <= 4)
@@ -289,7 +289,7 @@ class HarborAdapter:
                         # Retry primary once on a fresh blip unless already in a streak, non-429, or tight deadline.
                         if fallbacks and name in _transient and (
                             attempt >= 1
-                            or name in ("APIConnectionError", "InternalServerError", "ServiceUnavailableError")
+                            or name in ("APIConnectionError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError")
                             or (name == "RateLimitError" and (self._consec_429.get(cur_model, 0) >= 2 or rem_ms <= int((max(wait, base_wait) + 15) * 1000)))
                         ):
                             candidates = [m for m in fallbacks if m != cur_model] or list(fallbacks)

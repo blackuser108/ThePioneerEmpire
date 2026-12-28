@@ -428,5 +428,26 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("v-swift", seen)
         self.assertIn("v-flash", seen)
 
+    async def test_transient_authentication_error_rotates_to_fallback_model(self):
+        class AuthenticationError(Exception):
+            pass
+
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if kwargs["model"] == "v-flash" and len(seen) == 1:
+                raise AuthenticationError("transient 401 on v-flash")
+            return _ok_resp("ok-after-401", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-flash", limit=100_000)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            resp = await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=128)
+        self.assertEqual(resp.id, "ok-after-401")
+        self.assertEqual(seen[0], "v-flash")
+        self.assertNotEqual(seen[1], "v-flash")
+
 if __name__ == "__main__":
     unittest.main()
