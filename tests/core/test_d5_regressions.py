@@ -451,5 +451,61 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         p = build_system_prompt(TaskProfile.parse("Mở hộp thư trên http://gui.local:8000 để trả lời thư."))
         self.assertIn("Soạn thư", p)
 
+    def test_hybrid_complete_accepts_ui_verify_on_same_channel_different_page(self):
+        from types import SimpleNamespace
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        instr = "Mở http://mail.local:8080/erp để trả lời thư và ghi `/app/output/answer.json`."
+        st = RunState(TaskProfile.parse(instr))
+        ok_obs = SimpleNamespace(success=True, data={"state": "s1", "elements": []})
+        ok_act = SimpleNamespace(success=True, data={"verified": True})
+        ok_qa = SimpleNamespace(success=True, data={"verdict": "PASS", "issues": []})
+        st.record("ui.observe", {"target": "mail:/erp?m=thu&id=M-401"}, ok_obs)
+        st.record("ui.act", {"target": "mail:/erp?m=thu&id=M-401", "action": "click"}, ok_act)
+        st.record("data.write", {"path": "/app/output/answer.json", "content": {"ok": 1}}, ok_act)
+        st.record("qa.verify", {"artifact": "/app/output/answer.json", "mode": "exact"}, ok_qa)
+        # Verify on inbox/list URL of the SAME mail channel (different query string)
+        st.record("qa.verify", {"artifact": "ui:mail:/erp?m=thu", "mode": "subset"}, ok_qa)
+        self.assertEqual(st.unverified(), set())
+        self.assertTrue(st.complete())
+
+    async def test_two_step_confirmation_accepts_prefix_of_last_post_state(self):
+        from team_agent.contracts import Request, check
+        from team_agent.ui import handle as ui_handle, _session_for
+
+        class FakeCtx:
+            allowed_channels = {"shop"}
+            allowed_hosts = {"shop.local"}
+            obs_n = 0
+            async def exec(self, command, timeout_ms):
+                if '"op": "observe"' in command or '"op":"observe"' in command:
+                    self.obs_n += 1
+                    st = "Phiếu chi PC-2100 · Quản trị Kho" if self.obs_n == 1 else "Đã duyệt PC-2100 · Quản trị Kho"
+                    return 0, json.dumps({
+                        "state": st, "text": st,
+                        "elements": [{"id": "f1", "role": "form", "text": "", "action": "/duyet", "method": "POST"}],
+                        "record_id": "/xem?ma=PC-2100",
+                    }), ""
+                return 0, json.dumps({"ok": True, "evidence": "confirmed", "post_state": "Đã duyệt PC-2100"}), ""
+
+        ctx = FakeCtx()
+        sess = _session_for(ctx)
+        sess.last_post_state["shop:/xem?ma=PC-2100"] = "Xác nhận thao tác · Quản trị Kho"
+        sess.last_post_actions["shop:/xem?ma=PC-2100"] = {"/duyet"}
+        req = Request(
+            version="2.1", call_id="c-2step", timeout_ms=5000,
+            args={
+                "tool": "ui.act",
+                "target": "shop:/xem?ma=PC-2100",
+                "action": "click",
+                "value": json.dumps({"path": "/duyet", "method": "POST", "data": {"confirm": "1"}}),
+                "expected_before": "Xác nhận thao tác",
+                "expected_after": "screen_changed",
+                "operation_id": "op-confirm-1",
+            },
+        )
+        res = check(req, await ui_handle(req, ctx))
+        self.assertTrue(res.success, res.error)
+
 if __name__ == "__main__":
     unittest.main()

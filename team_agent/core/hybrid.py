@@ -167,7 +167,7 @@ class RunState:
 
     def unverified(self):
         needed = self.written | self.profile.outputs
-        acted = {parse_target(t[3:])[0] for t in self.actions & self.verified}
+        acted = ({parse_target(t[3:])[0] for t in self.actions} & {parse_target(t[3:])[0] for t in self.verified if t.startswith('ui:')})
         return {
             t for t in needed - self.verified
             if not (t.startswith("ui:") and parse_target(t[3:])[0] in acted)
@@ -176,7 +176,7 @@ class RunState:
     def complete(self):
         needed = self.written | self.profile.outputs
         observed = {parse_target(t)[0] for t in self.observed}
-        acted = {parse_target(t[3:])[0] for t in self.actions & self.verified}
+        acted = ({parse_target(t[3:])[0] for t in self.actions} & {parse_target(t[3:])[0] for t in self.verified if t.startswith('ui:')})
         copied_dirs = {t.rpartition("/")[0] + "/" for t in self.copied & self.verified}
         out_dirs_ok = all(any(w.startswith(d) for w in self.written) for d in self.profile.output_dirs)
         return bool(needed and not self.unverified() and self.profile.outputs <= self.written

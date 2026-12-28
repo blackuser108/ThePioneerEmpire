@@ -390,7 +390,7 @@ class TeamAgent(BaseAgent):
                     continue
                 done = last_verdict == "PASS" and state.complete() and not core.blocked
                 from .ui.validation import parse_target as _pt
-                acted_ch = {_pt(t[3:])[0] for t in state.actions & state.verified}
+                acted_ch = ({_pt(t[3:])[0] for t in state.actions} & {_pt(t[3:])[0] for t in state.verified if t.startswith('ui:')})
                 missing_mut = sorted(state.profile.mutations - acted_ch)
                 missing_outputs = sorted(state.profile.outputs - state.written)
                 copied_dirs = {t.rpartition("/")[0] + "/" for t in state.copied & state.verified}
