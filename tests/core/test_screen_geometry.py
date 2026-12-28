@@ -49,6 +49,17 @@ class ScreenGeometryTests(unittest.TestCase):
             self.line(60, y, 64, (0, 0, 238))
         self.assertLessEqual(len(self.read()["links"]), 24)
 
+    def test_detects_compact_filled_colored_button_without_wide_banner(self):
+        # Compact blue button at x=260..340, y=230..258 (80x28)
+        for y in range(230, 258):
+            self.line(260, y, 80, (30, 100, 210))
+        # Wide top header banner x=0..600, y=0..40 must NOT be classified as a button
+        for y in range(0, 40):
+            self.line(0, y, 600, (30, 100, 210))
+        out = self.read()
+        self.assertIn((300, 244, 80, 28), out["boxes"])
+        self.assertFalse(any(b[2] > 260 for b in out["boxes"]))
+
 
 class ScreenReaderTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_current_valid_geometry_reaches_prompt(self):

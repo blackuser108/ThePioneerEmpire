@@ -7,8 +7,8 @@ def screen_geometry(rgb, width, height):
     if not (0 < width <= 2560 and 0 < height <= 1600 and len(rgb) == width * height * 3):
         return {}
     stride = width * 3
-    links, edges = [], {}
-    # Horizontal runs of equal RGB pixels reveal underlines and panel edges.
+    links, edges, fills = [], {}, {}
+    # Horizontal runs of equal RGB pixels reveal underlines, panel edges, and filled buttons.
     runs = re.compile(rb'([\x00-\xdf][\x00-\xdf][\x00-\xff])\1{13,}')
     for y in range(height):
         row = rgb[y*stride:(y+1)*stride]
@@ -32,6 +32,14 @@ def screen_geometry(rgb, width, height):
                     ys = edges.setdefault(key, [])
                     if len(ys) < 7:
                         ys.append(y)
+            if 36 <= span <= 220 and 80 <= y < height - 35 and (max(color) - min(color)) >= 40:
+                fk = (x, span, color)
+                if fk in fills:
+                    lo_y, hi_y, cnt_y = fills[fk]
+                    if y <= hi_y + 2:
+                        fills[fk] = (lo_y, y, cnt_y + 1)
+                elif len(fills) < 512:
+                    fills[fk] = (y, y, 1)
     boxes, panel = [], None
     for (x, span, color), ys in edges.items():
         top, bottom = ys[0], ys[-1]
@@ -44,6 +52,12 @@ def screen_geometry(rgb, width, height):
                 and all(min(y-top, bottom-y) <= 2 for y in ys)
                 and (panel is None or span*(size+1) > panel[2]*panel[3])):
             panel = (x, top, span, size+1)
+    for (x, span, _c), (lo_y, hi_y, cnt_y) in fills.items():
+        bh = hi_y - lo_y + 1
+        if 20 <= bh <= 44 and cnt_y >= bh * 0.6:
+            cx, cy = x + span // 2, lo_y + bh // 2
+            if not any(abs(cx - bx) <= 12 and abs(cy - by) <= 12 for bx, by, _, _ in boxes):
+                boxes.append((cx, cy, span, bh))
     return {"links": links, "boxes": sorted(boxes, key=lambda a: (a[1], a[0]))[:12], "panel": panel}
 '''
 
