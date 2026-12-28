@@ -303,7 +303,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             cd_after_2 = adapter._model_cooldown["v-pro"] - t0
             self.assertGreaterEqual(cd_after_2, 20.0)
 
-    async def test_vision_turn_fallback_prefers_vswift_under_60k(self):
+    async def test_vision_turn_fallback_prefers_vflash_over_vswift(self):
         seen = []
 
         async def create(**kwargs):
@@ -318,9 +318,48 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             {"type": "text", "text": "click button"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
         ]}]
-        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             await adapter.complete(vis_msgs, max_tokens=256)
-        self.assertEqual(seen[-1], "v-swift")
+        self.assertEqual(seen[-1], "v-flash")
+
+    async def test_cooldown_aware_rotation_skips_cooled_vpro_and_picks_healthy_vflash(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if kwargs["model"] == "v-swift":
+                raise RateLimitError("429", retry_after=1)
+            if kwargs["model"] == "v-pro":
+                raise AssertionError("must not bounce back to cooled v-pro while v-flash is healthy")
+            return _ok_resp("ok-flash", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        adapter._model_cooldown["v-pro"] = time.monotonic() + 180.0
+        adapter._consec_429["v-pro"] = 5
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            resp = await adapter.complete([{"role": "user", "content": "text turn"}], max_tokens=128)
+        self.assertEqual(resp.id, "ok-flash")
+        self.assertEqual(seen[-1], "v-flash")
+        self.assertNotIn("v-pro", seen)
+
+    async def test_persistent_429_streak_escalates_cooldown_past_60s(self):
+        async def create(**kwargs):
+            if kwargs["model"] == "v-pro":
+                raise RateLimitError("429", retry_after=1)
+            return _ok_resp("ok-fb", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        adapter._consec_429["v-pro"] = 4
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            t0 = time.monotonic()
+            await adapter.complete([{"role": "user", "content": "quota"}], max_tokens=128)
+            cd = adapter._model_cooldown["v-pro"] - t0
+            self.assertGreaterEqual(cd, 150.0)
 
     async def test_api_connection_error_after_429_streak_retries_and_rotates_fallback(self):
         class APIConnectionError(Exception):

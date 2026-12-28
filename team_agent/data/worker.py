@@ -663,9 +663,32 @@ def _read_pdf_text(path):
     return ""
 
 
+def _safe_att_path(raw):
+    if (not isinstance(raw, str) or not raw.startswith("/tmp/web_att_")
+            or "/" in raw[len("/tmp/"):] or ".." in raw or "\\" in raw or "\0" in raw):
+        return None
+    tmp_root = (_FS_ROOT / "tmp").resolve()
+    target = _FS_ROOT / "tmp" / raw[len("/tmp/"):]
+    if _linked(target):
+        raise DataError("INVALID_INPUT", "symbolic-link paths are not allowed")
+    try:
+        resolved = target.resolve(strict=True)
+        resolved.relative_to(tmp_root)
+    except (OSError, ValueError) as exc:
+        raise DataError("INVALID_INPUT", "attachment file does not exist") from exc
+    if not resolved.is_file():
+        raise DataError("INVALID_INPUT", "path must be a regular file")
+    return resolved
+
+
 def _transform_input(raw):
-    path = _path(raw)
-    _track_source(path)
+    att = _safe_att_path(raw)
+    if att is not None:
+        path = att
+        _READ_SOURCES.add(raw)
+    else:
+        path = _path(raw)
+        _track_source(path)
     low = path.name.lower()
     suffix = path.suffix.lower()
     if low.endswith((".tar.gz", ".tgz", ".tar")):
@@ -749,6 +772,8 @@ _METHODS = set("""
     search match fullmatch findall sub finditer compile normalize
     isalnum isspace isnumeric islower isupper capitalize swapcase rfind
     insert remove reverse clear value loads dumps fromisoformat
+    sha256 md5 hexdigest encode decode
+    fromstring find findall findtext iter attrib text tag
 """.split())
 class _TableParser(HTMLParser):
     def __init__(self):
@@ -821,30 +846,42 @@ def _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024):
     try:
         with opener.open(req, timeout=15.0) as resp:
             ctype = resp.headers.get("Content-Type", "")
+            cdisp = resp.headers.get("Content-Disposition", "")
             data = resp.read(max_bytes + 1)
             if len(data) > max_bytes:
                 raise ValueError("web response exceeds size limit")
-            return data, ctype
+            return data, ctype, cdisp
     except urllib.error.HTTPError as exc:
         raise ValueError(f"HTTP {exc.code} for {parsed.path}") from exc
 
 
 def _web_get(url):
-    data, _ = _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024)
+    data, _, _ = _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024)
     return data.decode("utf-8", errors="replace")
 
 
-def _web_download(url):
-    data, ctype = _web_fetch_bytes(url, max_bytes=_MAX_FILE)
+def _web_download(url, _unused=None):
+    data, ctype, cdisp = _web_fetch_bytes(url, max_bytes=_MAX_FILE)
     ct = ctype.lower()
+    hint = (url + " " + cdisp).lower()
     if data.startswith(b"%PDF-") or "application/pdf" in ct:
         ext = ".pdf"
     elif data.startswith(b"\x89PNG\r\n\x1a\n") or "image/png" in ct:
         ext = ".png"
     elif data.startswith(b"\xff\xd8\xff") or "image/jpeg" in ct:
         ext = ".jpg"
-    elif data.lstrip().startswith(b"<") and ("xml" in ct or ".xml" in url.lower()):
+    elif data.lstrip().startswith(b"<") and ("xml" in ct or ".xml" in hint):
         ext = ".xml"
+    elif "csv" in ct or ".csv" in hint:
+        ext = ".csv"
+    elif "spreadsheetml" in ct or ".xlsx" in hint:
+        ext = ".xlsx"
+    elif "wordprocessingml" in ct or ".docx" in hint:
+        ext = ".docx"
+    elif "application/json" in ct or ".json" in hint:
+        ext = ".json"
+    elif "text/plain" in ct or ".txt" in hint:
+        ext = ".txt"
     else:
         ext = ".bin"
     sha = hashlib.sha256(data).hexdigest()[:12]
@@ -852,7 +889,9 @@ def _web_download(url):
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"web_att_{sha}{ext}"
     _write_atomic(out_path, data)
-    return f"/tmp/web_att_{sha}{ext}"
+    out_str = f"/tmp/web_att_{sha}{ext}"
+    _READ_SOURCES.add(out_str)
+    return out_str
 
 
 def _re_findall(pattern, text):
@@ -921,7 +960,7 @@ def _transform(inputs, params):
             if soft == resource.RLIM_INFINITY or soft > limit:
                 resource.setrlimit(key, (limit, hard))
     try:
-        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal", "csv", "unicodedata", "string", "functools", "copy", "gzip", "io", "html", "html.parser"})
+        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal", "csv", "unicodedata", "string", "functools", "copy", "gzip", "io", "html", "html.parser", "hashlib", "xml.etree.ElementTree"})
         tree = ast.parse(code)
         defined_funcs = set()
         imported_names = set()
@@ -949,7 +988,7 @@ def _transform(inputs, params):
                 raise DataError("INVALID_INPUT", f"private name forbidden: {node.id} (do not start names with '_')")
             if isinstance(node, ast.Attribute):
                 if node.attr.startswith("_"):
-                    raise DataError("INVALID_INPUT", "private attributes are forbidden")
+                    raise DataError("INVALID_INPUT", "private attributes are forbidden (use str(type(x)) instead of dunder attributes)")
                 if node.attr not in _METHODS and not (isinstance(node.value, ast.Name) and node.value.id in imported_names):
                     raise DataError("INVALID_INPUT", f"unsupported transform method: {node.attr}")
             if isinstance(node, ast.Call):
@@ -957,7 +996,7 @@ def _transform(inputs, params):
                         isinstance(node.func, ast.Name) and (node.func.id in _BUILTINS or node.func.id in defined_funcs or node.func.id in imported_names)):
                     fname = node.func.id if isinstance(node.func, ast.Name) else type(node.func).__name__
                     raise DataError("INVALID_INPUT", f"unsupported transform function: {fname} (use inputs[0] or read_file('/app/...'))")
-        _RUNTIME_SAFE_MODS = _SAFE_MODS | frozenset({"_strptime", "time", "locale", "calendar", "_locale", "zlib", "_compression", "encodings", "encodings.utf_8", "encodings.latin_1", "encodings.ascii"})
+        _RUNTIME_SAFE_MODS = _SAFE_MODS | frozenset({"_strptime", "time", "locale", "calendar", "_locale", "zlib", "_compression", "encodings", "encodings.utf_8", "encodings.latin_1", "encodings.ascii", "xml", "xml.etree", "_hashlib", "_elementtree", "pyexpat"})
         def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
             if level != 0 or name not in _RUNTIME_SAFE_MODS:
                 raise ImportError(f"import not allowed: {name}")
@@ -1249,6 +1288,10 @@ def _handle_local(req):
                 mutated = True
                 if _read_bytes(target) != payload:
                     raise DataError("VERIFY_FAILED", "copied bytes do not match")
+                digest = hashlib.sha256(payload).hexdigest()
+                return Result(version=req.version, call_id=req.call_id, success=True,
+                              data={"path": args.path, "verified": True},
+                              evidence=[f"Read back {Path(args.path).name}; output verified; sha256={digest}"], error=None)
             elif args.path.lower().endswith(".csv"):
                 payload = _csv_payload(args.content).encode("utf-8")
                 _write_atomic(target, payload)

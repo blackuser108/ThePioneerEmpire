@@ -19,7 +19,13 @@ except ImportError:  # offline test environments may not have the openai SDK ins
 
 _IMAGE_SCRIPT = """import base64,json,pathlib,shutil,struct,subprocess,sys
 p=pathlib.Path(sys.argv[1])
-grid=len(sys.argv)>2 and sys.argv[2]=='grid'
+grid='grid' in sys.argv[2:]
+mark=None
+for _a in sys.argv[2:]:
+    if _a.startswith('mark='):
+        _xy=_a[5:].split(',')
+        if len(_xy)==2:
+            mark=(int(_xy[0]),int(_xy[1]))
 r=p.resolve(strict=True)
 roots=(pathlib.Path('/app').resolve(),pathlib.Path('/tmp').resolve())
 if not any(r == root or root in r.parents for root in roots): raise SystemExit('image path outside task')
@@ -50,6 +56,14 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
             draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.16)','-draw',' '.join(blue_l),
                    '-stroke','rgba(255,0,0,0.40)','-draw',' '.join(red_l),
                    '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13','-draw',' '.join(txt_l)]
+            if mark and 0<=mark[0]<=w and 0<=mark[1]<=h:
+                mx,my=mark
+                lx=min(max(4,mx+18),max(4,w-110))
+                ly=max(16,my-10)
+                draws+=['-strokewidth','3','-stroke','rgba(0,210,0,0.95)','-fill','none',
+                        '-draw',f'circle {mx},{my} {mx+14},{my} line {max(0,mx-22)},{my} {min(w,mx+22)},{my} line {mx},{max(0,my-22)} {mx},{min(h,my+22)}',
+                        '-stroke','none','-fill','rgba(0,180,0,0.98)','-pointsize','14',
+                        '-draw',f'text {lx},{ly} "MISS {mx},{my}"']
             out=subprocess.check_output(['convert',str(r),*draws,'-quality','90','jpeg:-'],timeout=5)
             if out.startswith(b'\\xff\\xd8\\xff') and len(out)<=4194304:
                 b=out
@@ -134,11 +148,14 @@ class HarborAdapter:
             stderr = _value(result, "stderr", "")
         return int(code), _text(stdout), _text(stderr)
 
-    async def _image_url(self, path, timeout_ms, *, grid=False):
+    async def _image_url(self, path, timeout_ms, *, grid=False, mark=None):
         if (not isinstance(path, str) or not path.startswith(("/app/", "/tmp/"))
                 or "\\" in path or ".." in path.split("/")):
             raise ValueError("image path must be a normalized /app or /tmp path")
-        command = "python3 -c " + shlex.quote(_IMAGE_SCRIPT) + " " + shlex.quote(path) + (" grid" if grid else "")
+        extra = (" grid" if grid else "")
+        if isinstance(mark, tuple) and len(mark) == 2:
+            extra += f" mark={int(mark[0])},{int(mark[1])}"
+        command = "python3 -c " + shlex.quote(_IMAGE_SCRIPT) + " " + shlex.quote(path) + extra
         code, stdout, stderr = await self.exec(command, timeout_ms)
         if code:
             raise ValueError(f"image read failed: {stderr[:300]}")
@@ -161,13 +178,14 @@ class HarborAdapter:
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
         est_in = max(1, self.budget._estimate(payload))
+        has_img = any(isinstance(m.get("content"), list) for m in messages)
         now = time.monotonic()
         need_128k_init = (est_in + max_tokens) > 60_000
         init_fallbacks = [
             m for m in allowed_env
             if m != active_model and (not need_128k_init or _model_context_limit(m) >= 128_000)
         ]
-        init_fallbacks.sort(key=_fallback_sort_key)
+        init_fallbacks.sort(key=lambda m: _fallback_sort_key(m, has_img=has_img))
         if self._model_cooldown.get(active_model, 0.0) > now:
             healthy = next((m for m in init_fallbacks if self._model_cooldown.get(m, 0.0) <= now), None)
             if healthy:
@@ -194,7 +212,7 @@ class HarborAdapter:
                 m for m in allowed_env
                 if m != active_model and (not need_128k or _model_context_limit(m) >= 128_000)
             ]
-            fallbacks.sort(key=_fallback_sort_key)
+            fallbacks.sort(key=lambda m: _fallback_sort_key(m, has_img=has_img))
             non_429_errors = 0
             for attempt, delay in enumerate((1.5, 4.0, 8.0, 14.0, 22.0, 32.0, None)):
                 left = self.remaining_ms()
@@ -244,22 +262,32 @@ class HarborAdapter:
                             except ValueError:
                                 pass
                         cur_model = kwargs.get("model", active_model)
+                        now_r = time.monotonic()
                         if name == "RateLimitError":
-                            # Exponential cooldown avoids re-hitting a throttled model every turn.
+                            # Escalate cooldown up to 240s on persistent streaks (e.g. per-model daily quota).
                             streak = self._consec_429.get(cur_model, 0) + 1
                             self._consec_429[cur_model] = streak
-                            base_cd = min(60.0, 12.0 * (2 ** min(streak - 1, 2)))
-                            self._model_cooldown[cur_model] = time.monotonic() + min(60.0, max(wait, base_cd))
+                            base_cd = min(240.0, 12.0 * (2 ** min(streak - 1, 4)))
+                            self._model_cooldown[cur_model] = now_r + min(240.0, max(wait, base_cd))
                         wait = max(1.0, wait * random.uniform(0.75, 1.35))
                         rem_ms = self.remaining_ms()
-                        # Retry active_model once unless it is already in a 429 streak or deadline is tight.
+                        # Retry primary once on a fresh blip unless already in a streak, non-429, or tight deadline.
+                        switched_healthy = False
                         if fallbacks and name in _transient and (
                             attempt >= 1
                             or name in ("APIConnectionError", "InternalServerError", "ServiceUnavailableError")
                             or (name == "RateLimitError" and (self._consec_429.get(cur_model, 0) >= 2 or rem_ms <= int((wait + 15) * 1000)))
                         ):
-                            other = [m for m in fallbacks if m != cur_model] or fallbacks
-                            kwargs["model"] = other[0]
+                            candidates = [m for m in fallbacks if m != cur_model] or list(fallbacks)
+                            candidates.sort(key=lambda m: (
+                                1 if self._model_cooldown.get(m, 0.0) > now_r else 0,
+                                self._consec_429.get(m, 0),
+                                _fallback_sort_key(m, has_img=has_img),
+                            ))
+                            kwargs["model"] = candidates[0]
+                            if kwargs["model"] != cur_model and self._model_cooldown.get(kwargs["model"], 0.0) <= now_r:
+                                switched_healthy = True
+                                wait = min(wait, random.uniform(0.35, 0.75))
                         if rem_ms > int((wait + 15) * 1000):
                             await asyncio.sleep(wait)
                             continue
@@ -349,9 +377,15 @@ def _is_model_role(model, role):
     return isinstance(model, str) and (model == role or model.endswith("/" + role))
 
 
-def _fallback_sort_key(model):
+def _fallback_sort_key(model, *, has_img=False):
     if _is_model_role(model, "v-pro"):
         return 0
+    if has_img:
+        if _is_model_role(model, "v-flash"):
+            return 1
+        if _is_model_role(model, "v-swift"):
+            return 2
+        return 3
     if _is_model_role(model, "v-swift"):
         return 1
     if _is_model_role(model, "v-flash"):

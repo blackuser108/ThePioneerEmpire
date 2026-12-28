@@ -426,7 +426,8 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
                           evidence=["ok"], error=None)
         async def fake_data(req, ctx):
             return Result(version="2.1", call_id=req.call_id, success=True,
-                          data={"path": req.args.path, "verified": True}, evidence=["ok"], error=None)
+                          data={"path": req.args.path, "verified": True},
+                          evidence=["Read back out.pdf; output verified; sha256=deadbeef1234"], error=None)
         async def fake_qa(req, ctx):
             raise AssertionError("qa handler must NOT be called for unwritten bogus artifact")
 
@@ -540,6 +541,130 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res.get("ok"), res)
         self.assertIn("readback", res)
         self.assertEqual(seen, [("POST", "http://mail.local:8080/erp"), ("GET", "http://mail.local:8080/erp?m=thu&sent=1")])
+
+    def test_tool_arguments_parses_stringified_json_params_and_inputs(self):
+        from team_agent.agent import _tool_arguments
+        raw = json.dumps({
+            "engine": "python",
+            "task": "parse_mail",
+            "inputs": '["/app/files/a.csv"]',
+            "params": '{"operation": "transform", "code": "result = 42"}',
+        })
+        parsed = _tool_arguments("data.run", raw)
+        self.assertEqual(parsed["inputs"], ["/app/files/a.csv"])
+        self.assertEqual(parsed["params"], {"operation": "transform", "code": "result = 42"})
+
+    def test_worker_read_file_supports_tmp_web_att_and_xml_et_and_hashlib_and_2arg_download(self):
+        import subprocess, sys, tempfile
+        from team_agent.data.worker import WORKER
+
+        with tempfile.TemporaryDirectory() as td:
+            root_d = Path(td)
+            (root_d / "app" / "files").mkdir(parents=True)
+            (root_d / "tmp").mkdir(parents=True)
+            att = root_d / "tmp" / "web_att_deadbeef1234.xml"
+            att.write_text("<HDon><SHDon>0000800</SHDon></HDon>", encoding="utf-8")
+            csv_att = root_d / "tmp" / "web_att_cafebabe1234.csv"
+            csv_att.write_text("sku,qty\nA1,5\n", encoding="utf-8")
+
+            code = (
+                "import hashlib\n"
+                "import xml.etree.ElementTree as ET\n"
+                "xml_txt = read_file('/tmp/web_att_deadbeef1234.xml')\n"
+                "root = ET.fromstring(xml_txt)\n"
+                "sh = root.findtext('SHDon')\n"
+                "csv_data = read_file('/tmp/web_att_cafebabe1234.csv')\n"
+                "digest = hashlib.sha256(sh.encode('utf-8')).hexdigest()[:8]\n"
+                "result = {'sh': sh, 'rows': csv_data['rows'], 'h': digest}\n"
+            )
+            payload = {
+                "version": "2.1", "call_id": "c-att",
+                "args": {"tool": "data.run", "engine": "python", "task": "parse", "inputs": [],
+                         "params": {"operation": "transform", "code": code}},
+            }
+            runner = WORKER.replace('_FS_ROOT = Path("/")', f'_FS_ROOT = Path({str(root_d)!r})')
+            proc = subprocess.run([sys.executable, "-c", runner, json.dumps(payload)],
+                                  capture_output=True, text=True, check=True)
+            out = json.loads(proc.stdout)
+            self.assertTrue(out["success"], out)
+            val = out["data"]["result"]["value"]
+            self.assertEqual(val["sh"], "0000800")
+            self.assertEqual(val["rows"], [["A1", "5"]])
+            self.assertEqual(len(val["h"]), 8)
+            self.assertIn("/tmp/web_att_deadbeef1234.xml", out["data"].get("sources", []))
+
+    async def test_agent_marks_missed_gui_click_and_hints_copy_auto_verified(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Failure, Result
+        from team_agent.core import Core
+
+        instr = "Mở màn hình desktop ảo http://gui.local:8000 để xử lý và sao chép tệp vào `/app/output/out.pdf`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "gui.local:desktop"})]),
+            resp("r2", calls=[mkc("c2", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "215,400",
+                "expected_before": "gui.local|screen:aaa", "expected_after": "screen_changed", "operation_id": "op1",
+            })]),
+            resp("r3", calls=[mkc("c3", "data_write", {
+                "path": "/app/output/out.pdf", "content": {"operation": "copy"}, "source": "/app/ho_so/a.pdf",
+            })]),
+            resp("r4", content="done"),
+        ]
+        seen_msgs = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                seen_msgs.append(kwargs["messages"])
+                return responses.pop(0) if responses else resp("r-end", content="done")
+
+        exec_cmds = []
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                exec_cmds.append(command)
+                import base64
+                png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32).decode("ascii")
+                return 0, json.dumps({"mime": "image/png", "data": png}), ""
+
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.observe":
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "gui.local|screen:aaa", "elements": [], "screenshot_path": "/tmp/s1.png"},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=False, data={}, evidence=[],
+                          error=Failure(code="VERIFY_FAILED", message="screen unchanged after GUI click (still 'gui.local|screen:aaa')", retryable=True))
+
+        async def fake_data(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"path": req.args.path, "verified": True},
+                          evidence=["Read back out.pdf; output verified; sha256=deadbeef1234"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"ui": fake_ui, "data": fake_data}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            self.assertTrue(any("mark=215,400" in cmd for cmd in exec_cmds), exec_cmds)
+            last_msgs = seen_msgs[-1]
+            tool_msgs = [m["content"] for m in last_msgs if m.get("role") == "tool"]
+            self.assertTrue(any("deadbeef1234" in c and "qa_verify" in c for c in tool_msgs), tool_msgs)
 
 if __name__ == "__main__":
     unittest.main()

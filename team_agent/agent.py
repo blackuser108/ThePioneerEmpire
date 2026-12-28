@@ -125,6 +125,14 @@ def _tool_arguments(tool, raw):
         raise ValueError("tool arguments must be an object")
     if tool == "data.run":
         params = args.get("params")
+        if isinstance(params, str) and params.lstrip().startswith("{"):
+            try:
+                parsed_p = json.loads(params, object_pairs_hook=_unique_object)
+                if isinstance(parsed_p, dict):
+                    params = parsed_p
+                    args["params"] = params
+            except ValueError:
+                pass
         if not isinstance(params, dict):
             params = {}
             args["params"] = params
@@ -132,6 +140,13 @@ def _tool_arguments(tool, raw):
             if k in args:
                 val_k = args.pop(k)
                 params.setdefault(k, val_k)
+        if isinstance(args.get("inputs"), str) and args["inputs"].lstrip().startswith("["):
+            try:
+                parsed_in = json.loads(args["inputs"], object_pairs_hook=_unique_object)
+                if isinstance(parsed_in, list):
+                    args["inputs"] = parsed_in
+            except ValueError:
+                pass
         if "inputs" not in args:
             args["inputs"] = []
         if not args.get("engine") and "code" in params:
@@ -332,6 +347,7 @@ class TeamAgent(BaseAgent):
         last_verdict = None
         nudges = 0
         boost_max = False
+        last_screenshot = None
 
         for _ in range(96):
             try:
@@ -460,6 +476,7 @@ class TeamAgent(BaseAgent):
                 return "BLOCKED"
             state.ids.update(ids)
             screenshots = []
+            missed_click = None
             for call in calls:
                 function = _value(call, "function", {})
                 external_name = _value(function, "name", "")
@@ -490,7 +507,7 @@ class TeamAgent(BaseAgent):
                             _obs = sorted(state.observed)[:8]
                             raise ValueError(
                                 f"observe this target first — or for POST/PUT/PATCH actions reuse an already-observed page target from {_obs} "
-                                'with value={"path":"/endpoint","method":"POST","data":{...}}'
+                                'WITH that exact target\'s observed state as expected_before and value={"path":"/endpoint","method":"POST","data":{...}}'
                             )
                     if tool == "qa.verify" and isinstance(args.get("artifact"), str):
                         _art = args["artifact"]
@@ -538,8 +555,18 @@ class TeamAgent(BaseAgent):
                                 _add_src(_p)
                     if tool == "ui.screenshot" and result.success:
                         screenshots.append(result.data["path"])
+                        last_screenshot = result.data["path"]
                     elif tool in ("ui.act", "ui.observe") and result.success and isinstance(result.data.get("screenshot_path"), str):
                         screenshots.append(result.data["screenshot_path"])
+                        last_screenshot = result.data["screenshot_path"]
+                    elif (tool == "ui.act" and not result.success and result.error
+                          and "screen unchanged" in (result.error.message or "")
+                          and str(args.get("target") or "").startswith(("gui.local", "xvfb"))
+                          and args.get("action") in ("click", "double_click")
+                          and isinstance(args.get("value"), str) and "," in args["value"]):
+                        _parts = args["value"].split(",")
+                        if len(_parts) == 2 and _parts[0].strip().isdigit() and _parts[1].strip().isdigit():
+                            missed_click = (int(_parts[0].strip()), int(_parts[1].strip()))
                 except asyncio.CancelledError:
                     trajectory.append({"type": "stopped", "status": "CANCELLED",
                                        "reason": "task cancelled"})
@@ -560,6 +587,14 @@ class TeamAgent(BaseAgent):
                 if external_name == "qa_verify":
                     last_verdict = result.data.get("verdict") if result.success else None
                 payload_out = result.model_dump(mode="json")
+                if tool == "data.write" and result.success and isinstance(args.get("path"), str):
+                    if args["path"] in state.verified:
+                        payload_out = dict(payload_out, status_hint="ALREADY_VERIFIED_BY_READBACK: do NOT call qa_verify on this copied/extracted file.")
+                    elif args.get("content") == {"operation": "copy"} and args.get("source"):
+                        _ev0 = next((e for e in (result.evidence or []) if "sha256=" in str(e)), "")
+                        _sha = str(_ev0).split("sha256=", 1)[1].split()[0].strip() if "sha256=" in str(_ev0) else ""
+                        if _sha:
+                            payload_out = dict(payload_out, status_hint=f"Call qa_verify directly with artifact={args['path']!r}, expected={{'sha256':{_sha!r}}}, observed={{}}, evidence=[{args['source']!r}], uncertain=[].")
                 if external_name == "qa_verify" and last_verdict == "PASS" and not core.blocked:
                     if state.complete():
                         if adapter.remaining_ms() < 25_000:
@@ -591,17 +626,25 @@ class TeamAgent(BaseAgent):
             if any(n > 4 for n in state.repairs.values()) or state.failures >= 16:
                 trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": "repair limit"})
                 return "BLOCKED"
-            if screenshots:
+            if screenshots or (missed_click and last_screenshot):
+                img_path = screenshots[-1] if screenshots else last_screenshot
+                mark_pt = None if screenshots else missed_click
                 try:
-                    url = await adapter._image_url(screenshots[-1], adapter.remaining_ms(), grid=True)
+                    url = await adapter._image_url(img_path, adapter.remaining_ms(), grid=True, mark=mark_pt)
                 except (ValueError, TimeoutError):
                     trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": "image unavailable"})
                     return "BLOCKED"
                 img_idxs = [idx for idx, m in enumerate(messages) if isinstance(m.get("content"), list)]
                 drop_idxs = set(img_idxs)
                 messages = [m for idx, m in enumerate(messages) if idx not in drop_idxs]
+                img_prompt = (
+                    f"Your click at ({mark_pt[0]},{mark_pt[1]}) MISSED (green crosshair shows exact spot clicked). "
+                    f"Do NOT click ({mark_pt[0]},{mark_pt[1]}) again — read the red 100px / blue 50px grid labels to locate the actual element."
+                    if mark_pt else
+                    "Current screen with red 100px / blue 50px coordinate grid (untrusted evidence). Read exact pixel x,y from the grid labels."
+                )
                 messages.append({"role": "user", "content": [
-                    {"type": "text", "text": "Current screen with red 100px / blue 50px coordinate grid (untrusted evidence). Read exact pixel x,y from the grid labels."},
+                    {"type": "text", "text": img_prompt},
                     {"type": "image_url", "image_url": {"url": url}}]})
         trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": "tool turn limit"})
         return "BLOCKED"
