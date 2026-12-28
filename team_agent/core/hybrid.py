@@ -143,16 +143,17 @@ class RunState:
             else:
                 self.verified.discard(target)
                 issues = result.data.get("issues") if (result.success and isinstance(result.data, dict)) else []
+                non_hint = [iss for iss in issues if not str(iss).startswith("hint:")]
                 citation_only = (
                     result.success
                     and result.data.get("verdict") == "BLOCKED"
-                    and bool(issues)
+                    and bool(non_hint)
                     and all(
                         any(tok in str(iss) for tok in (
                             "expected has no independent source",
                             "not an independent input",
                         ))
-                        for iss in issues
+                        for iss in non_hint
                     )
                 )
                 if citation_only:

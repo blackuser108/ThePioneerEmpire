@@ -401,5 +401,86 @@ class D3RuntimeAndCompletionTests(unittest.IsolatedAsyncioTestCase):
         for i in range(5):
             self.assertIn(f"DOC_RULE_{i}_MARKER", blob)
 
+    async def test_ui_subset_readback_tolerates_blinking_cursor_screen_hash_drift(self):
+        from team_agent import qa
+
+        class Ctx:
+            sources = set()
+            instruction = "Mở màn hình :99 và nhập thông tin hóa đơn rồi bấm Lưu đáp án."
+            async def readback(self, target, timeout_ms):
+                return {"state": "window:2097202|screen:f34b38d91d1b", "elements": [{"id": "2097202", "role": "window", "text": "2097202"}]}
+
+        req_ok = Request(
+            version="2.1", call_id="ui-blink-ok", timeout_ms=5000,
+            args={
+                "tool": "qa.verify",
+                "artifact": "ui:xvfb:99:current",
+                "expected": {"state": "window:2097202|screen:267ee0936cd8"},
+                "observed": {},
+                "evidence": ["instruction:Mở màn hình :99 và nhập thông tin hóa đơn"],
+                "uncertain": [],
+                "mode": "subset",
+            },
+        )
+        res_ok = check(req_ok, await qa.handle(req_ok, Ctx()))
+        self.assertEqual(res_ok.data["verdict"], "PASS", res_ok.data)
+
+        req_wrong_win = Request(
+            version="2.1", call_id="ui-blink-bad", timeout_ms=5000,
+            args={
+                "tool": "qa.verify",
+                "artifact": "ui:xvfb:99:current",
+                "expected": {"state": "window:9999999|screen:267ee0936cd8"},
+                "observed": {},
+                "evidence": ["instruction:Mở màn hình :99 và nhập thông tin hóa đơn"],
+                "uncertain": [],
+                "mode": "subset",
+            },
+        )
+        res_bad = check(req_wrong_win, await qa.handle(req_wrong_win, Ctx()))
+        self.assertEqual(res_bad.data["verdict"], "REPAIR", res_bad.data)
+
+    def test_hybrid_citation_only_ignores_hint_entries_in_issues(self):
+        profile = TaskProfile.parse("Mở màn hình :99 và bấm Lưu đáp án.")
+        st = RunState(profile)
+        st.record(
+            "qa.verify",
+            {"artifact": "ui:xvfb:99:current", "mode": "subset"},
+            SimpleNamespace(success=True, data={
+                "verdict": "BLOCKED",
+                "issues": [
+                    "uncertain: not an independent input (invalid='/tmp/ui_xvfb_1.png')",
+                    "hint: for ui: targets pass mode='subset', expected={'state': 'window:1|screen:aaaa1111'}, observed={}",
+                ],
+            }),
+        )
+        self.assertEqual(st.citation_retries.get("ui:xvfb:99:current"), 1)
+        self.assertEqual(st.repairs.get("ui:xvfb:99:current", 0), 0)
+
+    async def test_qa_verify_invalid_path_on_pure_gui_hints_instruction_excerpt(self):
+        from team_agent import qa
+
+        class Ctx:
+            sources = set()
+            instruction = "Mở màn hình :99 và nhập thông tin hóa đơn rồi bấm Lưu đáp án."
+            async def readback(self, target, timeout_ms):
+                return {"state": "window:2097202|screen:f34b38d91d1b", "elements": []}
+
+        req = Request(
+            version="2.1", call_id="ui-ev-hint", timeout_ms=5000,
+            args={
+                "tool": "qa.verify",
+                "artifact": "ui:xvfb:99:current",
+                "expected": {"state": "window:2097202|screen:f34b38d91d1b"},
+                "observed": {},
+                "evidence": ["/tmp/ui_xvfb_1.png"],
+                "uncertain": [],
+                "mode": "subset",
+            },
+        )
+        res = check(req, await qa.handle(req, Ctx()))
+        self.assertEqual(res.data["verdict"], "BLOCKED", res.data)
+        self.assertIn("instruction:", " ".join(res.data["issues"]))
+
 if __name__ == "__main__":
     unittest.main()

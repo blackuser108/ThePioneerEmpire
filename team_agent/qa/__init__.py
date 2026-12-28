@@ -99,7 +99,7 @@ async def _blocked_uncertain(a, ctx):
         if (not text.startswith(("/app/", "/tmp/web_att_")) or text.startswith("/app/output/") or "/." in text
                 or "//" in text or "api-keys.json" in text
                 or (known_sources is not None and text not in known_sources)):
-            hint = f" (invalid={text!r}; use read input files like {known!r})" if known else f" (invalid={text!r})"
+            hint = f" (invalid={text!r}; use read input files like {known!r})" if known else (f" (invalid={text!r}; use evidence=[{sample!r}])" if sample else f" (invalid={text!r})")
             out.append("not an independent input" + hint)
             continue
         try:

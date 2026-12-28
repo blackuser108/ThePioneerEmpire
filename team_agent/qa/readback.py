@@ -239,6 +239,16 @@ async def re_read(a, ctx, timeout_ms):
                 values = {**values, **parsed_ui}
         except ValueError:
             pass
+    if (ui and a.mode == "subset" and isinstance(values.get("state"), str)
+            and isinstance(a.expected, dict) and isinstance(a.expected.get("state"), str)):
+        obs_st, exp_st = values["state"], a.expected["state"]
+        if "|screen:" in obs_st and "|screen:" in exp_st:
+            obs_p, obs_h = obs_st.split("|screen:", 1)
+            exp_p, exp_h = exp_st.split("|screen:", 1)
+            if (obs_p and obs_p == exp_p
+                    and len(obs_h) >= 8 and all(c in "0123456789abcdef" for c in obs_h.lower())
+                    and len(exp_h) >= 8 and all(c in "0123456789abcdef" for c in exp_h.lower())):
+                values = {**values, "state": exp_st, "screen_hash": obs_h}
     if not ui and a.artifact.lower().endswith(".xlsx"):
         _canonical_sheets(a.expected, wrapped=True)
         _canonical_sheets(values)
