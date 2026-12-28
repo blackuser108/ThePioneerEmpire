@@ -1156,8 +1156,8 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("h//2", _IMAGE_SCRIPT)
         self.assertNotIn("w//2", _IMAGE_SCRIPT)
-        self.assertIn("rgba(255,0,0,0.32)", _IMAGE_SCRIPT)
-        self.assertIn("rgba(0,80,255,0.14)", _IMAGE_SCRIPT)
+        self.assertIn("rgba(255,0,0,0.20)", _IMAGE_SCRIPT)
+        self.assertIn("rgba(0,80,255,0.09)", _IMAGE_SCRIPT)
         self.assertIn("blue_txt", _IMAGE_SCRIPT)
         self.assertIn("'png:-'", _IMAGE_SCRIPT)
         self.assertIn("460800", _IMAGE_SCRIPT)
@@ -1420,6 +1420,95 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
                 r = await adapter.complete([{"role": "user", "content": "hi"}], 100)
             self.assertEqual(r.id, "ok1")
             self.assertEqual(calls, ["m-primary", "m-fallback"])
+
+    def test_profile_rejects_string_for_instruction_json_array_key(self):
+        from team_agent.core.hybrid import TaskProfile
+
+        instr = (
+            "Ghi `/app/output/answer.json`:\n```json\n"
+            '{"items": ["A"], "optional_list": ["B"] | null, "code": "OK"}\n```'
+        )
+        prof = TaskProfile.parse(instr)
+        # Valid list passes
+        prof.guard("data.write", {"path": "/app/output/answer.json", "content": {"items": [], "optional_list": None, "code": "OK"}})
+        # String instead of array is rejected generically
+        with self.assertRaises(ValueError):
+            prof.guard("data.write", {"path": "/app/output/answer.json", "content": {"items": "Không", "optional_list": [], "code": "OK"}})
+        # Null for non-nullable array key is rejected
+        with self.assertRaises(ValueError):
+            prof.guard("data.write", {"path": "/app/output/answer.json", "content": {"items": None, "optional_list": [], "code": "OK"}})
+
+    def test_grid_alpha_softened_and_prompt_copies_sender_from_opened_email(self):
+        from team_agent.core.harbor_adapter import _IMAGE_SCRIPT
+        from team_agent.core.hybrid import TaskProfile
+        from team_agent.core.prompts import build_system_prompt
+
+        self.assertIn("rgba(255,0,0,0.20)", _IMAGE_SCRIPT)
+        self.assertIn("rgba(0,80,255,0.09)", _IMAGE_SCRIPT)
+        p_gui = TaskProfile.parse("Mở hộp thư trên Chromium tại http://gui.local:8000 để trả lời và ghi `/app/output/answer.json`.")
+        prompt = build_system_prompt(p_gui)
+        self.assertIn("From/Người gửi", prompt)
+
+    async def test_agent_warns_once_before_ctrl_w_on_gui_local_screen(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở hộp thư trên Chromium tại http://gui.local:8000."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "gui.local:desktop"})]),
+            resp("r2", calls=[mkc("c2", "ui_act", {
+                "target": "gui.local:desktop", "action": "key", "value": "ctrl+w",
+                "expected_before": "gui.local|screen:abc", "expected_after": "screen_changed", "operation_id": "op1",
+            })]),
+            resp("r3", calls=[mkc("c3", "ui_act", {
+                "target": "gui.local:desktop", "action": "key", "value": json.dumps({"sequence": ["ctrl+w"]}),
+                "expected_before": "gui.local|screen:abc", "expected_after": "screen_changed", "operation_id": "op2",
+            })]),
+            resp("r4", content="done"),
+        ]
+        dispatched = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else resp("r-stop", content="done")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                dispatched.append(req.args.operation_id)
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:abc", "elements": [{"id": "d", "role": "window", "text": "x"}]},
+                          evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"ui": fake_ui}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            self.assertEqual(dispatched, ["op2"])
 
 if __name__ == "__main__":
     unittest.main()

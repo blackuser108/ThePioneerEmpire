@@ -24,6 +24,8 @@ class TaskProfile:
     output_dirs: frozenset[str] = frozenset()
     mutations: frozenset[str] = frozenset()
     gui_no_local_docs: bool = False
+    array_keys: frozenset[str] = frozenset()
+    non_null_array_keys: frozenset[str] = frozenset()
 
     @classmethod
     def parse(cls, instruction):
@@ -50,7 +52,26 @@ class TaskProfile:
             channels == {"gui.local"}
             and not re.search(r"/app/(?:files|ho_so|config|logs|backup|chia_se|du_lieu_cu)\b", instruction, re.I)
         )
-        return cls(frozenset(channels), outputs, forbid, dirs, frozenset(out_dirs), frozenset(mutations), gui_no_local_docs)
+        arr_keys, non_null_arr = set(), set()
+        for blk in re.findall(r"```json\s*(\{.*?\})\s*```", instruction, re.S | re.I):
+            for km in re.finditer(r'"([A-Za-z_][\w-]*)"\s*:\s*\[', blk):
+                kname = km.group(1)
+                depth = 1
+                pos = km.end()
+                while pos < len(blk) and depth > 0:
+                    ch_b = blk[pos]
+                    if ch_b == "[":
+                        depth += 1
+                    elif ch_b == "]":
+                        depth -= 1
+                    pos += 1
+                arr_keys.add(kname)
+                if not re.match(r"\s*\|\s*null\b", blk[pos:pos + 24], re.I):
+                    non_null_arr.add(kname)
+        return cls(
+            frozenset(channels), outputs, forbid, dirs, frozenset(out_dirs),
+            frozenset(mutations), gui_no_local_docs, frozenset(arr_keys), frozenset(non_null_arr),
+        )
 
     def guard(self, tool, args):
         if tool == "data.write":
@@ -78,6 +99,12 @@ class TaskProfile:
                 pass
             elif (self.outputs or self.copy_dirs or self.output_dirs) and path not in self.outputs:
                 raise ValueError("outside instructed outputs")
+            if isinstance(path, str) and path.lower().endswith(".json") and isinstance(args.get("content"), dict) and self.array_keys:
+                for kname, kval in args["content"].items():
+                    if kname in self.array_keys and isinstance(kval, str):
+                        raise ValueError(f"JSON key {kname!r} must be a JSON array [...] per instruction schema (use [] when empty, never {kval!r})")
+                    if kname in self.non_null_array_keys and kval is None:
+                        raise ValueError(f"JSON key {kname!r} must be a JSON array [...] per instruction schema (use [] when empty, never null)")
         target = args.get("target") if tool.startswith("ui.") else None
         artifact = args.get("artifact")
         if tool == "qa.verify" and isinstance(artifact, str) and artifact.startswith("ui:"):

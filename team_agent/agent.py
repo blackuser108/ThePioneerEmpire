@@ -354,6 +354,7 @@ class TeamAgent(BaseAgent):
         web_obs_count = {}
         taskbar_warned = set()
         taskbar_clicks = 0
+        ctrlw_warned = set()
 
         for _ in range(96):
             try:
@@ -564,6 +565,17 @@ class TeamAgent(BaseAgent):
                                         'For HTML text links (<a href>), you can use action="key" {"sequence":["ctrl+f","ctrl+a","backspace","type:<exact link text>","escape","return"]}; '
                                         "on a PDF tab press 'ctrl+w'; to go back press 'alt+left'; or shift coordinates >=30px using the green crosshair and red 100px grid."
                                     )
+                        elif (str(args["target"]).startswith("gui.local")
+                                and args.get("action") == "key"
+                                and isinstance(args.get("value"), str) and "ctrl+w" in args["value"].lower()
+                                and isinstance(args.get("expected_before"), str)
+                                and args["expected_before"] not in ctrlw_warned):
+                            ctrlw_warned.add(args["expected_before"])
+                            raise ValueError(
+                                "Ctrl+W CLOSES CHROMIUM and destroys the session if only 1 tab is open! "
+                                "To return from an email or record page, use the in-app nav/breadcrumb link (e.g. 'Thư'/'Danh sách') or 'alt+left'. "
+                                "ONLY retry Ctrl+W if you visually see 2+ separate tabs at the very top bar (y=0..35)."
+                            )
                         elif (str(args["target"]).startswith(("gui.local", "xvfb"))
                                 and args.get("action") == "key"
                                 and isinstance(args.get("value"), str) and "ctrl+f" in args["value"].lower()

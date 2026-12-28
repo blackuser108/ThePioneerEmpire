@@ -49,23 +49,38 @@ def screen_geometry(rgb, width, height):
 
 
 def geometry_hint(value, width, height):
-    """Accept only bounded coordinates, never text from the environment."""
+    """Accept only bounded center coordinates, never text or ambiguous w/h tuples."""
     if not isinstance(value, dict):
         return ""
     parts = []
-    for key, label, count, limit in (
-        ("links", "Possible underlined links (center x,y)", 2, 24),
-        ("boxes", "Possible boxes (center x,y,width,height)", 4, 12),
-    ):
-        rows = value.get(key)
-        if not isinstance(rows, list):
-            continue
-        coords = [str(tuple(row)) for row in rows[:limit]
-                  if isinstance(row, list) and len(row) == count
-                  and all(type(n) is int and 0 <= n < bound
-                          for n, bound in zip(row, (width, height, width, height)))]
+    rows = value.get("links")
+    if isinstance(rows, list):
+        coords = [f"({row[0]}, {row[1]})" for row in rows[:24]
+                  if isinstance(row, list) and len(row) == 2
+                  and all(type(n) is int and 0 <= n < bound for n, bound in zip(row, (width, height)))]
         if coords:
-            parts.append(label + " " + " ".join(coords))
+            parts.append("Possible underlined links (center x,y) " + " ".join(coords))
+    boxes = value.get("boxes")
+    if isinstance(boxes, list):
+        inputs, textareas, buttons = [], [], []
+        for row in boxes[:12]:
+            if (isinstance(row, list) and len(row) == 4
+                    and all(type(n) is int and 0 <= n < bound
+                            for n, bound in zip(row, (width, height, width, height)))):
+                cx, cy, bw, bh = row
+                pt = f"({cx}, {cy})"
+                if bw >= 80 and bh >= 29:
+                    textareas.append(pt)
+                elif bw >= 60 and bh < 29:
+                    inputs.append(pt)
+                elif 16 <= bh <= 36:
+                    buttons.append(pt)
+        if inputs:
+            parts.append("Possible input centers (x,y) " + " ".join(inputs))
+        if textareas:
+            parts.append("Possible textarea centers (x,y) " + " ".join(textareas))
+        if buttons:
+            parts.append("Possible button centers (x,y - click only, NEVER type into) " + " ".join(buttons))
     if not parts:
         return ""
-    return "\nCurrent screen only. Match each candidate to its visible label before acting. " + ". ".join(parts)
+    return "\nCurrent screen only (exact center pixels, do NOT add w/2). Match each candidate to its visible label before acting. " + ". ".join(parts)

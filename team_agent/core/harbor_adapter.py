@@ -70,8 +70,8 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
                 else:
                     blue_l.append(f'line 0,{y} {w},{y}')
                     blue_txt+=[f'text 2,{y-2} "{y}"',f'text {w-28},{y-2} "{y}"']
-            draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.14)','-draw',' '.join(blue_l),
-                   '-stroke','rgba(255,0,0,0.32)','-draw',' '.join(red_l),
+            draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.09)','-draw',' '.join(blue_l),
+                   '-stroke','rgba(255,0,0,0.20)','-draw',' '.join(red_l),
                    '-stroke','none','-undercolor','rgba(255,255,255,0.72)','-fill','rgba(210,0,0,0.95)','-pointsize','13','-draw',' '.join(txt_l)]
             if blue_txt:
                 draws+=['-stroke','none','-undercolor','rgba(255,255,255,0.72)','-fill','rgba(0,70,210,0.92)','-pointsize','11','-draw',' '.join(blue_txt)]
