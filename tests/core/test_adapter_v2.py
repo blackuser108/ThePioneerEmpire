@@ -345,7 +345,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[-1], "v-flash")
         self.assertNotIn("v-pro", seen)
 
-    async def test_persistent_429_streak_escalates_cooldown_past_60s(self):
+    async def test_persistent_429_streak_escalates_cooldown_and_caps_at_120s(self):
         async def create(**kwargs):
             if kwargs["model"] == "v-pro":
                 raise RateLimitError("429", retry_after=1)
@@ -359,7 +359,8 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             t0 = time.monotonic()
             await adapter.complete([{"role": "user", "content": "quota"}], max_tokens=128)
             cd = adapter._model_cooldown["v-pro"] - t0
-            self.assertGreaterEqual(cd, 150.0)
+            self.assertGreaterEqual(cd, 80.0)
+            self.assertLessEqual(cd, 125.0)
 
     async def test_api_connection_error_after_429_streak_retries_and_rotates_fallback(self):
         class APIConnectionError(Exception):
@@ -471,7 +472,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.id, "ok-after-7-errs")
         self.assertEqual(len(seen), 8)
 
-    async def test_three_429s_with_zero_prior_success_sets_600s_cooldown(self):
+    async def test_three_429s_never_locks_out_vpro_for_whole_task(self):
         async def create(**kwargs):
             if kwargs["model"] == "v-pro":
                 raise RateLimitError("429", retry_after=1)
@@ -483,8 +484,10 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             t0 = time.monotonic()
-            await adapter.complete([{"role": "user", "content": "dead"}], max_tokens=128)
-            self.assertGreaterEqual(adapter._model_cooldown["v-pro"] - t0, 550.0)
+            await adapter.complete([{"role": "user", "content": "burst"}], max_tokens=128)
+            cd = adapter._model_cooldown["v-pro"] - t0
+            self.assertGreaterEqual(cd, 40.0)
+            self.assertLessEqual(cd, 125.0)
 
 if __name__ == "__main__":
     unittest.main()

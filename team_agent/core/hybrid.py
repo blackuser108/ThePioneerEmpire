@@ -23,6 +23,7 @@ class TaskProfile:
     copy_dirs: frozenset[str] = frozenset()
     output_dirs: frozenset[str] = frozenset()
     mutations: frozenset[str] = frozenset()
+    gui_no_local_docs: bool = False
 
     @classmethod
     def parse(cls, instruction):
@@ -45,7 +46,11 @@ class TaskProfile:
             mutations.add("mail")
         if "shop" in channels and re.search(r"cập nhật|đổi giá|lập phiếu|điều chỉnh|nhập kho|đóng đơn|duyệt|từ chối|hủy đơn", text):
             mutations.add("shop")
-        return cls(frozenset(channels), outputs, forbid, dirs, frozenset(out_dirs), frozenset(mutations))
+        gui_no_local_docs = (
+            channels == {"gui.local"}
+            and not re.search(r"/app/(?:files|ho_so|config|logs|backup|chia_se|du_lieu_cu)\b", instruction, re.I)
+        )
+        return cls(frozenset(channels), outputs, forbid, dirs, frozenset(out_dirs), frozenset(mutations), gui_no_local_docs)
 
     def guard(self, tool, args):
         if tool == "data.write":
@@ -85,6 +90,8 @@ class TaskProfile:
             code = str((args.get("params") or {}).get("code") or "")
             if "web_get(" in code or "web_download(" in code:
                 raise ValueError("gui.local task: web apps live ONLY inside Chromium — click links in Chromium, never call web_get/web_download")
+        if tool == "doc.extract" and self.gui_no_local_docs:
+            raise ValueError("Pure gui.local task has no local /app/files documents — view attachments directly inside Chromium instead of calling doc_extract")
 
 
 @dataclass

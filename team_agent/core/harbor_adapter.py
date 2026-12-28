@@ -285,7 +285,7 @@ class HarborAdapter:
                             # Escalate cooldown up to 240s on persistent streaks (e.g. per-model daily quota).
                             streak = self._consec_429.get(cur_model, 0) + 1
                             self._consec_429[cur_model] = streak
-                            base_cd = 600.0 if (streak >= 4 or (streak >= 3 and cur_model not in self._had_ok)) else min(120.0, 12.0 * (2 ** min(streak - 1, 3)))
+                            base_cd = min(120.0, 12.0 * (2 ** min(streak - 1, 3)))
                             self._model_cooldown[cur_model] = now_r + max(wait, base_cd)
                         base_wait = wait
                         wait = max(1.0, wait * random.uniform(0.75, 1.35))

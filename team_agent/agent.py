@@ -349,6 +349,7 @@ class TeamAgent(BaseAgent):
         boost_max = False
         last_screenshot = None
         clicked_on_screen = {}
+        ctrlf_on_screen = {}
         visited_screens = {}
 
         for _ in range(96):
@@ -539,11 +540,21 @@ class TeamAgent(BaseAgent):
                                 _prev_pts = clicked_on_screen.get(args["expected_before"], [])
                                 if any(abs(_cx - _px) <= 6 and abs(_cy - _py) <= 6 for _px, _py in _prev_pts):
                                     raise ValueError(
-                                        f"You ALREADY clicked ({_cx},{_cy}) on this exact screen! STOP repeating pixel clicks. "
-                                        'For ANY link/tab/email/button in Chromium, IMMEDIATELY use action="key" with '
-                                        'value={"sequence":["ctrl+f","ctrl+a","backspace","type:<EXACT_LINK_TEXT>","escape","return"]} '
-                                        "(or pick a genuinely different spot >=30px away)."
+                                        f"You ALREADY clicked ({_cx},{_cy}) on this exact screen! STOP repeating the same coordinates. "
+                                        'For HTML text links (<a href>), you can use action="key" {"sequence":["ctrl+f","ctrl+a","backspace","type:<exact link text>","escape","return"]}; '
+                                        "on a PDF tab press 'ctrl+w'; to go back press 'alt+left'; or shift coordinates >=30px using the green crosshair and red 100px grid."
                                     )
+                        elif (str(args["target"]).startswith(("gui.local", "xvfb"))
+                                and args.get("action") == "key"
+                                and isinstance(args.get("value"), str) and "ctrl+f" in args["value"].lower()
+                                and isinstance(args.get("expected_before"), str)):
+                            _cf_key = (args["expected_before"], " ".join(args["value"].strip().lower().split()))
+                            if ctrlf_on_screen.get(_cf_key, 0) >= 1:
+                                raise ValueError(
+                                    "You ALREADY tried that exact Ctrl+F search on this screen! "
+                                    "Ctrl+F -> Escape -> Return only opens <a href> text links (NOT <button>/<div>/SPA tabs or PDF tabs). "
+                                    "If on a PDF tab press 'ctrl+w'; to go back press 'alt+left'; otherwise click the actual target pixel from the red 100px grid."
+                                )
                     if tool == "qa.verify" and isinstance(args.get("artifact"), str):
                         _art = args["artifact"]
                         _known_outs = state.written | state.profile.outputs
@@ -604,25 +615,40 @@ class TeamAgent(BaseAgent):
                                 click_missed = False
                                 if isinstance(args.get("expected_before"), str):
                                     clicked_on_screen.setdefault(args["expected_before"], []).append(click_mark)
+                        if (tool == "ui.act"
+                                and str(args.get("target") or "").startswith(("gui.local", "xvfb"))
+                                and args.get("action") == "key"
+                                and isinstance(args.get("value"), str) and "ctrl+f" in args["value"].lower()
+                                and isinstance(args.get("expected_before"), str)):
+                            _cf_key = (args["expected_before"], " ".join(args["value"].strip().lower().split()))
+                            ctrlf_on_screen[_cf_key] = ctrlf_on_screen.get(_cf_key, 0) + 1
                         if tool == "ui.act" and str(args.get("target") or "").startswith(("gui.local", "xvfb")):
                             _ps = result.data.get("page_state")
                             if isinstance(_ps, str) and _ps:
                                 visited_screens[_ps] = visited_screens.get(_ps, 0) + 1
-                                if visited_screens[_ps] >= 3 and args.get("action") in ("click", "double_click"):
+                                _is_cf = args.get("action") == "key" and "ctrl+f" in str(args.get("value") or "").lower()
+                                if visited_screens[_ps] >= 3 and (args.get("action") in ("click", "double_click") or _is_cf):
                                     revisit_warning = (
                                         f"LOOP WARNING: you landed on this EXACT screen {visited_screens[_ps]} times! "
-                                        'STOP pixel clicking — use action="key" {"sequence":["ctrl+f","ctrl+a","backspace","type:<EXACT_ID_OR_LINK>","escape","return"]} '
-                                        "to open the next unread item, or proceed to mutations and answer.json!"
+                                        "STOP repeating the same click or Ctrl+F! Use 'ctrl+w' if on a PDF tab, 'alt+left' to go back, "
+                                        "a genuinely different coordinate from the red 100px grid, or proceed to mutations and answer.json."
                                     )
                     elif (tool == "ui.act" and not result.success and result.error
                           and "screen unchanged" in (result.error.message or "")
-                          and str(args.get("target") or "").startswith(("gui.local", "xvfb"))
-                          and args.get("action") in ("click", "double_click")
-                          and isinstance(args.get("value"), str) and "," in args["value"]):
-                        _parts = args["value"].split(",")
-                        if len(_parts) == 2 and _parts[0].strip().isdigit() and _parts[1].strip().isdigit():
-                            click_mark = (int(_parts[0].strip()), int(_parts[1].strip()))
-                            click_missed = True
+                          and str(args.get("target") or "").startswith(("gui.local", "xvfb"))):
+                        if (args.get("action") in ("click", "double_click")
+                                and isinstance(args.get("value"), str) and "," in args["value"]):
+                            _parts = args["value"].split(",")
+                            if len(_parts) == 2 and _parts[0].strip().isdigit() and _parts[1].strip().isdigit():
+                                click_mark = (int(_parts[0].strip()), int(_parts[1].strip()))
+                                click_missed = True
+                                if isinstance(args.get("expected_before"), str):
+                                    clicked_on_screen.setdefault(args["expected_before"], []).append(click_mark)
+                        elif (args.get("action") == "key"
+                                and isinstance(args.get("value"), str) and "ctrl+f" in args["value"].lower()
+                                and isinstance(args.get("expected_before"), str)):
+                            _cf_key = (args["expected_before"], " ".join(args["value"].strip().lower().split()))
+                            ctrlf_on_screen[_cf_key] = ctrlf_on_screen.get(_cf_key, 0) + 1
                 except asyncio.CancelledError:
                     trajectory.append({"type": "stopped", "status": "CANCELLED",
                                        "reason": "task cancelled"})

@@ -996,5 +996,100 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(out3["success"])
             self.assertIn("rows", out3["error"]["message"])
 
+    async def test_agent_blocks_repeated_missed_gui_click_and_repeated_ctrl_f_on_same_screen(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Failure, Result
+        from team_agent.core import Core
+
+        instr = "Mở màn hình desktop ảo http://gui.local:8000 để xử lý."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "gui.local:desktop"})]),
+            # Missed click 1 at (200,40) -> screen unchanged
+            resp("r2", calls=[mkc("c2", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "200,40",
+                "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op1",
+            })]),
+            # Repeat missed click at (200,40) on same screen -> MUST be blocked pre-exec!
+            resp("r3", calls=[mkc("c3", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "200,40",
+                "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op2",
+            })]),
+            # Ctrl+F attempt 1 on s1 -> screen unchanged
+            resp("r4", calls=[mkc("c4", "ui_act", {
+                "target": "gui.local:desktop", "action": "key",
+                "value": '{"sequence":["ctrl+f","ctrl+a","backspace","type:M-502","escape","return"]}',
+                "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op3",
+            })]),
+            # Repeat same Ctrl+F on same screen s1 -> MUST be blocked pre-exec!
+            resp("r5", calls=[mkc("c5", "ui_act", {
+                "target": "gui.local:desktop", "action": "key",
+                "value": '{"sequence":["ctrl+f","ctrl+a","backspace","type:M-502","escape","return"]}',
+                "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op4",
+            })]),
+            resp("r6", content="done"),
+        ]
+        seen_msgs = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                seen_msgs.append(kwargs["messages"])
+                return responses.pop(0) if responses else resp("r-end", content="done")
+
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                import base64
+                png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32).decode("ascii")
+                return 0, json.dumps({"mime": "image/png", "data": png, "w": 1280, "h": 800}), ""
+
+        ui_ops = []
+        async def fake_ui(req, ctx):
+            ui_ops.append(req.args.operation_id if hasattr(req.args, "operation_id") else "obs")
+            if req.args.tool == "ui.observe":
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "gui.local|screen:s1", "elements": [], "screenshot_path": "/tmp/s1.png"},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=False, data={}, evidence=[],
+                          error=Failure(code="VERIFY_FAILED", message="screen unchanged after GUI click (still 'gui.local|screen:s1')", retryable=True))
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"ui": fake_ui}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            self.assertNotIn("op2", ui_ops)
+            self.assertNotIn("op4", ui_ops)
+
+    def test_prompts_zero_public_field_overfit_and_pure_gui_blocks_blind_doc_extract(self):
+        from team_agent.core.hybrid import TaskProfile
+        from team_agent.core.prompts import build_system_prompt
+
+        p_gui = TaskProfile.parse("Mở hộp thư trên Chromium tại http://gui.local:8000 để xử lý và ghi `/app/output/answer.json`.")
+        prompt = build_system_prompt(p_gui)
+        for leaked in ("het_han", "gia_lech", "khong_nhan", "hoa_don_lech"):
+            self.assertNotIn(leaked, prompt)
+        with self.assertRaises(ValueError):
+            p_gui.guard("doc.extract", {"path": "/app/files/IMG_0001.png", "fields": ["text"]})
+        # A gui.local task that DOES reference /app/files/ must still allow doc.extract
+        p_mixed = TaskProfile.parse("Đọc `/app/files/policy.pdf` rồi nhập vào http://gui.local:8000.")
+        p_mixed.guard("doc.extract", {"path": "/app/files/policy.pdf", "fields": ["text"]})
+
 if __name__ == "__main__":
     unittest.main()
