@@ -582,14 +582,11 @@ class TeamAgent(BaseAgent):
                                     )
                         elif (str(args["target"]).startswith("gui.local")
                                 and args.get("action") == "key"
-                                and isinstance(args.get("value"), str) and "ctrl+w" in args["value"].lower()
-                                and isinstance(args.get("expected_before"), str)
-                                and args["expected_before"] not in ctrlw_warned):
-                            ctrlw_warned.add(args["expected_before"])
+                                and isinstance(args.get("value"), str) and "ctrl+w" in args["value"].lower()):
                             raise ValueError(
-                                "Ctrl+W CLOSES CHROMIUM and destroys the session if only 1 tab is open! "
-                                "To return from an email or record page, use the in-app nav/breadcrumb link (e.g. 'Thư'/'Danh sách') or 'alt+left'. "
-                                "ONLY retry Ctrl+W if you visually see 2+ separate tabs at the very top bar (y=0..35)."
+                                "Ctrl+W is disabled on gui.local because it can close Chromium and destroy the session! "
+                                "To return from a PDF/attachment tab to Tab 1 (the main app), press 'ctrl+1' (NEVER click tab close X). "
+                                "To return from an email/record page, click the in-app nav link or press 'alt+left'."
                             )
                         elif (str(args["target"]).startswith(("gui.local", "xvfb"))
                                 and args.get("action") == "key"

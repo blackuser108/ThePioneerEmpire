@@ -1519,7 +1519,7 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             )
             with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
                 await agent.run(instr, FakeEnv(), SimpleNamespace())
-            self.assertEqual(dispatched, ["op2"])
+            self.assertEqual(dispatched, [])
 
     async def test_agent_blocks_gui_ping_pong_click_loop_across_changing_screen_hashes(self):
         from types import SimpleNamespace
