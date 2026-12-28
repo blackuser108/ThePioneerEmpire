@@ -346,5 +346,110 @@ class D5Round2Tests(unittest.TestCase):
         self.assertIn("Recorded Quy chế rules.", kept["content"])
         self.assertIn("HET_HIEU_LUC", kept["content"])
 
+
+class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
+    def test_worker_allows_json_dumps_and_loads_methods(self):
+        import subprocess, sys
+        from team_agent.data.worker import WORKER
+
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "app" / "files").mkdir(parents=True)
+            patched = WORKER.replace('_FS_ROOT = Path("/")', f'_FS_ROOT = Path({td!r})')
+            payload = json.dumps({
+                "version": "2.1",
+                "call_id": "t-json-dumps",
+                "args": {
+                    "tool": "data.run",
+                    "engine": "python",
+                    "task": "json methods",
+                    "inputs": [],
+                    "params": {
+                        "operation": "transform",
+                        "code": (
+                            "import json as j\n"
+                            "def roundtrip(mod, x):\n"
+                            "    return mod.loads(mod.dumps(x))\n"
+                            "result = roundtrip(j, {'ok': 1})\n"
+                        ),
+                    },
+                },
+            })
+            proc = subprocess.run([sys.executable, "-I", "-c", patched, payload], text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertTrue(out["success"], out)
+            self.assertEqual(out["data"]["result"]["value"], {"ok": 1})
+
+    async def test_agent_rejects_bogus_qa_verify_artifact_and_lists_observed_targets_on_ui_act(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở http://shop.local:8080/quan-ly để duyệt phiếu chi và ghi `/app/output/answer.json`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "shop:/quan-ly"})]),
+            resp("r2", calls=[mkc("c2", "ui_act", {
+                "target": "shop:/quan-ly/phieu-chi/duyet",
+                "action": "click", "value": "{}",
+                "expected_before": "page:1", "expected_after": "screen_changed", "operation_id": "op1",
+            })]),
+            resp("r3", calls=[mkc("c3", "data_write", {"path": "/app/output/answer.json", "content": {"ok": True}})]),
+            resp("r4", calls=[mkc("c4", "qa_verify", {
+                "artifact": "/app/output/output file",
+                "expected": {"ok": True}, "observed": {}, "evidence": ["/app/files/a.txt"], "uncertain": [],
+            })]),
+            resp("r5", content="stopped"),
+        ]
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else resp("r-end", content="stopped")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+        async def fake_ui(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "page:1", "elements": [{"id": "a", "role": "link", "text": "x"}]},
+                          evidence=["ok"], error=None)
+        async def fake_data(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"path": req.args.path, "verified": True}, evidence=["ok"], error=None)
+        async def fake_qa(req, ctx):
+            raise AssertionError("qa handler must NOT be called for unwritten bogus artifact")
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"ui": fake_ui, "data": fake_data, "qa": fake_qa}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            tool_errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
+            self.assertTrue(any("shop:/quan-ly" in m for m in tool_errs), tool_errs)
+            self.assertTrue(any("/app/output/answer.json" in m for m in tool_errs), tool_errs)
+
+    def test_gui_desktop_prompt_mentions_scroll_for_compose_form(self):
+        from team_agent.core.hybrid import TaskProfile
+        from team_agent.core.prompts import build_system_prompt
+        p = build_system_prompt(TaskProfile.parse("Mở hộp thư trên http://gui.local:8000 để trả lời thư."))
+        self.assertIn("Soạn thư", p)
+
 if __name__ == "__main__":
     unittest.main()

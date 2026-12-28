@@ -748,7 +748,7 @@ _METHODS = set("""
     date timedelta days total_seconds group groups groupdict start end span
     search match fullmatch findall sub finditer compile normalize
     isalnum isspace isnumeric islower isupper capitalize swapcase rfind
-    insert remove reverse clear value
+    insert remove reverse clear value loads dumps fromisoformat
 """.split())
 class _TableParser(HTMLParser):
     def __init__(self):

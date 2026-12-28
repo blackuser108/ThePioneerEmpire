@@ -487,7 +487,20 @@ class TeamAgent(BaseAgent):
                         if not args.get("target"):
                             raise ValueError("missing required field: target")
                         if args["target"] not in state.observed and str(args["target"]).partition("#")[0] not in state.observed:
-                            raise ValueError("observe this target first")
+                            _obs = sorted(state.observed)[:8]
+                            raise ValueError(
+                                f"observe this target first — or for POST/PUT/PATCH actions reuse an already-observed page target from {_obs} "
+                                'with value={"path":"/endpoint","method":"POST","data":{...}}'
+                            )
+                    if tool == "qa.verify" and isinstance(args.get("artifact"), str):
+                        _art = args["artifact"]
+                        _known_outs = state.written | state.profile.outputs
+                        _known_dirs = state.profile.output_dirs | state.profile.copy_dirs
+                        if (_known_outs and not _art.startswith("ui:")
+                                and _art not in _known_outs
+                                and not any(_art.startswith(d) for d in _known_dirs)):
+                            _targets = sorted(state.unverified() or _known_outs)
+                            raise ValueError(f"artifact {_art!r} is not a written output target; call qa_verify on one of: {_targets}")
                     if (tool == "ui.act" and adapter.remaining_ms() < 5000) or (tool == "data.write" and adapter.remaining_ms() < 4000):
                         raise ValueError("readback only near deadline")
                     result = await core.call(
