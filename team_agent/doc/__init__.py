@@ -47,7 +47,7 @@ async def _handle_batch(req: Request, ctx: Context, a: Extract, end: float) -> R
     if len(a.fields) != 1:
         return fail("INVALID_INPUT", "batch doc.extract with extra_paths requires a single field such as ['text']")
     field_name = a.fields[0]
-    sem = asyncio.Semaphore(4)
+    sem = asyncio.Semaphore(2)
 
     async def run_one(path_str: str):
         async with sem:

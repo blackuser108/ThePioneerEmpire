@@ -106,7 +106,7 @@ _OPENAI_TOOLS = [
     for (name, tool, schema), description in zip(_TOOLS, (
         "Inspect a task file.", "Run bounded data processing.", "Write and read back an output file.",
         "Observe current permitted UI state.", "Capture a screenshot of the current permitted UI.",
-        'Act once on a verified UI element. On gui.local, combine click+type(+Enter/submit) in 1 call with action="type" and JSON {"fields":[{"x":int,"y":int,"text":"..."}],"enter":true,"submit":{"x":int,"y":int}}, or chain 2 known clicks (e.g. dropdown+option) with action="click" and JSON {"clicks":[[x1,y1],[x2,y2]]}.', "Extract requested document fields.",
+        'Act once on a verified UI element. On gui.local, combine click+type(+Enter/submit) in 1 call with action="type" and JSON {"fields":[{"x":int,"y":int,"text":"..."}],"enter":true,"submit":{"x":int,"y":int}}, or chain 2 known clicks (e.g. dropdown+option) with action="click" and JSON {"clicks":[[x1,y1],[x2,y2]]}.', 'Extract text/fields from PDF/PNG/JPG. When multiple files need reading, ALWAYS batch up to 12 paths in ONE call using extra_paths with fields:["text"].',
         "Compare independently observed results to expected results.",
     ))
 ]
