@@ -408,11 +408,9 @@ def _handle_web(payload: dict, timeout: float) -> dict:
                     }
             except ValueError:
                 pass
-        if "javascript" in ctype.lower() or obs_url.lower().endswith(".js"):
-            # Extract all API paths and fetch/method/body snippets from the ENTIRE script so
-            # endpoints past byte 12000 are never hidden by truncation.
-            lines = text.splitlines()
-            api_paths = sorted(set(re.findall(r"(/api/[A-Za-z0-9_./{}$-]+)", text)))
+        def _js_api_summary(js_src: str) -> str:
+            lines = js_src.splitlines()
+            api_paths = sorted(set(re.findall(r"(/api/[A-Za-z0-9_./{}$-]+)", js_src)))
             mut_snippets, get_snippets = [], []
             seen_mut, seen_get = set(), set()
             for idx, ln in enumerate(lines):
@@ -437,6 +435,10 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             summary = "\n".join(parts)
             if len(summary) < 12000 and get_snippets:
                 summary += "\nOTHER_API_LINES:\n" + "\n".join(get_snippets[:40])
+            return summary
+
+        if "javascript" in ctype.lower() or obs_url.lower().endswith(".js"):
+            summary = _js_api_summary(text)
             if len(text) <= 9000:
                 out_text = summary + "\n--- FULL SCRIPT ---\n" + text
             else:
@@ -452,13 +454,27 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         parser.feed(text)
         state = parser.state or parser.title or (" | ".join(parser.texts[:3]) or f"http:{status}")
         els = parser.elements[:180]
+        body_text = " | ".join(parser.body_chunks)[:8000]
         if not els and parser.scripts:
             els = [{"id": f"script-{i+1}", "role": "link", "text": f"SPA script: {src}", "href": src}
                    for i, src in enumerate(parser.scripts[:10])]
+            for src in parser.scripts[:2]:
+                if isinstance(src, str) and src.startswith("/") and not src.startswith("//"):
+                    js_url = urllib.parse.urljoin(obs_url, src)
+                    if _is_allowed_url(js_url, payload) and urllib.parse.urlsplit(js_url).netloc == urllib.parse.urlsplit(obs_url).netloc:
+                        try:
+                            js_st, _, js_raw = _http_req(js_url, headers=headers, timeout=min(timeout, 5.0))
+                            if js_st == 200 and js_raw:
+                                js_sum = _js_api_summary(js_raw.decode("utf-8", errors="replace"))
+                                if js_sum:
+                                    body_text = (body_text + f"\n[{src}]\n" + js_sum)[:13800]
+                                    break
+                        except (urllib.error.URLError, TimeoutError, OSError):
+                            pass
         return {
             "state": state[:200],
             "elements": els,
-            "text": " | ".join(parser.body_chunks)[:8000],
+            "text": body_text,
             "record_id": payload["record_id"],
             "evidence": f"web html observe HTTP {status}",
         }

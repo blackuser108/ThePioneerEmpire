@@ -54,23 +54,29 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
                 else:
                     blue_l.append(f'line 0,{y} {w},{y}')
             draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.16)','-draw',' '.join(blue_l),
-                   '-stroke','rgba(255,0,0,0.40)','-draw',' '.join(red_l),
-                   '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13','-draw',' '.join(txt_l)]
+                   '-stroke','rgba(255,0,0,0.45)','-draw',' '.join(red_l),
+                   '-stroke','none','-undercolor','rgba(255,255,255,0.78)','-fill','rgba(220,0,0,0.98)','-pointsize','16','-draw',' '.join(txt_l)]
             if mark and 0<=mark[0]<=w and 0<=mark[1]<=h:
                 mx,my=mark
-                lx=min(max(4,mx+18),max(4,w-110))
-                ly=max(16,my-10)
-                draws+=['-strokewidth','3','-stroke','rgba(0,210,0,0.95)','-fill','none',
-                        '-draw',f'circle {mx},{my} {mx+14},{my} line {max(0,mx-22)},{my} {min(w,mx+22)},{my} line {mx},{max(0,my-22)} {mx},{min(h,my+22)}',
-                        '-stroke','none','-fill','rgba(0,180,0,0.98)','-pointsize','14',
-                        '-draw',f'text {lx},{ly} "MISS {mx},{my}"']
+                lx=min(max(4,mx+16),max(4,w-115))
+                ly=max(18,my-10)
+                draws+=['-undercolor','none','-strokewidth','3','-stroke','rgba(0,200,0,0.95)','-fill','none',
+                        '-draw',f'circle {mx},{my} {mx+12},{my} line {max(0,mx-20)},{my} {min(w,mx+20)},{my} line {mx},{max(0,my-20)} {mx},{min(h,my+20)}',
+                        '-stroke','none','-undercolor','rgba(255,255,255,0.82)','-fill','rgba(0,150,0,0.98)','-pointsize','14',
+                        '-draw',f'text {lx},{ly} "CLICK {mx},{my}"']
             out=subprocess.check_output(['convert',str(r),*draws,'-quality','90','jpeg:-'],timeout=5)
             if out.startswith(b'\\xff\\xd8\\xff') and len(out)<=4194304:
                 b=out
                 mime='image/jpeg'
     except Exception:
         pass
-print(json.dumps({'mime':mime,'data':base64.b64encode(b).decode('ascii')}))
+_dim={}
+if mime=='image/png' and len(b)>=24:
+    _w,_h=struct.unpack('>II',b[16:24])
+    _dim={'w':_w,'h':_h}
+elif 'w' in locals() and 'h' in locals():
+    _dim={'w':w,'h':h}
+print(json.dumps({'mime':mime,'data':base64.b64encode(b).decode('ascii'),**_dim}))
 """
 
 
@@ -120,6 +126,7 @@ class HarborAdapter:
         self._sem = asyncio.Semaphore(4)
         self._model_cooldown = {}
         self._consec_429 = {}
+        self._last_img_size = None
 
     async def readback(self, target, timeout_ms):
         from ..contracts import Request, check
@@ -163,6 +170,8 @@ class HarborAdapter:
             value = json.loads(stdout)
             mime, encoded = value["mime"], value["data"]
             base64.b64decode(encoded, validate=True)
+            if isinstance(value.get("w"), int) and isinstance(value.get("h"), int):
+                self._last_img_size = (value["w"], value["h"])
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise ValueError("image reader returned invalid metadata") from exc
         return f"data:{mime};base64,{encoded}"
@@ -186,10 +195,15 @@ class HarborAdapter:
             if m != active_model and (not need_128k_init or _model_context_limit(m) >= 128_000)
         ]
         init_fallbacks.sort(key=lambda m: _fallback_sort_key(m, has_img=has_img))
-        if self._model_cooldown.get(active_model, 0.0) > now:
-            healthy = next((m for m in init_fallbacks if self._model_cooldown.get(m, 0.0) <= now), None)
-            if healthy:
-                active_model = healthy
+        if self._model_cooldown.get(active_model, 0.0) > now and init_fallbacks:
+            pool = [active_model, *init_fallbacks]
+            pool.sort(key=lambda m: (
+                1 if self._model_cooldown.get(m, 0.0) > now else 0,
+                self._consec_429.get(m, 0),
+                self._model_cooldown.get(m, 0.0),
+                _fallback_sort_key(m, has_img=has_img),
+            ))
+            active_model = pool[0]
         reservation = self.budget.reserve(payload, max_tokens, context_limit=_model_context_limit(active_model))
         settled = False
         try:
@@ -267,16 +281,16 @@ class HarborAdapter:
                             # Escalate cooldown up to 240s on persistent streaks (e.g. per-model daily quota).
                             streak = self._consec_429.get(cur_model, 0) + 1
                             self._consec_429[cur_model] = streak
-                            base_cd = min(240.0, 12.0 * (2 ** min(streak - 1, 4)))
-                            self._model_cooldown[cur_model] = now_r + min(240.0, max(wait, base_cd))
+                            base_cd = 600.0 if streak >= 4 else min(120.0, 12.0 * (2 ** min(streak - 1, 3)))
+                            self._model_cooldown[cur_model] = now_r + max(wait, base_cd)
+                        base_wait = wait
                         wait = max(1.0, wait * random.uniform(0.75, 1.35))
                         rem_ms = self.remaining_ms()
                         # Retry primary once on a fresh blip unless already in a streak, non-429, or tight deadline.
-                        switched_healthy = False
                         if fallbacks and name in _transient and (
                             attempt >= 1
                             or name in ("APIConnectionError", "InternalServerError", "ServiceUnavailableError")
-                            or (name == "RateLimitError" and (self._consec_429.get(cur_model, 0) >= 2 or rem_ms <= int((wait + 15) * 1000)))
+                            or (name == "RateLimitError" and (self._consec_429.get(cur_model, 0) >= 2 or rem_ms <= int((max(wait, base_wait) + 15) * 1000)))
                         ):
                             candidates = [m for m in fallbacks if m != cur_model] or list(fallbacks)
                             candidates.sort(key=lambda m: (

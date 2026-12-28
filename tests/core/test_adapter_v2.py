@@ -384,5 +384,26 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.id, "ok-after-conn-err")
         self.assertEqual(len(seen), 6)
 
+    async def test_all_cooled_prefers_low_streak_fallback_over_quota_dead_vpro(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            return _ok_resp("ok-swift", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        now = time.monotonic()
+        adapter._model_cooldown["v-pro"] = now + 500.0
+        adapter._consec_429["v-pro"] = 8
+        adapter._model_cooldown["v-swift"] = now + 10.0
+        adapter._consec_429["v-swift"] = 1
+        adapter._model_cooldown["v-flash"] = now + 15.0
+        adapter._consec_429["v-flash"] = 1
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=128)
+        self.assertEqual(seen, ["v-swift"])
+
 if __name__ == "__main__":
     unittest.main()

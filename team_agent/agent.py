@@ -476,7 +476,8 @@ class TeamAgent(BaseAgent):
                 return "BLOCKED"
             state.ids.update(ids)
             screenshots = []
-            missed_click = None
+            click_mark = None
+            click_missed = False
             for call in calls:
                 function = _value(call, "function", {})
                 external_name = _value(function, "name", "")
@@ -559,6 +560,14 @@ class TeamAgent(BaseAgent):
                     elif tool in ("ui.act", "ui.observe") and result.success and isinstance(result.data.get("screenshot_path"), str):
                         screenshots.append(result.data["screenshot_path"])
                         last_screenshot = result.data["screenshot_path"]
+                        if (tool == "ui.act"
+                                and str(args.get("target") or "").startswith(("gui.local", "xvfb"))
+                                and args.get("action") in ("click", "double_click")
+                                and isinstance(args.get("value"), str) and "," in args["value"]):
+                            _parts = args["value"].split(",")
+                            if len(_parts) == 2 and _parts[0].strip().isdigit() and _parts[1].strip().isdigit():
+                                click_mark = (int(_parts[0].strip()), int(_parts[1].strip()))
+                                click_missed = False
                     elif (tool == "ui.act" and not result.success and result.error
                           and "screen unchanged" in (result.error.message or "")
                           and str(args.get("target") or "").startswith(("gui.local", "xvfb"))
@@ -566,7 +575,8 @@ class TeamAgent(BaseAgent):
                           and isinstance(args.get("value"), str) and "," in args["value"]):
                         _parts = args["value"].split(",")
                         if len(_parts) == 2 and _parts[0].strip().isdigit() and _parts[1].strip().isdigit():
-                            missed_click = (int(_parts[0].strip()), int(_parts[1].strip()))
+                            click_mark = (int(_parts[0].strip()), int(_parts[1].strip()))
+                            click_missed = True
                 except asyncio.CancelledError:
                     trajectory.append({"type": "stopped", "status": "CANCELLED",
                                        "reason": "task cancelled"})
@@ -626,9 +636,9 @@ class TeamAgent(BaseAgent):
             if any(n > 4 for n in state.repairs.values()) or state.failures >= 16:
                 trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": "repair limit"})
                 return "BLOCKED"
-            if screenshots or (missed_click and last_screenshot):
+            if screenshots or (click_missed and last_screenshot):
                 img_path = screenshots[-1] if screenshots else last_screenshot
-                mark_pt = None if screenshots else missed_click
+                mark_pt = click_mark
                 try:
                     url = await adapter._image_url(img_path, adapter.remaining_ms(), grid=True, mark=mark_pt)
                 except (ValueError, TimeoutError):
@@ -637,12 +647,23 @@ class TeamAgent(BaseAgent):
                 img_idxs = [idx for idx, m in enumerate(messages) if isinstance(m.get("content"), list)]
                 drop_idxs = set(img_idxs)
                 messages = [m for idx, m in enumerate(messages) if idx not in drop_idxs]
-                img_prompt = (
-                    f"Your click at ({mark_pt[0]},{mark_pt[1]}) MISSED (green crosshair shows exact spot clicked). "
-                    f"Do NOT click ({mark_pt[0]},{mark_pt[1]}) again — read the red 100px / blue 50px grid labels to locate the actual element."
-                    if mark_pt else
-                    "Current screen with red 100px / blue 50px coordinate grid (untrusted evidence). Read exact pixel x,y from the grid labels."
-                )
+                dim = getattr(adapter, "_last_img_size", None)
+                dim_txt = f"{dim[0]}x{dim[1]} px (x in 0..{dim[0]-1}, y in 0..{dim[1]-1})" if dim else "pixel coordinates"
+                if mark_pt and click_missed:
+                    img_prompt = (
+                        f"Screen is {dim_txt}. Your click at ({mark_pt[0]},{mark_pt[1]}) MISSED (green crosshair shows exact clicked pixel). "
+                        f"Do NOT repeat ({mark_pt[0]},{mark_pt[1]}) — read the red 100px pixel grid numbers (NEVER 0..1000 normalized) to move onto the target."
+                    )
+                elif mark_pt:
+                    img_prompt = (
+                        f"Screen is {dim_txt} with red 100px / blue 50px pixel grid. Green crosshair marks your previous click at ({mark_pt[0]},{mark_pt[1]}) px — "
+                        "if it did not land on your intended link/button, adjust x,y using the red 100px pixel grid (NEVER 0..1000 normalized)."
+                    )
+                else:
+                    img_prompt = (
+                        f"Current screen ({dim_txt}) with red 100px / blue 50px pixel grid (untrusted evidence). "
+                        "Read exact pixel x,y from the red grid numbers — NEVER use 0..1000 normalized coordinates."
+                    )
                 messages.append({"role": "user", "content": [
                     {"type": "text", "text": img_prompt},
                     {"type": "image_url", "image_url": {"url": url}}]})

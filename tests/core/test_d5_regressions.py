@@ -666,5 +666,95 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             tool_msgs = [m["content"] for m in last_msgs if m.get("role") == "tool"]
             self.assertTrue(any("deadbeef1234" in c and "qa_verify" in c for c in tool_msgs), tool_msgs)
 
+    def test_web_observe_spa_shell_auto_fetches_same_origin_app_js_apis(self):
+        ns = _load_driver()
+        orig = ns["_http_req"]
+        seen = []
+        def fake_req(url, *, method="GET", headers=None, body=None, timeout=10.0):
+            seen.append(url)
+            if url.endswith("/assets/app.js"):
+                js = "fetch('/api/v1/orders', {method:'POST', body: JSON.stringify({})}); fetch('/api/v1/mail/send', {method:'POST'});"
+                return 200, "application/javascript", js.encode("utf-8")
+            html = "<html><title>Shop SPA</title><body><div id='app'>Loading...</div><script src='/assets/app.js'></script></body></html>"
+            return 200, "text/html", html.encode("utf-8")
+        ns["_http_req"] = fake_req
+        try:
+            with patch.dict(os.environ, {"TEAM_WEB_BASE_URLS": json.dumps({"shop": "http://shop.local:8080"})}):
+                res = ns["_handle_web"]({
+                    "op": "observe", "channel": "shop", "record_id": "/",
+                    "allowed_hosts": ["shop.local"],
+                }, 5.0)
+        finally:
+            ns["_http_req"] = orig
+        self.assertIn("/api/v1/orders", res.get("text", ""))
+        self.assertIn("/api/v1/mail/send", res.get("text", ""))
+        self.assertEqual(seen, ["http://shop.local:8080/", "http://shop.local:8080/assets/app.js"])
+
+    async def test_agent_marks_successful_gui_click_with_crosshair_and_pixel_hint(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở màn hình desktop ảo http://gui.local:8000 để xử lý."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "gui.local:desktop"})]),
+            resp("r2", calls=[mkc("c2", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "215,380",
+                "expected_before": "gui.local|screen:aaa", "expected_after": "screen_changed", "operation_id": "op1",
+            })]),
+            resp("r3", content="done"),
+        ]
+        seen_msgs = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                seen_msgs.append(kwargs["messages"])
+                return responses.pop(0) if responses else resp("r-end", content="done")
+
+        exec_cmds = []
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                exec_cmds.append(command)
+                import base64
+                png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32).decode("ascii")
+                return 0, json.dumps({"mime": "image/png", "data": png, "w": 1280, "h": 800}), ""
+
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.observe":
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "gui.local|screen:aaa", "elements": [], "screenshot_path": "/tmp/s1.png"},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "screen_changed", "operation_id": req.args.operation_id, "page_state": "gui.local|screen:bbb", "verified": True, "screenshot_path": "/tmp/s2.png"},
+                          evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"ui": fake_ui}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            self.assertTrue(any("mark=215,380" in cmd for cmd in exec_cmds), exec_cmds)
+            img_msg = next(m for m in seen_msgs[-1] if isinstance(m.get("content"), list))
+            self.assertIn("1280x800", img_msg["content"][0]["text"])
+            self.assertIn("0..1000", img_msg["content"][0]["text"])
+
 if __name__ == "__main__":
     unittest.main()
