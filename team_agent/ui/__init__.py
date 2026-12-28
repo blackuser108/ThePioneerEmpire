@@ -1,10 +1,11 @@
 """N3: web (shop/ERP/mail), gui.local, and Xvfb UI observe, screenshot, and act."""
 import asyncio
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import re
 import shlex
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urlencode, urljoin, urlsplit
 from weakref import WeakKeyDictionary
 from ..contracts import Act, Context, Failure, Observe, Request, Result, Shot
 from .validation import is_disallowed_target_or_value, parse_target, redact, safe_screenshot_path
@@ -23,11 +24,30 @@ class _UiSession:
     pending_targets: dict[str, Act] = field(default_factory=dict)
     last_seq: dict[str, int] = field(default_factory=dict)
     replied: set[str] = field(default_factory=set)
+    posted_forms: set[bytes] = field(default_factory=set)
     last_post_actions: dict[str, set[str]] = field(default_factory=dict)
     last_post_state: dict[str, str] = field(default_factory=dict)
 
 
 _SESSIONS: WeakKeyDictionary[object, _UiSession] = WeakKeyDictionary()
+
+
+def _form_post_key(channel: str, record_id: str, spec: dict) -> bytes | None:
+    """Identify the form submission independently of the page and operation ID."""
+    if ("json" in spec or isinstance(spec.get("requests"), list)
+            or str(spec.get("method", "POST")).upper() != "POST"):
+        return None
+    fields = spec.get("data", {k: v for k, v in spec.items() if k not in ("path", "method")})
+    if not isinstance(fields, dict) or not fields:
+        return None
+    endpoint = urlsplit(urljoin(record_id, str(spec.get("path") or record_id)))
+    if endpoint.path.startswith("/api/"):
+        return None
+    # Field order and URL fragments do not identify a different form submission.
+    # The driver validates the origin for this channel at dispatch. Represent the
+    # same action consistently whether the form supplied a full URL or a path.
+    payload = (channel, endpoint.path, endpoint.query, urlencode(sorted(fields.items())))
+    return sha256(json.dumps(payload).encode()).digest()
 
 
 def _session_for(ctx: object) -> _UiSession:
@@ -271,6 +291,7 @@ async def handle(req: Request, ctx: Context) -> Result:
     allowed_actions = sorted({el["action"] for el in forms if isinstance(el.get("action"), str) and el["action"]} | session.last_post_actions.get(a.target, set()))
     reply_id = None
     reply_subject = None
+    form_key = None
     if channel in ("mail", "erp", "shop", "web"):
         if a.action in ("wait", "scroll"):
             return _fail(req.call_id, "INVALID_INPUT", "Use click to submit a form, ui.observe to read a page.")
@@ -282,6 +303,7 @@ async def handle(req: Request, ctx: Context) -> Result:
         try:
             spec = json.loads(a.value) if a.value.strip().startswith("{") else {}
             path = unquote(urlsplit(urljoin(record_id, str(spec.get("path") or record_id))).path)
+            form_key = _form_post_key(channel, record_id, spec)
         except ValueError:
             return _fail(req.call_id, "INVALID_INPUT", "Expected a valid web action object.")
         if isinstance(spec, dict) and isinstance(spec.get("requests"), list):
@@ -290,6 +312,9 @@ async def handle(req: Request, ctx: Context) -> Result:
                     ip = unquote(urlsplit(urljoin(record_id, str(it.get("path") or ""))).path)
                     if ip.rstrip("/") == "/mail/send":
                         return _fail(req.call_id, "INVALID_INPUT", "Batch requests cannot target /mail/send.")
+        if form_key is not None and form_key in session.posted_forms:
+            return _fail(req.call_id, "STATE_CHANGED",
+                         "Identical form already dispatched. Observe the result; do not submit it again.")
         if channel == "mail" and path.rstrip("/") == "/mail/send":
             fields = spec.get("data")
             if (a.action != "click" or str(spec.get("method", "POST")).upper() != "POST"
@@ -308,6 +333,9 @@ async def handle(req: Request, ctx: Context) -> Result:
             if not ids or (hidden and hidden != {reply_id}):
                 return _fail(req.call_id, "STATE_CHANGED", "Observe the correct reply form and message first.")
             session.replied.add(reply_id)
+    # Reserve before awaiting dispatch. An uncertain response must not permit replay.
+    if form_key is not None:
+        session.posted_forms.add(form_key)
     session.operations[a.operation_id] = "dispatched"
     session.pending_targets[a.target] = a
     act_payload = _base_payload("act", a.target, channel, record_id, element_id,
@@ -329,6 +357,8 @@ async def handle(req: Request, ctx: Context) -> Result:
             session.operations.pop(a.operation_id, None)
             if reply_id:
                 session.replied.discard(reply_id)
+            if form_key is not None:
+                session.posted_forms.discard(form_key)
             return _fail(req.call_id, exc.code, str(exc), retryable=False)
         return _fail(req.call_id, "UNKNOWN_EFFECT", f"uncertain ui.act result: {exc}", retryable=False,
                      evidence=[f"dispatched {a.operation_id} on {a.target}; effect unconfirmed"])

@@ -117,6 +117,85 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[1]["model"], "v-flash")
         self.assertNotIn("reasoning_effort", seen[0])
 
+    async def test_first_429_switches_to_ready_vision_model_and_preserves_retry_after(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if len(seen) == 1:
+                raise RateLimitError(retry_after=15)
+            return _ok_resp("vision", model=kwargs["model"], tokens=37)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, budget, _ = self._adapter(gw)
+        messages = [{"role": "user", "content": [{"type": "text", "text": "Screen"}]}]
+        start = time.monotonic()
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-swift,v-flash"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as sleep:
+            await adapter.complete(messages, max_tokens=256)
+        self.assertEqual(seen, ["v-pro", "v-flash"])
+        self.assertGreaterEqual(adapter._model_cooldown["v-pro"], start + 15)
+        sleep.assert_awaited_once()
+        self.assertLess(sleep.await_args.args[0], 1.0)
+        self.assertEqual(budget.remaining, 100_000 - 37)
+
+    async def test_rotation_keeps_original_retry_after_when_pool_is_throttled(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if len(seen) <= 2:
+                raise RateLimitError(retry_after=10 if len(seen) == 1 else 2)
+            return _ok_resp("recovered")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as sleep:
+            await adapter.complete([{"role": "user", "content": "text"}], max_tokens=256)
+        if seen[2] == "v-pro":
+            self.assertGreaterEqual(sum(a.args[0] for a in sleep.await_args_list), 9.9)
+        else:
+            self.assertGreaterEqual(sleep.await_args_list[-1].args[0], 2)
+
+    async def test_single_model_retry_jitter_never_shortens_retry_after(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if len(seen) == 1:
+                raise RateLimitError(retry_after=10)
+            return _ok_resp("recovered")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}), \
+                patch("team_agent.core.harbor_adapter.random.uniform", return_value=0.75), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as sleep:
+            await adapter.complete([{"role": "user", "content": "text"}], max_tokens=256)
+        self.assertEqual(seen, ["v-pro", "v-pro"])
+        sleep.assert_awaited_once()
+        self.assertGreaterEqual(sleep.await_args.args[0], 10.0)
+
+    async def test_http_status_429_uses_ready_fallback_with_short_deadline(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if len(seen) == 1:
+                exc = RuntimeError("too many requests")
+                exc.status_code = 429
+                raise exc
+            return _ok_resp("final", model=kwargs["model"])
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw)
+        adapter.deadline = time.monotonic() + 5
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-swift"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            await adapter.complete([{"role": "user", "content": "text"}], max_tokens=256)
+        self.assertEqual(seen, ["v-pro", "v-swift"])
+
     async def test_bare_vpro_reasoning_effort_and_trajectory_actual_model(self):
         seen = []
 
@@ -130,16 +209,17 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         adapter, _, trace = self._adapter(gw, model="v-pro", limit=100_000)
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=256)
-        # Keep primary v-pro across the first 429 burst before falling back on attempt 1 -> attempt 2.
+        # Each 429 should route to a model that has not just been throttled.
         self.assertEqual(seen[0]["model"], "v-pro")
         self.assertEqual(seen[0].get("reasoning_effort"), "low")
-        self.assertEqual(seen[1]["model"], "v-pro")
-        self.assertEqual(seen[2]["model"], "v-swift")
+        self.assertEqual(seen[1]["model"], "v-swift")
+        self.assertNotIn("reasoning_effort", seen[1])
+        self.assertEqual(seen[2]["model"], "v-flash")
         self.assertNotIn("reasoning_effort", seen[2])
         import json, pathlib
         events = json.loads((pathlib.Path(trace.path)).read_text("utf-8"))["events"]
         model_ev = next(e for e in events if e["type"] == "model")
-        self.assertEqual(model_ev["model"], "v-swift")
+        self.assertEqual(model_ev["model"], "v-flash")
 
     async def test_semaphore_limits_to_4_and_releases_before_sleep(self):
         active = 0
@@ -229,8 +309,8 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
-            # Turn 1 hits v-pro 429 twice -> falls back to v-flash and sets cooldown on v-pro.
             await adapter.complete([{"role": "user", "content": "t1"}], max_tokens=128)
+            self.assertEqual(seen, ["v-pro", "v-swift"])
             # Turn 2 must skip cooled v-pro immediately (0 wasted v-pro 429s!).
             seen.clear()
             await adapter.complete([{"role": "user", "content": "t2"}], max_tokens=128)
@@ -300,6 +380,12 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             t0 = time.monotonic()
             await adapter.complete([{"role": "user", "content": "burst"}], max_tokens=128)
+            self.assertEqual(adapter._consec_429["v-pro"], 1)
+            self.assertGreaterEqual(adapter._model_cooldown["v-pro"] - t0, 12.0)
+            # Simulate the next turn after the cooldown rather than retrying during it.
+            adapter._model_cooldown["v-pro"] = time.monotonic() - 1
+            await adapter.complete([{"role": "user", "content": "burst2"}], max_tokens=128)
+            self.assertEqual(seen, ["v-pro", "v-swift", "v-pro", "v-swift"])
             cd_after_2 = adapter._model_cooldown["v-pro"] - t0
             self.assertGreaterEqual(cd_after_2, 20.0)
 

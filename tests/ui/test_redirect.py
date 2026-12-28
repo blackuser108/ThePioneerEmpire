@@ -13,6 +13,7 @@ class RedirectTests(unittest.IsolatedAsyncioTestCase):
         self.events = []
         self.destination = "/mail"
         self.confirm = True
+        self.reject = False
         self.notice = "Sent to b@example.test. Interview 10:00"
         outer = self
 
@@ -25,6 +26,13 @@ class RedirectTests(unittest.IsolatedAsyncioTestCase):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
                 self.end_headers()
+                if self.path.startswith("/compose"):
+                    self.wfile.write(b'<title>Inbox</title><form action="/compose" method="POST">'
+                                     b'<textarea name="draft[text]"></textarea></form>')
+                    if outer.confirm:
+                        count = outer.events.count(("POST", "/compose"))
+                        self.wfile.write(f"<p>Messages sent: {count}</p>".encode())
+                    return
                 self.wfile.write(b'<title>Mail</title><form id="reply" action="/mail/send" method="POST">'
                                  b'<input name="in_reply_to" value="M-9" type="hidden">'
                                  b'<textarea name="body"></textarea></form>')
@@ -34,6 +42,9 @@ class RedirectTests(unittest.IsolatedAsyncioTestCase):
             def do_POST(self):
                 outer.events.append(("POST", self.path))
                 self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                if outer.reject:
+                    self.send_error(422)
+                    return
                 self.send_response(303)
                 self.send_header("Location", outer.destination)
                 self.end_headers()
@@ -65,6 +76,45 @@ class RedirectTests(unittest.IsolatedAsyncioTestCase):
         duplicate = await self.send(op="retry", target="mail:/mail")
         self.assertFalse(duplicate.success)
         self.assertEqual(self.events.count(("POST", "/mail/send")), 1)
+
+    async def compose(self, op, fields, target="mail:/compose?folder=inbox"):
+        self.destination = "/compose?sent=1"
+        return await self.core.call(
+            tool="ui.act", target=target, action="click", operation_id=op,
+            expected_before="Inbox", expected_after="screen_changed",
+            value=json.dumps({"path": "/compose", "method": "POST", "data": fields}))
+
+    async def test_form_post_replay_with_new_operation_id_and_reordered_fields(self):
+        fields = {"draft[parent]": "thread-1", "draft[text]": "First message"}
+        sent = await self.compose("initial", fields)
+        self.assertTrue(sent.success, sent.error)
+        replay = await self.compose("retry", dict(reversed(fields.items())), "mail:/compose?sent=1")
+        self.assertFalse(replay.success)
+        self.assertEqual(replay.error.code, "STATE_CHANGED")
+        self.assertFalse(replay.error.retryable)
+        self.assertEqual(self.events.count(("POST", "/compose")), 1)
+        for key, value in (("draft[parent]", "thread-2"), ("draft[text]", "Second message")):
+            different = await self.compose("new-" + value.replace(" ", "-"), {**fields, key: value})
+            self.assertTrue(different.success, different.error)
+        self.assertEqual(self.events.count(("POST", "/compose")), 3)
+
+    async def test_rejected_form_post_can_be_retried(self):
+        fields = {"draft[text]": "First message"}
+        self.reject = True
+        rejected = await self.compose("initial", fields)
+        self.assertFalse(rejected.success)
+        self.reject = False
+        retried = await self.compose("retry", fields)
+        self.assertTrue(retried.success, retried.error)
+        self.assertEqual(self.events.count(("POST", "/compose")), 2)
+
+    def test_form_key_uses_channel_path_and_query_like_driver(self):
+        from team_agent.ui import _form_post_key
+        def key(path, **extra):
+            return _form_post_key("mail", "/inbox", dict(path=path, data={"body": "test"}, **extra))
+        self.assertEqual(key("/compose"), key("http://mail.local:8080/compose"))
+        self.assertEqual(key("/compose"), key("/compose", requests=None))
+        self.assertNotEqual(key("/compose?id=3"), key("/compose?id=4"))
 
     async def test_wait_is_not_post(self):
         self.assertFalse((await self.send(action="wait")).success)

@@ -10,6 +10,7 @@ import os
 import shlex
 import time
 from urllib.parse import urlsplit
+from .screen import GEOMETRY_SCRIPT, geometry_hint
 
 try:
     from openai import AsyncOpenAI
@@ -17,7 +18,9 @@ except ImportError:  # offline test environments may not have the openai SDK ins
     AsyncOpenAI = None
 
 
-_IMAGE_SCRIPT = """import base64,json,pathlib,shutil,struct,subprocess,sys
+_IMAGE_SCRIPT = GEOMETRY_SCRIPT + """import base64,json,pathlib,shutil,struct,subprocess,sys
+geometry={}
+detail=None
 p=pathlib.Path(sys.argv[1])
 grid='grid' in sys.argv[2:]
 mark=None
@@ -40,6 +43,19 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
     try:
         w,h=struct.unpack('>II',b[16:24])
         if 200<=w<=2560 and 200<=h<=1600:
+            try:
+                rgb=subprocess.check_output(['convert','png:-[0]','-depth','8','rgb:-'],input=b,timeout=3)
+                geometry=screen_geometry(rgb,w,h)
+                panel=geometry.get('panel')
+                if panel:
+                    px,py,pw,ph=panel
+                    # Read document digits from a clean crop, before drawing the pointer/grid.
+                    zoom=subprocess.check_output(['convert','png:-[0]','-crop',f'{pw}x{ph}+{px}+{py}',
+                        '+repage','-resize','175%','-resize','1600x1000>','png:-'],input=b,timeout=3)
+                    if zoom.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and len(zoom)<=200000:
+                        detail=base64.b64encode(zoom).decode('ascii')
+            except Exception:
+                pass
             red_l,blue_l,txt_l,blue_txt=[],[],[],[]
             for x in range(50,w,50):
                 if x%100==0:
@@ -84,7 +100,7 @@ if mime=='image/png' and len(b)>=24:
     _dim={'w':_w,'h':_h}
 elif 'w' in locals() and 'h' in locals():
     _dim={'w':w,'h':h}
-print(json.dumps({'mime':mime,'data':base64.b64encode(b).decode('ascii'),**_dim}))
+print(json.dumps({'mime':mime,'data':base64.b64encode(b).decode('ascii'),'geometry':geometry,'detail':detail,**_dim}))
 """
 
 
@@ -136,6 +152,8 @@ class HarborAdapter:
         self._consec_429 = {}
         self._had_ok = set()
         self._last_img_size = None
+        self._screen_hint = ""
+        self._screen_detail = None
 
     async def readback(self, target, timeout_ms):
         from ..contracts import Request, check
@@ -165,6 +183,9 @@ class HarborAdapter:
         return int(code), _text(stdout), _text(stderr)
 
     async def _image_url(self, path, timeout_ms, *, grid=False, mark=None):
+        self._screen_hint = ""
+        self._screen_detail = None
+        self._last_img_size = None
         if (not isinstance(path, str) or not path.startswith(("/app/", "/tmp/"))
                 or "\\" in path or ".." in path.split("/")):
             raise ValueError("image path must be a normalized /app or /tmp path")
@@ -181,6 +202,12 @@ class HarborAdapter:
             base64.b64decode(encoded, validate=True)
             if isinstance(value.get("w"), int) and isinstance(value.get("h"), int):
                 self._last_img_size = (value["w"], value["h"])
+                if grid:
+                    self._screen_hint = geometry_hint(value.get("geometry"), *self._last_img_size)
+                    detail = value.get("detail")
+                    if isinstance(detail, str) and len(detail) <= 266668:
+                        if base64.b64decode(detail, validate=True).startswith(b"\x89PNG\r\n\x1a\n"):
+                            self._screen_detail = "data:image/png;base64," + detail
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise ValueError("image reader returned invalid metadata") from exc
         return f"data:{mime};base64,{encoded}"
@@ -237,6 +264,9 @@ class HarborAdapter:
             ]
             fallbacks.sort(key=lambda m: _fallback_sort_key(m, has_img=has_img))
             non_429_errors = 0
+            # Preserve server delays across rotations of this request. Concurrent
+            # calls use the shared cooldown to select a healthy model independently.
+            retry_after = {}
             for attempt, delay in enumerate((1.0, 2.0, 3.5, 5.5, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, None)):
                 left = self.remaining_ms()
                 if left <= 0:
@@ -290,8 +320,12 @@ class HarborAdapter:
                         hdrs = getattr(getattr(exc, "response", None), "headers", None)
                         if _is_429 and hdrs and hdrs.get("retry-after"):
                             try:
-                                wait = max(1.0, min(float(hdrs["retry-after"]), 15.0))
-                            except ValueError:
+                                seconds = float(hdrs["retry-after"])
+                                if math.isfinite(seconds) and seconds > 0:
+                                    wait = max(1.0, seconds)
+                                    retry_after[cur_try] = max(
+                                        retry_after.get(cur_try, 0.0), time.monotonic() + seconds)
+                            except (TypeError, ValueError):
                                 pass
                         cur_model = kwargs.get("model", active_model)
                         now_r = time.monotonic()
@@ -301,30 +335,40 @@ class HarborAdapter:
                             self._consec_429[cur_model] = streak
                             base_cd = min(120.0, 12.0 * (2 ** min(streak - 1, 3)))
                             self._model_cooldown[cur_model] = now_r + max(wait, base_cd)
-                        base_wait = wait
-                        wait = max(1.0, wait * random.uniform(0.75, 1.35))
+                        # Jitter must not shorten Retry-After when the request stays throttled.
+                        wait = max(wait if _is_429 else 1.0, wait * random.uniform(0.75, 1.35))
                         rem_ms = self.remaining_ms()
-                        # Retry primary once on a fresh blip unless already in a streak, non-429, or tight deadline.
+                        # Do not retry a newly throttled model while a compatible one is ready.
+                        # If the whole pool is cooling, retain the normal backoff instead.
+                        ready_alternative = any(
+                            m != cur_model and self._model_cooldown.get(m, 0.0) <= now_r
+                            for m in fallbacks
+                        )
                         if fallbacks and _is_transient and (
                             attempt >= 1
                             or name in ("APIConnectionError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError")
                             or _status in (500, 502, 503, 504)
-                            or (_is_429 and (self._consec_429.get(cur_model, 0) >= 2 or rem_ms <= int((max(wait, base_wait) + 15) * 1000)))
+                            or (_is_429 and (
+                                ready_alternative or self._consec_429.get(cur_model, 0) >= 2
+                                or rem_ms <= int((wait + 15) * 1000)
+                            ))
                         ):
                             candidates = [m for m in fallbacks if m != cur_model] or list(fallbacks)
                             candidates.sort(key=lambda m: (
                                 1 if self._model_cooldown.get(m, 0.0) > now_r else 0,
                                 self._consec_429.get(m, 0),
+                                max(0.0, retry_after.get(m, 0.0) - now_r),
                                 _fallback_sort_key(m, has_img=has_img),
                             ))
                             kwargs["model"] = candidates[0]
                             if kwargs["model"] != cur_model and self._model_cooldown.get(kwargs["model"], 0.0) <= now_r:
-                                switched_healthy = True
                                 wait = min(wait, random.uniform(0.35, 0.75))
-                        if rem_ms > int((wait + 15) * 1000):
+                        wait = max(wait, retry_after.get(kwargs["model"], 0.0) - now_r)
+                        if rem_ms > (wait + 15) * 1000:
                             await asyncio.sleep(wait)
                             continue
-                        if name in _transient and kwargs.get("model", active_model) != cur_model and rem_ms > 2_000:
+                        if (kwargs["model"] != cur_model and rem_ms > 2_000
+                                and self._model_cooldown.get(kwargs["model"], 0.0) <= now_r):
                             sleep_s = min(wait, 0.25) if rem_ms <= 6_000 else min(wait, max(0.25, (rem_ms - 6_000) / 1000))
                             await asyncio.sleep(sleep_s)
                             continue

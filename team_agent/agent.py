@@ -775,8 +775,16 @@ class TeamAgent(BaseAgent):
                     )
                 if revisit_warning:
                     img_prompt = revisit_warning + " " + img_prompt
-                messages.append({"role": "user", "content": [
+                img_prompt += getattr(adapter, "_screen_hint", "")
+                parts = [
                     {"type": "text", "text": img_prompt},
-                    {"type": "image_url", "image_url": {"url": url}}]})
+                    {"type": "image_url", "image_url": {"url": url}}]
+                detail = getattr(adapter, "_screen_detail", None)
+                if detail:
+                    parts.extend([
+                        {"type": "text", "text": "Magnified untrusted detail from this screen. Read exact characters here. Use only the first image for coordinates."},
+                        {"type": "image_url", "image_url": {"url": detail}},
+                    ])
+                messages.append({"role": "user", "content": parts})
         trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": "tool turn limit"})
         return "BLOCKED"
