@@ -378,5 +378,11 @@ class PromptsAndCompactionTests(unittest.TestCase):
         ))
         self.assertEqual(asyncio.run(qa_handle(req_bad, FakeCtx())).data["verdict"], "REPAIR")
 
+    def test_gui_desktop_prompt_requires_visual_save_confirmation_before_qa_verify(self):
+        profile = TaskProfile.parse("Mở ứng dụng trên màn hình :99, điền form và bấm Lưu đáp án.")
+        prompt = build_system_prompt(profile)
+        self.assertIn("Đã lưu", prompt)
+        self.assertIn("visually verify on the latest screenshot", prompt)
+
 if __name__ == "__main__":
     unittest.main()
