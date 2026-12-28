@@ -1156,8 +1156,9 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("h//2", _IMAGE_SCRIPT)
         self.assertNotIn("w//2", _IMAGE_SCRIPT)
-        self.assertIn("rgba(255,0,0,0.18)", _IMAGE_SCRIPT)
-        self.assertIn("rgba(0,80,255,0.08)", _IMAGE_SCRIPT)
+        self.assertIn("rgba(255,0,0,0.32)", _IMAGE_SCRIPT)
+        self.assertIn("rgba(0,80,255,0.14)", _IMAGE_SCRIPT)
+        self.assertIn("blue_txt", _IMAGE_SCRIPT)
         self.assertIn("'png:-'", _IMAGE_SCRIPT)
         self.assertIn("460800", _IMAGE_SCRIPT)
         self.assertIn("'-sampling-factor','4:4:4'", _IMAGE_SCRIPT)
@@ -1301,6 +1302,124 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             last_msgs = gw.seen_messages[-1]
             tool_payloads = [m["content"] for m in last_msgs if m.get("role") == "tool"]
             self.assertTrue(any("batch_hint" in tp and "web_get" in tp for tp in tool_payloads), tool_payloads[-3:])
+
+    async def test_gui_local_blocks_window_close_x_and_guards_taskbar_clicks(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở hộp thư trên Chromium tại http://gui.local:8000 để xử lý và ghi `/app/output/answer.json`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "gui.local:desktop"})]),
+            # 1) Top-right window close X must be hard-blocked
+            resp("r2", calls=[mkc("c2", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "1260,18",
+                "expected_before": "gui.local|screen:aaa", "expected_after": "screen_changed", "operation_id": "op1",
+            })]),
+            # 2) First taskbar click (y>=685) on screen:aaa must be blocked with warning
+            resp("r3", calls=[mkc("c3", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "460,708",
+                "expected_before": "gui.local|screen:aaa", "expected_after": "screen_changed", "operation_id": "op2",
+            })]),
+            # 3) Emergency retry on same blank screen:aaa allowed (#1)
+            resp("r4", calls=[mkc("c4", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "50,702",
+                "expected_before": "gui.local|screen:aaa", "expected_after": "screen_changed", "operation_id": "op3",
+            })]),
+            # 4) Emergency retry #2 on screen:aaa allowed (#2)
+            resp("r5", calls=[mkc("c5", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "80,702",
+                "expected_before": "gui.local|screen:aaa", "expected_after": "screen_changed", "operation_id": "op4",
+            })]),
+            # 5) Third taskbar click must be blocked by cap=2
+            resp("r6", calls=[mkc("c6", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "120,702",
+                "expected_before": "gui.local|screen:aaa", "expected_after": "screen_changed", "operation_id": "op5",
+            })]),
+            resp("r7", content="done"),
+        ]
+        executed_clicks = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else resp("r-stop", content="done")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                executed_clicks.append(req.args.value)
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": "gui.local|screen:aaa",
+                                    "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:aaa", "page_state": "gui.local|screen:aaa", "elements": []},
+                          evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            gw = FakeGW()
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: gw
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"ui": fake_ui}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            tool_errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
+            self.assertTrue(any("window close (X)" in m for m in tool_errs), tool_errs)
+            self.assertEqual(sum("OS taskbar" in m for m in tool_errs), 2, tool_errs)
+            self.assertEqual(executed_clicks, ["50,702", "80,702"])
+
+    async def test_harbor_adapter_retries_http_502_504_status_codes(self):
+        from types import SimpleNamespace
+        from team_agent.core.budget import TokenBudget
+        from team_agent.core.harbor_adapter import HarborAdapter
+        from team_agent.core.trajectory import Trajectory
+
+        class FakeGateway502(Exception):
+            status_code = 502
+
+        calls = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                calls.append(kwargs["model"])
+                if len(calls) == 1:
+                    raise FakeGateway502("502 Bad Gateway")
+                return SimpleNamespace(
+                    id="ok1", model=kwargs["model"],
+                    usage=SimpleNamespace(total_tokens=10),
+                    choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="ok", tool_calls=[]))],
+                )
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as td:
+            traj = Trajectory(Path(td) / "t.json")
+            adapter = HarborAdapter(FakeEnv(), FakeGW(), "m-primary", deadline=10**12, budget=TokenBudget(10000), trajectory=traj)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "m-primary,m-fallback"}, clear=False),                  patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+                r = await adapter.complete([{"role": "user", "content": "hi"}], 100)
+            self.assertEqual(r.id, "ok1")
+            self.assertEqual(calls, ["m-primary", "m-fallback"])
 
 if __name__ == "__main__":
     unittest.main()

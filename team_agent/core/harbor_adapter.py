@@ -40,7 +40,7 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
     try:
         w,h=struct.unpack('>II',b[16:24])
         if 200<=w<=2560 and 200<=h<=1600:
-            red_l,blue_l,txt_l=[],[],[]
+            red_l,blue_l,txt_l,blue_txt=[],[],[],[]
             for x in range(50,w,50):
                 if x%100==0:
                     red_l.append(f'line {x},0 {x},{h}')
@@ -53,9 +53,12 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
                     txt_l+=[f'text 2,{y-3} "{y}"',f'text {w-32},{y-3} "{y}"']
                 else:
                     blue_l.append(f'line 0,{y} {w},{y}')
-            draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.08)','-draw',' '.join(blue_l),
-                   '-stroke','rgba(255,0,0,0.18)','-draw',' '.join(red_l),
+                    blue_txt+=[f'text 2,{y-2} "{y}"',f'text {w-28},{y-2} "{y}"']
+            draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.14)','-draw',' '.join(blue_l),
+                   '-stroke','rgba(255,0,0,0.32)','-draw',' '.join(red_l),
                    '-stroke','none','-undercolor','rgba(255,255,255,0.72)','-fill','rgba(210,0,0,0.95)','-pointsize','13','-draw',' '.join(txt_l)]
+            if blue_txt:
+                draws+=['-stroke','none','-undercolor','rgba(255,255,255,0.72)','-fill','rgba(0,70,210,0.92)','-pointsize','11','-draw',' '.join(blue_txt)]
             if mark and 0<=mark[0]<=w and 0<=mark[1]<=h:
                 mx,my=mark
                 lx=min(max(4,mx+16),max(4,w-115))
@@ -276,21 +279,24 @@ class HarborAdapter:
                         "elapsed_ms": int((time.monotonic() - started) * 1000),
                     })
                     _transient = {"RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError"}
-                    if name != "RateLimitError" and name in _transient:
+                    _status = getattr(exc, "status_code", None)
+                    _is_429 = (name == "RateLimitError") or (_status == 429)
+                    _is_transient = (name in _transient) or (_status in (429, 500, 502, 503, 504))
+                    if not _is_429 and _is_transient:
                         non_429_errors += 1
-                    retryable = (name == "RateLimitError") or (name in _transient and non_429_errors <= 4)
+                    retryable = _is_429 or (_is_transient and non_429_errors <= 4)
                     if retryable and delay is not None:
                         wait = delay
                         hdrs = getattr(getattr(exc, "response", None), "headers", None)
-                        if name == "RateLimitError" and hdrs and hdrs.get("retry-after"):
+                        if _is_429 and hdrs and hdrs.get("retry-after"):
                             try:
                                 wait = max(1.0, min(float(hdrs["retry-after"]), 15.0))
                             except ValueError:
                                 pass
                         cur_model = kwargs.get("model", active_model)
                         now_r = time.monotonic()
-                        if name == "RateLimitError":
-                            # Escalate cooldown up to 240s on persistent streaks (e.g. per-model daily quota).
+                        if _is_429:
+                            # Escalate cooldown up to 120s on persistent streaks.
                             streak = self._consec_429.get(cur_model, 0) + 1
                             self._consec_429[cur_model] = streak
                             base_cd = min(120.0, 12.0 * (2 ** min(streak - 1, 3)))
@@ -299,10 +305,11 @@ class HarborAdapter:
                         wait = max(1.0, wait * random.uniform(0.75, 1.35))
                         rem_ms = self.remaining_ms()
                         # Retry primary once on a fresh blip unless already in a streak, non-429, or tight deadline.
-                        if fallbacks and name in _transient and (
+                        if fallbacks and _is_transient and (
                             attempt >= 1
                             or name in ("APIConnectionError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError")
-                            or (name == "RateLimitError" and (self._consec_429.get(cur_model, 0) >= 2 or rem_ms <= int((max(wait, base_wait) + 15) * 1000)))
+                            or _status in (500, 502, 503, 504)
+                            or (_is_429 and (self._consec_429.get(cur_model, 0) >= 2 or rem_ms <= int((max(wait, base_wait) + 15) * 1000)))
                         ):
                             candidates = [m for m in fallbacks if m != cur_model] or list(fallbacks)
                             candidates.sort(key=lambda m: (

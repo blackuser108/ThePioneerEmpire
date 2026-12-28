@@ -352,6 +352,8 @@ class TeamAgent(BaseAgent):
         ctrlf_on_screen = {}
         visited_screens = {}
         web_obs_count = {}
+        taskbar_warned = set()
+        taskbar_clicks = 0
 
         for _ in range(96):
             try:
@@ -539,6 +541,22 @@ class TeamAgent(BaseAgent):
                             _cp = args["value"].split(",")
                             if len(_cp) == 2 and _cp[0].strip().isdigit() and _cp[1].strip().isdigit():
                                 _cx, _cy = int(_cp[0].strip()), int(_cp[1].strip())
+                                if str(args["target"]).startswith("gui.local"):
+                                    if _cx >= 1245 and _cy <= 36:
+                                        raise ValueError(
+                                            f"({_cx},{_cy}) is the top-right window close (X) button — clicking it closes Chromium and destroys the session! "
+                                            "Use in-app links, browser tabs at TOP (y=12..34, x<1200), or alt+left instead."
+                                        )
+                                    if _cy >= 685:
+                                        if args["expected_before"] not in taskbar_warned or taskbar_clicks >= 2:
+                                            taskbar_warned.add(args["expected_before"])
+                                            raise ValueError(
+                                                f"({_cx},{_cy}) is on the OS taskbar (y>=685), NOT inside the web page or browser tabs! "
+                                                "Clicking the taskbar minimizes Chromium or launches desktop apps (e.g. LibreOffice). "
+                                                "Browser tabs are at TOP (y=12..34); scroll down ('600,400,6' or 'Page_Down') to reach lower web buttons; "
+                                                "use in-app links or 'alt+left' to go back. Only retry y>=685 on a genuinely blank desktop with no browser open."
+                                            )
+                                        taskbar_clicks += 1
                                 _prev_pts = clicked_on_screen.get(args["expected_before"], [])
                                 if any(abs(_cx - _px) <= 6 and abs(_cy - _py) <= 6 for _px, _py in _prev_pts):
                                     raise ValueError(
