@@ -590,5 +590,44 @@ class DriverTransportTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 ctx.cleanup()
 
+    async def test_xvfb_type_rejects_unknown_json_and_seq_handles_ctrl_a_delete_and_type_prefix(self):
+        with tempfile.TemporaryDirectory() as td_dir:
+            td_path = Path(td_dir)
+            bin_dir = td_path / "bin"
+            bin_dir.mkdir()
+            state_file = td_path / "xvfb_state.json"
+            state_file.write_text(json.dumps({"win_id": "2097715", "win_name": "TkApp", "screen_tag": 1, "actions": []}), encoding="utf-8")
+            _install_xvfb_shims(bin_dir, state_file)
+            ctx = SubprocessDriverContext(
+                env_overrides={"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "TEAM_UI_TMP_DIR": "/tmp"},
+                allowed_channels={"xvfb"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="xvfb:99:current")
+                self.assertTrue(obs.success, obs.error)
+
+                bad = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="type",
+                    value=json.dumps({"click": [1090, 575], "sequence": ["ctrl+a", "Delete"]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-bad-type-json",
+                )
+                self.assertFalse(bad.success)
+                self.assertEqual(bad.error.code, "INVALID_INPUT")
+
+                ok = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value=json.dumps({"click": [1130, 620], "sequence": ["ctrl+a", "Delete", "type:43.41"]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-seq-type-prefix",
+                )
+                self.assertTrue(ok.success, ok.error)
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertIn(["key", "--", "shift+End"], st["actions"])
+                self.assertIn(["type", "--delay", "20", "--", "43.41"], st["actions"])
+            finally:
+                ctx.cleanup()
+
 if __name__ == "__main__":
     unittest.main()

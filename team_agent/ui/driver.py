@@ -709,6 +709,8 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                 sy = min(719, max(0, sub["y"])) if -8 <= sub["y"] <= 728 else sub["y"]
                 steps.append({"type": "click", "x": sx, "y": sy})
             seq_bodies = steps
+        elif isinstance(obj, dict) and (set(obj) & {"sequence", "click", "clicks", "keys", "key"}):
+            return _fail("INVALID_INPUT", "JSON macro with sequence/click/keys must use action='key' or 'click', not 'type' (for typing use {'fields':[{'x':int,'y':int,'text':'...'}]})")
     elif payload["action"] == "click" and (payload.get("value") or "").strip().startswith("{"):
         try:
             obj = json.loads(payload["value"])
@@ -973,6 +975,8 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
                     cmds.append([xdotool, "mousemove", "--sync", str(sub["x"]), str(sub["y"]), "click", "1"])
                 step_delay = 0.08
                 handled_macro = True
+            elif isinstance(obj_t, dict) and (set(obj_t) & {"sequence", "click", "clicks", "keys", "key"}):
+                return _fail("INVALID_INPUT", "JSON macro with sequence/click/keys must use action='key' or 'click', not 'type' (for typing use {'fields':[{'x':int,'y':int,'text':'...'}]})")
         if not handled_macro:
             cmds.append([xdotool, "type", "--delay", "20", "--", val])
     elif action == "key":
@@ -1003,19 +1007,35 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
                     "ctrl", "alt", "shift", "super", "super_l", "meta", "period", "comma", "colon",
                     "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
                 }
-                for sk in seq_keys:
-                    raw_sk = str(sk)
+                idx_sk = 0
+                while idx_sk < len(seq_keys):
+                    raw_sk = str(seq_keys[idx_sk])
                     if not raw_sk.strip():
-                        return _fail("INVALID_INPUT", f"invalid key in sequence: {sk!r}")
+                        return _fail("INVALID_INPUT", f"invalid key in sequence: {seq_keys[idx_sk]!r}")
+                    if raw_sk.startswith("type:"):
+                        cmds.append([xdotool, "type", "--delay", "20", "--", raw_sk[5:]])
+                        idx_sk += 1
+                        continue
+                    norm_sk = _map_x11_chord(raw_sk) or ""
+                    nxt_norm = (_map_x11_chord(str(seq_keys[idx_sk + 1])) or "") if idx_sk + 1 < len(seq_keys) else ""
+                    if norm_sk.lower() == "ctrl+a" and nxt_norm in ("BackSpace", "Delete"):
+                        cmds.append([xdotool, "click", "--repeat", "3", "--delay", "40", "1"])
+                        cmds.append([xdotool, "key", "--", "BackSpace"])
+                        cmds.append([xdotool, "key", "--", "Home"])
+                        cmds.append([xdotool, "key", "--", "shift+End"])
+                        cmds.append([xdotool, "key", "--", "BackSpace"])
+                        idx_sk += 2
+                        continue
                     toks = [p.strip() for p in re.split(r"[+\s]+", raw_sk.strip()) if p.strip()]
                     is_key = bool(toks) and all((len(t) == 1 and t.isalnum()) or t.lower() in _known_keys for t in toks)
                     if is_key and ("+" in raw_sk or len(toks) == 1):
                         chord = _map_x11_chord(raw_sk)
                         if not chord:
-                            return _fail("INVALID_INPUT", f"invalid key in sequence: {sk!r}")
+                            return _fail("INVALID_INPUT", f"invalid key in sequence: {seq_keys[idx_sk]!r}")
                         cmds.append([xdotool, "key", "--", chord])
                     else:
                         cmds.append([xdotool, "type", "--delay", "20", "--", raw_sk])
+                    idx_sk += 1
                 step_delay = 0.18
                 handled_seq = True
             elif isinstance(obj, list):
