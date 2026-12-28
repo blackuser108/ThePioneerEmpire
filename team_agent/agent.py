@@ -371,9 +371,25 @@ class TeamAgent(BaseAgent):
                                    "reason": "task cancelled"})
                 raise
             except (TimeoutError, QuotaExceeded, ValueError) as exc:
+                if last_verdict == "PASS" and state.complete() and not core.blocked:
+                    trajectory.append({
+                        "type": "finished", "status": "PASS",
+                        "answer": "All required outputs and UI mutations verified.",
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                        "remaining_tokens": budget.remaining,
+                    })
+                    return "PASS"
                 trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": str(exc)})
                 return "BLOCKED"
             except Exception as exc:
+                if _is_gateway_error(exc) and last_verdict == "PASS" and state.complete() and not core.blocked:
+                    trajectory.append({
+                        "type": "finished", "status": "PASS",
+                        "answer": "All required outputs and UI mutations verified.",
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                        "remaining_tokens": budget.remaining,
+                    })
+                    return "PASS"
                 trajectory.append({"type": "stopped", "status": "BLOCKED",
                                    "reason": type(exc).__name__})
                 if _is_gateway_error(exc):
@@ -607,7 +623,7 @@ class TeamAgent(BaseAgent):
                             payload_out = dict(payload_out, status_hint=f"Call qa_verify directly with artifact={args['path']!r}, expected={{'sha256':{_sha!r}}}, observed={{}}, evidence=[{args['source']!r}], uncertain=[].")
                 if external_name == "qa_verify" and last_verdict == "PASS" and not core.blocked:
                     if state.complete():
-                        if adapter.remaining_ms() < 25_000:
+                        if adapter.remaining_ms() < 60_000:
                             trajectory.append({
                                 "type": "finished", "status": "PASS",
                                 "answer": "All required outputs and UI mutations verified.",

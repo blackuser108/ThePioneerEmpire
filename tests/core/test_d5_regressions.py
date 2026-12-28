@@ -756,5 +756,93 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("1280x800", img_msg["content"][0]["text"])
             self.assertIn("0..1000", img_msg["content"][0]["text"])
 
+    def test_gui_local_key_sequence_supports_type_prefix_for_ctrl_f_navigation(self):
+        ns = _load_driver()
+        orig = ns["_http_req"]
+        sent = []
+        def fake_req(url, *, method="GET", headers=None, body=None, timeout=10.0):
+            if body:
+                sent.append(json.loads(body.decode("utf-8")))
+            return 200, "application/json", b'{"ok":true}'
+        ns["_http_req"] = fake_req
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                tf = Path(td) / "tok"
+                tf.write_text("secret-tok", encoding="utf-8")
+                with patch.dict(os.environ, {"TEAM_GUI_BASE_URL": "http://gui.local:8000", "TEAM_GUI_TOKEN_FILE": str(tf)}):
+                    res = ns["_handle_gui_local"]({
+                        "op": "act",
+                        "channel": "gui.local",
+                        "action": "key",
+                        "value": json.dumps({"sequence": ["ctrl+f", "ctrl+a", "backspace", "type:M-501", "escape", "return"]}),
+                        "allowed_hosts": ["gui.local"],
+                    }, 5.0)
+        finally:
+            ns["_http_req"] = orig
+        self.assertTrue(res.get("ok"), res)
+        self.assertEqual(len(sent), 6)
+        self.assertEqual(sent[0], {"type": "key", "keys": ["ctrl", "f"]})
+        self.assertEqual(sent[3], {"type": "type", "text": "M-501"})
+        self.assertEqual(sent[4], {"type": "key", "keys": ["escape"]})
+        self.assertEqual(sent[5], {"type": "key", "keys": ["return"]})
+
+    async def test_agent_returns_pass_if_closing_turn_hits_429_after_all_verified(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        class RateLimitError(Exception):
+            pass
+
+        instr = "Ghi `/app/output/answer.json`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "data_write", {"path": "/app/output/answer.json", "content": {"ok": 1}})]),
+            resp("r2", calls=[mkc("c2", "qa_verify", {
+                "artifact": "/app/output/answer.json", "expected": {"ok": 1}, "observed": {"ok": 1},
+                "evidence": ["/app/files/in.txt"], "uncertain": [],
+            })]),
+        ]
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                if responses:
+                    return responses.pop(0)
+                raise RateLimitError("429 on closing prose turn")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+        async def fake_data(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"path": req.args.path, "verified": True}, evidence=["ok"], error=None)
+        async def fake_qa(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"verdict": "PASS", "issues": []}, evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"data": fake_data, "qa": fake_qa}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False), \
+                    patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+                status = await agent.run(instr, FakeEnv(), SimpleNamespace())
+            self.assertEqual(status, "PASS")
+
 if __name__ == "__main__":
     unittest.main()

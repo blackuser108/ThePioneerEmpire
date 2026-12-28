@@ -55,7 +55,7 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
                     blue_l.append(f'line 0,{y} {w},{y}')
             draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.16)','-draw',' '.join(blue_l),
                    '-stroke','rgba(255,0,0,0.45)','-draw',' '.join(red_l),
-                   '-stroke','none','-undercolor','rgba(255,255,255,0.78)','-fill','rgba(220,0,0,0.98)','-pointsize','16','-draw',' '.join(txt_l)]
+                   '-stroke','none','-undercolor','rgba(255,255,255,0.45)','-fill','rgba(220,0,0,0.98)','-pointsize','14','-draw',' '.join(txt_l)]
             if mark and 0<=mark[0]<=w and 0<=mark[1]<=h:
                 mx,my=mark
                 lx=min(max(4,mx+16),max(4,w-115))
@@ -224,7 +224,7 @@ class HarborAdapter:
             need_128k = (reservation["estimated_input"] + reservation["max_tokens"]) > 60_000
             fallbacks = [
                 m for m in allowed_env
-                if m != active_model and (not need_128k or _model_context_limit(m) >= 128_000)
+                if (not need_128k or _model_context_limit(m) >= 128_000)
             ]
             fallbacks.sort(key=lambda m: _fallback_sort_key(m, has_img=has_img))
             non_429_errors = 0

@@ -771,6 +771,9 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                 gy = min(719, max(0, cy)) if -8 <= cy <= 728 else cy
                 steps.append({"type": "click", "x": gx, "y": gy})
             for sk in seq_keys:
+                if isinstance(sk, str) and sk.startswith("type:"):
+                    steps.append({"type": "type", "text": sk[5:]})
+                    continue
                 kb = _build_gui_action("key", str(sk))
                 if kb is None:
                     return _fail("INVALID_INPUT", f"invalid key in sequence: {sk!r}")

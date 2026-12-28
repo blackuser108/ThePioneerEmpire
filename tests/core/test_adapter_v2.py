@@ -405,5 +405,28 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=128)
         self.assertEqual(seen, ["v-swift"])
 
+    async def test_retry_rotation_bounces_between_live_models_not_quota_dead_vpro(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if kwargs["model"] == "v-pro":
+                raise AssertionError("must NEVER touch quota-dead v-pro when v-swift and v-flash can rotate")
+            if len(seen) <= 3:
+                raise RateLimitError("429", retry_after=1)
+            return _ok_resp("ok-live", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        adapter._model_cooldown["v-pro"] = time.monotonic() + 500.0
+        adapter._consec_429["v-pro"] = 6
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            resp = await adapter.complete([{"role": "user", "content": "work"}], max_tokens=128)
+        self.assertEqual(resp.id, "ok-live")
+        self.assertNotIn("v-pro", seen)
+        self.assertIn("v-swift", seen)
+        self.assertIn("v-flash", seen)
+
 if __name__ == "__main__":
     unittest.main()
