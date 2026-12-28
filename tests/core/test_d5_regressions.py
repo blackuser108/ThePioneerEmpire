@@ -1934,5 +1934,19 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(out["success"], out)
             self.assertEqual(out["data"]["result"]["value"], "sum= 42")
 
+    def test_compact_tiers_very_old_data_run_results_to_500_chars_under_tight(self):
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("Xử lý tại http://shop.local:8080/ và ghi /app/output/answer.json")
+        st = RunState(prof)
+        old_res = {"data": "A" * 2000}
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"success": True, "data": {"result": old_res}})},
+        ] + [{"role": "assistant", "content": "step " + ("x" * 2500)} for _ in range(20)]
+        compacted = st.compact(msgs)
+        self.assertLess(len(compacted[2]["content"]), 700)
+
 if __name__ == "__main__":
     unittest.main()
