@@ -324,13 +324,16 @@ class RunState:
                             parsed_a = None
                         if isinstance(parsed_a, dict):
                             p_obj = parsed_a.get("params") if isinstance(parsed_a.get("params"), dict) else {}
+                            raw_code = str(p_obj.get("code") or "")
+                            code_head = raw_code[:160].rstrip()
+                            code_compact = (code_head + "\n# (older lines compacted)") if code_head else "# (compacted)"
                             compact_a = _json.dumps({
                                 "engine": str(parsed_a.get("engine") or "python"),
                                 "task": str(parsed_a.get("task") or "transform")[:80],
                                 "inputs": list(parsed_a.get("inputs") or [])[:6],
                                 "params": {
                                     "operation": str(p_obj.get("operation") or "transform"),
-                                    "code": "[earlier script omitted]",
+                                    "code": code_compact,
                                 },
                             }, ensure_ascii=False, separators=(",", ":"))
                             if new_tcs is None:

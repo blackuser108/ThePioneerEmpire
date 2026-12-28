@@ -364,13 +364,16 @@ class HarborAdapter:
                             if kwargs["model"] != cur_model and self._model_cooldown.get(kwargs["model"], 0.0) <= now_r:
                                 wait = min(wait, random.uniform(0.35, 0.75))
                         wait = max(wait, retry_after.get(kwargs["model"], 0.0) - now_r)
-                        if rem_ms > (wait + 15) * 1000:
+                        if rem_ms > (wait + 8) * 1000:
                             await asyncio.sleep(wait)
                             continue
                         if (kwargs["model"] != cur_model and rem_ms > 2_000
                                 and self._model_cooldown.get(kwargs["model"], 0.0) <= now_r):
                             sleep_s = min(wait, 0.25) if rem_ms <= 6_000 else min(wait, max(0.25, (rem_ms - 6_000) / 1000))
                             await asyncio.sleep(sleep_s)
+                            continue
+                        if _is_429 and rem_ms > 10_000:
+                            await asyncio.sleep(min(wait, max(1.0, (rem_ms - 8_000) / 1000)))
                             continue
                     raise
             usage = _value(response, "usage")

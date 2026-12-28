@@ -1210,7 +1210,7 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         parsed = json.loads(trimmed_tc)
         self.assertEqual(parsed["engine"], "python")
         self.assertEqual(parsed["inputs"], ["/app/files/a.csv"])
-        self.assertIn("omitted", parsed["params"]["code"])
+        self.assertIn("compacted", parsed["params"]["code"])
         c2 = st.compact(c1)
         self.assertEqual(c2[3]["tool_calls"][0]["function"]["arguments"], trimmed_tc)
 
@@ -1734,6 +1734,77 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             rgb[i:i + 220 * 3] = bytes((204, 204, 204)) * 220
         out = ns["screen_geometry"](bytes(rgb), w, h)
         self.assertEqual(out["boxes"], [(310, 192, 220, 24)])
+
+    def test_compact_data_run_code_uses_python_prefix_not_bracket_placeholder(self):
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("Xử lý tại http://shop.local:8080/ và ghi /app/output/answer.json")
+        st = RunState(prof)
+        big_code = "rows = read_file('/app/files/data.csv')['rows']\n" + ("x = 1\n" * 400) + "result = len(rows)"
+        args = json.dumps({
+            "engine": "python",
+            "task": "compute all",
+            "inputs": ["/app/files/data.csv"],
+            "params": {"operation": "transform", "code": big_code},
+        })
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "assistant", "content": "computing", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "data_run", "arguments": args}},
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"success": True, "data": {"result": {"value": 1}}})},
+        ] + [{"role": "assistant", "content": "step " + ("a" * 3200)} for _ in range(18)]
+        compacted = st.compact(msgs)
+        c_args = json.loads(compacted[2]["tool_calls"][0]["function"]["arguments"])
+        c_code = c_args["params"]["code"]
+        self.assertFalse(c_code.strip().startswith("["), c_code)
+        self.assertIn("rows = read_file", c_code)
+        self.assertLess(len(c_code), 300)
+
+    def test_worker_rejects_bracketed_placeholder_code_with_actionable_error(self):
+        import subprocess, sys
+        from team_agent.data.worker import WORKER
+
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "app" / "files").mkdir(parents=True)
+            patched = WORKER.replace('_FS_ROOT = Path("/")', f'_FS_ROOT = Path({td!r})')
+            payload = json.dumps({
+                "version": "2.1",
+                "call_id": "t-placeholder",
+                "args": {
+                    "tool": "data.run",
+                    "engine": "python",
+                    "task": "compute",
+                    "inputs": [],
+                    "params": {"operation": "transform", "code": "[script omitted]"},
+                },
+            })
+            proc = subprocess.run([sys.executable, "-I", "-c", patched, payload], text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertFalse(out["success"])
+            self.assertIn("placeholder", out["error"]["message"].lower())
+
+    def test_tool_arguments_rejects_malformed_json_string_params_instead_of_wiping(self):
+        from team_agent.agent import _tool_arguments
+
+        bad_raw = json.dumps({
+            "engine": "python",
+            "inputs": ["/app/files/hoa_don_da_tt.csv"],
+            "params": '{"operation": "transform", "code": "result = 1"',
+        })
+        with self.assertRaises(ValueError) as cm:
+            _tool_arguments("data.run", bad_raw)
+        self.assertIn("params", str(cm.exception).lower())
+
+    def test_prompts_require_reply_and_answer_json_consistency(self):
+        from team_agent.core.hybrid import TaskProfile
+        from team_agent.core.prompts import build_system_prompt
+
+        prof = TaskProfile.parse("Trả lời thư tại http://mail.local:8080/erp và ghi /app/output/answer.json")
+        sys_prompt = build_system_prompt(prof)
+        self.assertIn("consistently", sys_prompt.lower())
 
 if __name__ == "__main__":
     unittest.main()

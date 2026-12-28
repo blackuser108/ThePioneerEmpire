@@ -955,6 +955,8 @@ def _transform(inputs, params):
     code = params.get("code")
     if not isinstance(code, str) or not code.strip() or len(code) > 16000 or len(inputs) > 256:
         raise DataError("INVALID_INPUT", "transform requires code <=16000 characters and <=64 files")
+    if re.fullmatch(r"\s*\[[^\n]{1,120}\]\s*", code):
+        raise DataError("INVALID_INPUT", "code must be executable Python statements (not a bracketed placeholder); write the full Python script and assign result = ...")
     if sys.platform.startswith("linux"):
         import resource
         for key, limit in ((resource.RLIMIT_CPU, 25), (resource.RLIMIT_AS, 1024 * 1024 * 1024)):

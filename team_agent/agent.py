@@ -125,14 +125,19 @@ def _tool_arguments(tool, raw):
         raise ValueError("tool arguments must be an object")
     if tool == "data.run":
         params = args.get("params")
-        if isinstance(params, str) and params.lstrip().startswith("{"):
+        if isinstance(params, str) and params.strip():
             try:
                 parsed_p = json.loads(params, object_pairs_hook=_unique_object)
-                if isinstance(parsed_p, dict):
-                    params = parsed_p
-                    args["params"] = params
-            except ValueError:
-                pass
+            except ValueError as exc:
+                raise ValueError(
+                    "data_run params must be a JSON object (not a malformed JSON string): "
+                    "pass params={'operation':'transform','code':'...'}"
+                ) from exc
+            if isinstance(parsed_p, dict):
+                params = parsed_p
+                args["params"] = params
+            else:
+                raise ValueError("data_run params must be a JSON object")
         if not isinstance(params, dict):
             params = {}
             args["params"] = params
