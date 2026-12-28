@@ -957,7 +957,10 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
                         return _fail("INVALID_INPUT", "each xvfb form field needs integer x, y and string text")
                     cmds.append([xdotool, "mousemove", "--sync", str(it["x"]), str(it["y"]), "click", "1"])
                     if it.get("clear", True):
-                        cmds.append([xdotool, "key", "--", "ctrl+a"])
+                        cmds.append([xdotool, "click", "--repeat", "3", "--delay", "40", "1"])
+                        cmds.append([xdotool, "key", "--", "BackSpace"])
+                        cmds.append([xdotool, "key", "--", "Home"])
+                        cmds.append([xdotool, "key", "--", "shift+End"])
                         cmds.append([xdotool, "key", "--", "BackSpace"])
                     if it["text"]:
                         cmds.append([xdotool, "type", "--delay", "20", "--", it["text"]])
@@ -996,11 +999,23 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
                     else:
                         return _fail("INVALID_INPUT", "xvfb key sequence click needs integer x, y")
                     cmds.append([xdotool, "mousemove", "--sync", str(cx), str(cy), "click", "1"])
+                _known_keys = set(_x11_map.keys()) | {v.lower() for v in _x11_map.values()} | {
+                    "ctrl", "alt", "shift", "super", "super_l", "meta", "period", "comma", "colon",
+                    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+                }
                 for sk in seq_keys:
-                    chord = _map_x11_chord(str(sk))
-                    if not chord:
+                    raw_sk = str(sk)
+                    if not raw_sk.strip():
                         return _fail("INVALID_INPUT", f"invalid key in sequence: {sk!r}")
-                    cmds.append([xdotool, "key", "--", chord])
+                    toks = [p.strip() for p in re.split(r"[+\s]+", raw_sk.strip()) if p.strip()]
+                    is_key = bool(toks) and all((len(t) == 1 and t.isalnum()) or t.lower() in _known_keys for t in toks)
+                    if is_key and ("+" in raw_sk or len(toks) == 1):
+                        chord = _map_x11_chord(raw_sk)
+                        if not chord:
+                            return _fail("INVALID_INPUT", f"invalid key in sequence: {sk!r}")
+                        cmds.append([xdotool, "key", "--", chord])
+                    else:
+                        cmds.append([xdotool, "type", "--delay", "20", "--", raw_sk])
                 step_delay = 0.18
                 handled_seq = True
             elif isinstance(obj, list):

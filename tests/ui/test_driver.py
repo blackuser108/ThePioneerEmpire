@@ -549,5 +549,46 @@ class DriverTransportTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 ctx.cleanup()
 
+    async def test_xvfb_fields_clear_uses_tkinter_safe_selection_and_seq_types_literal_text(self):
+        with tempfile.TemporaryDirectory() as td_dir:
+            td_path = Path(td_dir)
+            bin_dir = td_path / "bin"
+            bin_dir.mkdir()
+            state_file = td_path / "xvfb_state.json"
+            state_file.write_text(json.dumps({"win_id": "2097715", "win_name": "TkApp", "screen_tag": 1, "actions": []}), encoding="utf-8")
+            _install_xvfb_shims(bin_dir, state_file)
+            ctx = SubprocessDriverContext(
+                env_overrides={"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "TEAM_UI_TMP_DIR": "/tmp"},
+                allowed_channels={"xvfb"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="xvfb:99:current")
+                self.assertTrue(obs.success, obs.error)
+
+                act1 = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="type",
+                    value=json.dumps({"fields": [{"x": 1130, "y": 659, "text": "26.449.200"}]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-fld-1",
+                )
+                self.assertTrue(act1.success, act1.error)
+                st1 = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertIn(["key", "--", "shift+End"], st1["actions"])
+                self.assertNotIn(["key", "--", "ctrl+a"], st1["actions"])
+
+                obs2 = await core.call(tool="ui.observe", target="xvfb:99:current")
+                act2 = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value=json.dumps({"click": [1130, 659], "sequence": ["Home", "shift+End", "BackSpace", "26.449.200"]}),
+                    expected_before=obs2.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-seq-txt-1",
+                )
+                self.assertTrue(act2.success, act2.error)
+                st2 = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertIn(["type", "--delay", "20", "--", "26.449.200"], st2["actions"])
+            finally:
+                ctx.cleanup()
+
 if __name__ == "__main__":
     unittest.main()
