@@ -1007,6 +1007,8 @@ def _transform(inputs, params):
             return __import__(name, globals, locals, fromlist, level)
         builtins_copy = _BUILTINS.copy()
         builtins_copy["__import__"] = _safe_import
+        _printed = []
+        builtins_copy["print"] = lambda *a, sep=" ", **kw: _printed.append(sep.join(str(x) for x in a))
         import datetime as _dt_mod
         scope = {"__builtins__": builtins_copy, "inputs": [_transform_input(p) for p in inputs],
                  "values": params.get("values", {}),
@@ -1014,7 +1016,10 @@ def _transform(inputs, params):
                  "datetime": _dt_mod, "ET": ET, "hashlib": hashlib}
         exec(compile(tree, "<transform>", "exec"), scope, scope)
         if "result" not in scope:
-            raise DataError("INVALID_INPUT", "assign a JSON value to result")
+            if _printed:
+                scope["result"] = "\n".join(_printed)
+            else:
+                raise DataError("INVALID_INPUT", "assign a JSON value to result")
         raw = json.dumps(scope["result"], allow_nan=False, ensure_ascii=False)
         nbytes = len(raw.encode("utf-8"))
         if nbytes > 64 * 1024:
@@ -1029,7 +1034,7 @@ def _transform(inputs, params):
     except (ArithmeticError, AttributeError, ImportError, LookupError, NameError, RecursionError,
             SyntaxError, TypeError, ValueError) as exc:
         msg = f"transform {type(exc).__name__}: {str(exc)[:160]}"
-        if ("'dict' object has no attribute 'split'" in msg or "slice(" in msg):
+        if ("'dict' object has no attribute 'split'" in msg or "'dict' object has no attribute 'strip'" in msg or "slice(" in msg):
             msg += " (Hint: read_file/inputs on .csv returns {'header':[...],'rows':[...]} dict, on .xlsx returns {sheet:[[...]]} dict — use d['rows'] or d['Sheet1']!)"
         raise DataError("INVALID_INPUT", msg) from exc
 

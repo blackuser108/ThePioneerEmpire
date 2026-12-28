@@ -1910,5 +1910,29 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r2.error.code, "STATE_CHANGED")
         self.assertEqual(len(calls), 1)
 
+    def test_worker_captures_print_output_when_result_not_assigned(self):
+        import subprocess, sys
+        from team_agent.data.worker import WORKER
+
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "app" / "files").mkdir(parents=True)
+            patched = WORKER.replace('_FS_ROOT = Path("/")', f'_FS_ROOT = Path({td!r})')
+            payload = json.dumps({
+                "version": "2.1",
+                "call_id": "t-print",
+                "args": {
+                    "tool": "data.run",
+                    "engine": "python",
+                    "task": "print fallback",
+                    "inputs": [],
+                    "params": {"operation": "transform", "code": "print('sum=', 42)"},
+                },
+            })
+            proc = subprocess.run([sys.executable, "-I", "-c", patched, payload], text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertTrue(out["success"], out)
+            self.assertEqual(out["data"]["result"]["value"], "sum= 42")
+
 if __name__ == "__main__":
     unittest.main()

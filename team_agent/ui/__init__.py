@@ -274,7 +274,7 @@ async def handle(req: Request, ctx: Context) -> Result:
         and bool(pre_text)
         and (a.expected_before == pre_text
              or a.expected_before.startswith(pre_state + " | ")
-             or (pre_text.startswith(pre_state + " | ") and len(a.expected_before) >= 6 and a.expected_before in pre_text))
+             or (len(a.expected_before) >= 6 and a.expected_before in pre_text))
     )
     gui_window_match = (
         channel in ("gui.local", "xvfb")
