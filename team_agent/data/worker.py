@@ -76,6 +76,8 @@ def _path(raw, output=False, exists=True):
     if not isinstance(raw, str) or not raw.startswith("/app/"):
         raise DataError("INVALID_INPUT", "path must be inside /app")
     parts = PurePosixPath(raw).parts
+    if any(part.casefold() in {".session", ".gui_token"} for part in parts[2:]):
+        raise DataError("INVALID_INPUT", "path traversal is not allowed: private credential file is auto-injected by web_get(), web_download(), ui_observe, and ui_act — never read it directly")
     if (".." in parts or "\\" in raw or "\0" in raw or str(PurePosixPath(raw)) != raw
             or any(_private_name(part) for part in parts[2:])):
         raise DataError("INVALID_INPUT", "path traversal is not allowed")
@@ -772,7 +774,7 @@ _METHODS = set("""
     search match fullmatch findall sub finditer compile normalize
     isalnum isspace isnumeric islower isupper capitalize swapcase rfind
     insert remove reverse clear value loads dumps fromisoformat
-    sha256 md5 hexdigest encode decode
+    sha256 md5 hexdigest encode decode b64decode b64encode
     fromstring find findall findtext iter attrib text tag
 """.split())
 class _TableParser(HTMLParser):
@@ -960,7 +962,7 @@ def _transform(inputs, params):
             if soft == resource.RLIM_INFINITY or soft > limit:
                 resource.setrlimit(key, (limit, hard))
     try:
-        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal", "csv", "unicodedata", "string", "functools", "copy", "gzip", "io", "html", "html.parser", "hashlib", "xml.etree.ElementTree"})
+        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal", "csv", "unicodedata", "string", "functools", "copy", "gzip", "io", "html", "html.parser", "hashlib", "xml.etree.ElementTree", "base64"})
         tree = ast.parse(code)
         defined_funcs = set()
         imported_names = set()
@@ -989,7 +991,7 @@ def _transform(inputs, params):
             if isinstance(node, ast.Attribute):
                 if node.attr.startswith("_"):
                     raise DataError("INVALID_INPUT", "private attributes are forbidden (use str(type(x)) instead of dunder attributes)")
-                if node.attr not in _METHODS and not (isinstance(node.value, ast.Name) and node.value.id in imported_names):
+                if node.attr not in _METHODS and not (isinstance(node.value, ast.Name) and node.value.id in (imported_names | {"json", "re", "math", "csv", "datetime", "ET", "hashlib"})):
                     raise DataError("INVALID_INPUT", f"unsupported transform method: {node.attr}")
             if isinstance(node, ast.Call):
                 if not (isinstance(node.func, ast.Attribute) or
@@ -1003,8 +1005,11 @@ def _transform(inputs, params):
             return __import__(name, globals, locals, fromlist, level)
         builtins_copy = _BUILTINS.copy()
         builtins_copy["__import__"] = _safe_import
+        import datetime as _dt_mod
         scope = {"__builtins__": builtins_copy, "inputs": [_transform_input(p) for p in inputs],
-                 "values": params.get("values", {})}
+                 "values": params.get("values", {}),
+                 "json": json, "re": re, "math": math, "csv": csv,
+                 "datetime": _dt_mod, "ET": ET, "hashlib": hashlib}
         exec(compile(tree, "<transform>", "exec"), scope, scope)
         if "result" not in scope:
             raise DataError("INVALID_INPUT", "assign a JSON value to result")
@@ -1021,7 +1026,10 @@ def _transform(inputs, params):
         return {"value": json.loads(raw)}
     except (ArithmeticError, AttributeError, ImportError, LookupError, NameError, RecursionError,
             SyntaxError, TypeError, ValueError) as exc:
-        raise DataError("INVALID_INPUT", f"transform {type(exc).__name__}: {str(exc)[:160]}") from exc
+        msg = f"transform {type(exc).__name__}: {str(exc)[:160]}"
+        if ("'dict' object has no attribute 'split'" in msg or "slice(" in msg):
+            msg += " (Hint: read_file/inputs on .csv returns {'header':[...],'rows':[...]} dict, on .xlsx returns {sheet:[[...]]} dict — use d['rows'] or d['Sheet1']!)"
+        raise DataError("INVALID_INPUT", msg) from exc
 
 
 def _run(args):

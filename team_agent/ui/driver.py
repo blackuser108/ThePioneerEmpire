@@ -483,6 +483,13 @@ def _handle_web(payload: dict, timeout: float) -> dict:
     if payload.get("action") in ("wait", "scroll"):
         return _fail("INVALID_INPUT", "Read links using ui.observe. Wait and scroll do not submit forms.")
     val = payload.get("value", "")
+    if isinstance(val, str) and val.lstrip().startswith("{"):
+        try:
+            _vobj = json.loads(val)
+        except ValueError:
+            _vobj = None
+        if isinstance(_vobj, dict) and (set(_vobj) & {"clicks", "fields"}) and not (set(_vobj) & {"path", "requests"}):
+            return _fail("INVALID_INPUT", 'Pixel clicks/fields macros are ONLY for gui.local/xvfb! On web HTTP channels (shop/erp/mail), pass JSON {"path":"/endpoint","method":"POST","data":{...}} or {"path":"/api/...","method":"POST","json":{...}}.')
     method, post_url, body_bytes = "POST", url, None
     post_headers = dict(headers)
     if val.strip().startswith("{"):

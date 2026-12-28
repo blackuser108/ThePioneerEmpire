@@ -126,6 +126,7 @@ class HarborAdapter:
         self._sem = asyncio.Semaphore(4)
         self._model_cooldown = {}
         self._consec_429 = {}
+        self._had_ok = set()
         self._last_img_size = None
 
     async def readback(self, target, timeout_ms):
@@ -228,12 +229,13 @@ class HarborAdapter:
             ]
             fallbacks.sort(key=lambda m: _fallback_sort_key(m, has_img=has_img))
             non_429_errors = 0
-            for attempt, delay in enumerate((1.5, 4.0, 8.0, 14.0, 22.0, 32.0, None)):
+            for attempt, delay in enumerate((1.0, 2.0, 3.5, 5.5, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, None)):
                 left = self.remaining_ms()
                 if left <= 0:
                     raise TimeoutError("task deadline exhausted")
                 has_img = any(isinstance(m.get("content"), list) for m in messages)
-                base_t = 40.0 if (attempt == 0 and has_img and tools) else 55.0
+                cur_try = kwargs.get("model", active_model)
+                base_t = 50.0 if _is_model_role(cur_try, "v-pro") else (35.0 if tools else 45.0)
                 req_timeout = min(base_t, left / 1000)
                 kwargs["timeout"] = req_timeout
                 if _is_model_role(kwargs.get("model", ""), "v-pro"):
@@ -245,7 +247,9 @@ class HarborAdapter:
                         # Semaphore wraps ONLY the HTTP call and is released before retry sleep.
                         async with self._sem:
                             response = await _await(create(**kwargs))
-                    self._consec_429[kwargs.get("model", active_model)] = 0
+                    _ok_m = kwargs.get("model", active_model)
+                    self._consec_429[_ok_m] = 0
+                    self._had_ok.add(_ok_m)
                     break
                 except asyncio.CancelledError as exc:
                     self.trajectory.append({
@@ -272,7 +276,7 @@ class HarborAdapter:
                         hdrs = getattr(getattr(exc, "response", None), "headers", None)
                         if name == "RateLimitError" and hdrs and hdrs.get("retry-after"):
                             try:
-                                wait = max(1.0, min(float(hdrs["retry-after"]), 30.0))
+                                wait = max(1.0, min(float(hdrs["retry-after"]), 15.0))
                             except ValueError:
                                 pass
                         cur_model = kwargs.get("model", active_model)
@@ -281,7 +285,7 @@ class HarborAdapter:
                             # Escalate cooldown up to 240s on persistent streaks (e.g. per-model daily quota).
                             streak = self._consec_429.get(cur_model, 0) + 1
                             self._consec_429[cur_model] = streak
-                            base_cd = 600.0 if streak >= 4 else min(120.0, 12.0 * (2 ** min(streak - 1, 3)))
+                            base_cd = 600.0 if (streak >= 4 or (streak >= 3 and cur_model not in self._had_ok)) else min(120.0, 12.0 * (2 ** min(streak - 1, 3)))
                             self._model_cooldown[cur_model] = now_r + max(wait, base_cd)
                         base_wait = wait
                         wait = max(1.0, wait * random.uniform(0.75, 1.35))

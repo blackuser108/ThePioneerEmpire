@@ -449,5 +449,42 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen[0], "v-flash")
         self.assertNotEqual(seen[1], "v-flash")
 
+    async def test_ten_retry_slots_survive_six_429s_plus_api_timeout(self):
+        class APITimeoutError(Exception):
+            pass
+
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if len(seen) <= 6:
+                raise RateLimitError("429", retry_after=1)
+            if len(seen) == 7:
+                raise APITimeoutError("socket timeout")
+            return _ok_resp("ok-after-7-errs", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            resp = await adapter.complete([{"role": "user", "content": "heavy"}], max_tokens=128)
+        self.assertEqual(resp.id, "ok-after-7-errs")
+        self.assertEqual(len(seen), 8)
+
+    async def test_three_429s_with_zero_prior_success_sets_600s_cooldown(self):
+        async def create(**kwargs):
+            if kwargs["model"] == "v-pro":
+                raise RateLimitError("429", retry_after=1)
+            return _ok_resp("ok-fb", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        adapter._consec_429["v-pro"] = 2
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            t0 = time.monotonic()
+            await adapter.complete([{"role": "user", "content": "dead"}], max_tokens=128)
+            self.assertGreaterEqual(adapter._model_cooldown["v-pro"] - t0, 550.0)
+
 if __name__ == "__main__":
     unittest.main()

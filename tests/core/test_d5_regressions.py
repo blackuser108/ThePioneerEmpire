@@ -844,5 +844,157 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
                 status = await agent.run(instr, FakeEnv(), SimpleNamespace())
             self.assertEqual(status, "PASS")
 
+    async def test_agent_blocks_repeated_identical_gui_click_on_same_screen_and_warns_on_revisit_loop(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở màn hình desktop ảo http://gui.local:8000 để xử lý."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "gui.local:desktop"})]),
+            resp("r2", calls=[mkc("c2", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "30,265",
+                "expected_before": "gui.local|screen:inbox1", "expected_after": "screen_changed", "operation_id": "op1",
+            })]),
+            # Go back to inbox1 via Ctrl+F
+            resp("r3", calls=[mkc("c3", "ui_act", {
+                "target": "gui.local:desktop", "action": "key", "value": '{"sequence":["ctrl+f","type:Hộp thư","escape","return"]}',
+                "expected_before": "gui.local|screen:mail602", "expected_after": "screen_changed", "operation_id": "op2",
+            })]),
+            # Try clicking the EXACT same spot (30,265) on the EXACT same inbox1 screen again -> MUST be blocked pre-exec!
+            resp("r4", calls=[mkc("c4", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "30,265",
+                "expected_before": "gui.local|screen:inbox1", "expected_after": "screen_changed", "operation_id": "op3",
+            })]),
+            resp("r5", content="done"),
+        ]
+        seen_msgs = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                seen_msgs.append(kwargs["messages"])
+                return responses.pop(0) if responses else resp("r-end", content="done")
+
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                import base64
+                png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32).decode("ascii")
+                return 0, json.dumps({"mime": "image/png", "data": png, "w": 1280, "h": 800}), ""
+
+        ui_calls = []
+        async def fake_ui(req, ctx):
+            ui_calls.append(req.args.operation_id if hasattr(req.args, "operation_id") else "obs")
+            if req.args.tool == "ui.observe":
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "gui.local|screen:inbox1", "elements": [], "screenshot_path": "/tmp/s1.png"},
+                              evidence=["ok"], error=None)
+            st = "gui.local|screen:mail602" if req.args.operation_id == "op1" else "gui.local|screen:inbox1"
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "screen_changed", "operation_id": req.args.operation_id, "page_state": st, "verified": True, "screenshot_path": "/tmp/s2.png"},
+                          evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"ui": fake_ui}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            self.assertNotIn("op3", ui_calls)
+            tool_msgs = [m["content"] for m in seen_msgs[-1] if m.get("role") == "tool"]
+            self.assertTrue(any("ctrl+f" in c.lower() and "already clicked" in c.lower() for c in tool_msgs), tool_msgs)
+
+    def test_web_act_rejects_gui_pixel_clicks_and_fields_macros(self):
+        ns = _load_driver()
+        with patch.dict(os.environ, {"TEAM_WEB_BASE_URLS": json.dumps({"shop": "http://shop.local:8080"})}):
+            r1 = ns["_handle_web"]({
+                "op": "act", "channel": "shop", "record_id": "/admin", "action": "click",
+                "value": '{"clicks":[[430,142]]}', "allowed_hosts": ["shop.local"],
+            }, 5.0)
+            r2 = ns["_handle_web"]({
+                "op": "act", "channel": "shop", "record_id": "/admin", "action": "type",
+                "value": '{"fields":[{"x":100,"y":200,"text":"hi"}]}', "allowed_hosts": ["shop.local"],
+            }, 5.0)
+        self.assertIn("error", r1)
+        self.assertEqual(r1["error"]["code"], "INVALID_INPUT")
+        self.assertIn("gui.local", r1["error"]["message"])
+        self.assertIn("error", r2)
+        self.assertEqual(r2["error"]["code"], "INVALID_INPUT")
+
+    async def test_doc_extract_batch_supports_up_to_32_files_and_hints_csv_to_read_file(self):
+        from team_agent.contracts import Request
+        from team_agent.doc import handle as doc_handle
+
+        class FakeCtx:
+            async def exec(self, cmd, timeout_ms):
+                return 0, json.dumps({"pages": [[1, "hello", False]], "count": 1}), ""
+            async def infer(self, prompt, images, timeout_ms):
+                return "ok"
+
+        # 1. CSV rejected with helpful read_file hint
+        req_csv = Request(version="2.1", call_id="c-csv", timeout_ms=5000, args={
+            "tool": "doc.extract", "path": "/tmp/web_att_abc.csv", "fields": ["text"],
+        })
+        res_csv = await doc_handle(req_csv, FakeCtx())
+        self.assertFalse(res_csv.success)
+        self.assertIn("read_file", res_csv.error.message)
+
+        # 2. 24-file batch succeeds (>12 old cap, <=32 new cap)
+        req_24 = Request(version="2.1", call_id="c-24", timeout_ms=10000, args={
+            "tool": "doc.extract",
+            "path": "/app/ho_so/f01.pdf",
+            "extra_paths": [f"/app/ho_so/f{i:02d}.pdf" for i in range(2, 25)],
+            "fields": ["text"],
+        })
+        res_24 = await doc_handle(req_24, FakeCtx())
+        self.assertTrue(res_24.success, res_24.error)
+        self.assertIn("f24.pdf", res_24.data["values"]["text"])
+
+    def test_worker_prepopulates_json_re_base64_and_hints_session_and_csv_dict(self):
+        import subprocess, sys, tempfile
+        from team_agent.data.worker import WORKER
+
+        with tempfile.TemporaryDirectory() as td:
+            root_d = Path(td)
+            (root_d / "app" / "files").mkdir(parents=True)
+            (root_d / "app" / "files" / "a.csv").write_text("k,v\n1,2\n", encoding="utf-8")
+            runner = WORKER.replace('_FS_ROOT = Path("/")', f'_FS_ROOT = Path({str(root_d)!r})')
+
+            # 1. Pre-populated json & re without import + base64 import
+            code1 = "import base64\nresult = {'j': json.loads('{\"x\":1}'), 'm': re.findall(r'\\d+', 'a12b'), 'b': base64.b64decode('aGk=').decode('utf-8')}"
+            p1 = {"version": "2.1", "call_id": "c1", "args": {"tool": "data.run", "engine": "python", "task": "t", "inputs": [], "params": {"operation": "transform", "code": code1}}}
+            out1 = json.loads(subprocess.run([sys.executable, "-c", runner, json.dumps(p1)], capture_output=True, text=True, check=True).stdout)
+            self.assertTrue(out1["success"], out1)
+            self.assertEqual(out1["data"]["result"]["value"], {"j": {"x": 1}, "m": ["12"], "b": "hi"})
+
+            # 2. Reading /app/.session explains auto-injection
+            p2 = {"version": "2.1", "call_id": "c2", "args": {"tool": "data.inspect", "path": "/app/.session"}}
+            out2 = json.loads(subprocess.run([sys.executable, "-c", runner, json.dumps(p2)], capture_output=True, text=True, check=True).stdout)
+            self.assertFalse(out2["success"])
+            self.assertIn("auto-injected", out2["error"]["message"])
+
+            # 3. Calling .split() on CSV dict gives clear dict-shape hint
+            code3 = "d = read_file('/app/files/a.csv')\nresult = d.split('\\n')"
+            p3 = {"version": "2.1", "call_id": "c3", "args": {"tool": "data.run", "engine": "python", "task": "t", "inputs": [], "params": {"operation": "transform", "code": code3}}}
+            out3 = json.loads(subprocess.run([sys.executable, "-c", runner, json.dumps(p3)], capture_output=True, text=True, check=True).stdout)
+            self.assertFalse(out3["success"])
+            self.assertIn("rows", out3["error"]["message"])
+
 if __name__ == "__main__":
     unittest.main()

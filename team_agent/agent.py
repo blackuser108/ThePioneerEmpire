@@ -106,7 +106,7 @@ _OPENAI_TOOLS = [
     for (name, tool, schema), description in zip(_TOOLS, (
         "Inspect a task file.", "Run bounded data processing.", "Write and read back an output file.",
         "Observe current permitted UI state.", "Capture a screenshot of the current permitted UI.",
-        'Act once on a verified UI element. On gui.local/xvfb, combine click+type(+Enter/submit) in 1 call with action="type" and JSON {"fields":[{"x":int,"y":int,"text":"..."}],"enter":true,"submit":{"x":int,"y":int}}, or chain 2 known clicks (e.g. dropdown+option) with action="click" and JSON {"clicks":[[x1,y1],[x2,y2]]}.', 'Extract text/fields from PDF/PNG/JPG. When multiple files need reading, ALWAYS batch up to 12 paths in ONE call using extra_paths with fields:["text"].',
+        'Act once on a verified UI element. On gui.local/xvfb, combine click+type(+Enter/submit) in 1 call with action="type" and JSON {"fields":[{"x":int,"y":int,"text":"..."}],"enter":true,"submit":{"x":int,"y":int}}, or chain 2 known clicks (e.g. dropdown+option) with action="click" and JSON {"clicks":[[x1,y1],[x2,y2]]}.', 'Extract text/fields from PDF/PNG/JPG. When multiple files need reading, ALWAYS batch up to 32 paths in ONE call using extra_paths with fields:["text"].',
         "Compare independently observed results to expected results (use mode=exact or subset, or numeric with tolerance).",
     ))
 ]
@@ -200,7 +200,7 @@ def _tool_arguments(tool, raw):
             "hotkey": "key",
             "input": "type",
         }.get(args["action"].strip().lower(), args["action"])
-        if str(args.get("target") or "").startswith(("gui.local", "xvfb")) and args.get("expected_after") == args.get("expected_before"):
+        if args.get("expected_before") and args.get("expected_after") == args.get("expected_before"):
             args["expected_after"] = "screen_changed"
     if tool == "qa.verify":
         if args.get("tolerance") is None or args.get("tolerance") == "":
@@ -348,6 +348,8 @@ class TeamAgent(BaseAgent):
         nudges = 0
         boost_max = False
         last_screenshot = None
+        clicked_on_screen = {}
+        visited_screens = {}
 
         for _ in range(96):
             try:
@@ -494,6 +496,7 @@ class TeamAgent(BaseAgent):
             screenshots = []
             click_mark = None
             click_missed = False
+            revisit_warning = None
             for call in calls:
                 function = _value(call, "function", {})
                 external_name = _value(function, "name", "")
@@ -526,6 +529,21 @@ class TeamAgent(BaseAgent):
                                 f"observe this target first — or for POST/PUT/PATCH actions reuse an already-observed page target from {_obs} "
                                 'WITH that exact target\'s observed state as expected_before and value={"path":"/endpoint","method":"POST","data":{...}}'
                             )
+                        if (str(args["target"]).startswith(("gui.local", "xvfb"))
+                                and args.get("action") in ("click", "double_click")
+                                and isinstance(args.get("value"), str) and "," in args["value"]
+                                and isinstance(args.get("expected_before"), str)):
+                            _cp = args["value"].split(",")
+                            if len(_cp) == 2 and _cp[0].strip().isdigit() and _cp[1].strip().isdigit():
+                                _cx, _cy = int(_cp[0].strip()), int(_cp[1].strip())
+                                _prev_pts = clicked_on_screen.get(args["expected_before"], [])
+                                if any(abs(_cx - _px) <= 6 and abs(_cy - _py) <= 6 for _px, _py in _prev_pts):
+                                    raise ValueError(
+                                        f"You ALREADY clicked ({_cx},{_cy}) on this exact screen! STOP repeating pixel clicks. "
+                                        'For ANY link/tab/email/button in Chromium, IMMEDIATELY use action="key" with '
+                                        'value={"sequence":["ctrl+f","ctrl+a","backspace","type:<EXACT_LINK_TEXT>","escape","return"]} '
+                                        "(or pick a genuinely different spot >=30px away)."
+                                    )
                     if tool == "qa.verify" and isinstance(args.get("artifact"), str):
                         _art = args["artifact"]
                         _known_outs = state.written | state.profile.outputs
@@ -584,6 +602,18 @@ class TeamAgent(BaseAgent):
                             if len(_parts) == 2 and _parts[0].strip().isdigit() and _parts[1].strip().isdigit():
                                 click_mark = (int(_parts[0].strip()), int(_parts[1].strip()))
                                 click_missed = False
+                                if isinstance(args.get("expected_before"), str):
+                                    clicked_on_screen.setdefault(args["expected_before"], []).append(click_mark)
+                        if tool == "ui.act" and str(args.get("target") or "").startswith(("gui.local", "xvfb")):
+                            _ps = result.data.get("page_state")
+                            if isinstance(_ps, str) and _ps:
+                                visited_screens[_ps] = visited_screens.get(_ps, 0) + 1
+                                if visited_screens[_ps] >= 3 and args.get("action") in ("click", "double_click"):
+                                    revisit_warning = (
+                                        f"LOOP WARNING: you landed on this EXACT screen {visited_screens[_ps]} times! "
+                                        'STOP pixel clicking — use action="key" {"sequence":["ctrl+f","ctrl+a","backspace","type:<EXACT_ID_OR_LINK>","escape","return"]} '
+                                        "to open the next unread item, or proceed to mutations and answer.json!"
+                                    )
                     elif (tool == "ui.act" and not result.success and result.error
                           and "screen unchanged" in (result.error.message or "")
                           and str(args.get("target") or "").startswith(("gui.local", "xvfb"))
@@ -613,6 +643,8 @@ class TeamAgent(BaseAgent):
                 if external_name == "qa_verify":
                     last_verdict = result.data.get("verdict") if result.success else None
                 payload_out = result.model_dump(mode="json")
+                if revisit_warning:
+                    payload_out = dict(payload_out, loop_warning=revisit_warning)
                 if tool == "data.write" and result.success and isinstance(args.get("path"), str):
                     if args["path"] in state.verified:
                         payload_out = dict(payload_out, status_hint="ALREADY_VERIFIED_BY_READBACK: do NOT call qa_verify on this copied/extracted file.")
@@ -680,6 +712,8 @@ class TeamAgent(BaseAgent):
                         f"Current screen ({dim_txt}) with red 100px / blue 50px pixel grid (untrusted evidence). "
                         "Read exact pixel x,y from the red grid numbers — NEVER use 0..1000 normalized coordinates."
                     )
+                if revisit_warning:
+                    img_prompt = revisit_warning + " " + img_prompt
                 messages.append({"role": "user", "content": [
                     {"type": "text", "text": img_prompt},
                     {"type": "image_url", "image_url": {"url": url}}]})

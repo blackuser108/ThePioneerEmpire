@@ -42,12 +42,12 @@ async def _handle_batch(req: Request, ctx: Context, a: Extract, end: float) -> R
                       data={}, evidence=[], error=Failure(code=code, message=message, retryable=False))
 
     all_paths = [a.path] + [p for p in (a.extra_paths or []) if p != a.path]
-    if len(all_paths) > 12:
-        return fail("INVALID_INPUT", "extra_paths supports up to 11 additional files (12 total per call)")
+    if len(all_paths) > 32:
+        return fail("INVALID_INPUT", "extra_paths supports up to 31 additional files (32 total per call)")
     if len(a.fields) != 1:
         return fail("INVALID_INPUT", "batch doc.extract with extra_paths requires a single field such as ['text']")
     field_name = a.fields[0]
-    sem = asyncio.Semaphore(2)
+    sem = asyncio.Semaphore(4)
 
     async def run_one(path_str: str):
         async with sem:
@@ -62,7 +62,7 @@ async def _handle_batch(req: Request, ctx: Context, a: Extract, end: float) -> R
             except TimeoutError:
                 return path_str, "[UNREADABLE: timeout]", []
             except Exception as exc:
-                if type(exc).__name__ in {"APIConnectionError", "APITimeoutError", "RateLimitError", "InternalServerError", "ServiceUnavailableError"}:
+                if type(exc).__name__ in {"APIConnectionError", "APITimeoutError", "RateLimitError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError"}:
                     return path_str, f"[UNREADABLE: {type(exc).__name__}]", []
                 raise
             if sub_res.success:
@@ -80,7 +80,8 @@ async def _handle_batch(req: Request, ctx: Context, a: Extract, end: float) -> R
         chunks.append(f"=== FILE: {pth} ===\n{txt[:per_file_cap]}")
         evidence.extend(evs)
     if not evidence:
-        return fail("UNAVAILABLE", "all batch documents failed to extract")
+        reasons = "; ".join(f"{p}: {t[:90]}" for p, t, _ in outcomes[:3])
+        return fail("UNAVAILABLE", f"all batch documents failed to extract ({reasons})")
     return Result(
         version=req.version,
         call_id=req.call_id,
@@ -115,7 +116,9 @@ async def handle(req: Request, ctx: Context) -> Result:
         return fail("INVALID_INPUT", "invalid document path")
     kind = PurePosixPath(path).suffix.lower()
     pdf = kind == ".pdf"
-    if (path != a.path or kind not in {".pdf", ".png", ".jpg", ".jpeg"}
+    if kind not in {".pdf", ".png", ".jpg", ".jpeg"}:
+        return fail("INVALID_INPUT", f"doc_extract only supports .pdf/.png/.jpg (got {kind or 'none'}); for .csv/.xml/.json/.txt/.xlsx use data_run python with read_file({path!r})")
+    if (path != a.path
             or not a.fields or len(set(a.fields)) != len(a.fields)
             or any(not f.strip() for f in a.fields)
             or (a.pages is not None and not 1 <= len(set(a.pages)) == len(a.pages) <= 6)
