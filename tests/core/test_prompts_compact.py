@@ -327,5 +327,32 @@ class PromptsAndCompactionTests(unittest.TestCase):
         self.assertEqual(r3.data["verdict"], "REPAIR")
         self.assertIn("mode='subset'", " ".join(r3.data["issues"]))
 
+    def test_xlsx_readback_verifies_sparse_cells_independently(self):
+        import asyncio
+        from team_agent.contracts import Request, Verify
+        from team_agent.qa import handle as qa_handle
+        class FakeCtx:
+            sources = {"/app/files/data.xlsx"}
+            copies = {}
+            async def exec(self, cmd, timeout_ms):
+                if cmd.startswith("test -f"):
+                    return 0, "", ""
+                return 0, json.dumps({"sheets": {"Doanh thu": [["A", "B"], ["CN01", 100], ["CN02", 250]]}}), ""
+        req_ok = Request(version="2.1", call_id="c-ok", timeout_ms=5000, args=Verify(
+            tool="qa.verify", artifact="/app/output/data.xlsx",
+            expected={"cells": [{"sheet": "Doanh thu", "address": "B2", "value": 100}, {"sheet": "Doanh thu", "address": "B3", "value": 250}]},
+            observed={}, evidence=["/app/files/data.xlsx"], uncertain=[],
+        ))
+        r_ok = asyncio.run(qa_handle(req_ok, FakeCtx()))
+        self.assertEqual(r_ok.data["verdict"], "PASS")
+
+        req_bad = Request(version="2.1", call_id="c-bad", timeout_ms=5000, args=Verify(
+            tool="qa.verify", artifact="/app/output/data.xlsx",
+            expected={"cells": [{"sheet": "Doanh thu", "address": "B3", "value": 999}]},
+            observed={}, evidence=["/app/files/data.xlsx"], uncertain=[],
+        ))
+        r_bad = asyncio.run(qa_handle(req_bad, FakeCtx()))
+        self.assertEqual(r_bad.data["verdict"], "REPAIR")
+
 if __name__ == "__main__":
     unittest.main()

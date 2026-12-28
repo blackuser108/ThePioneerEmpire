@@ -143,7 +143,7 @@ async def handle(req, ctx):
                 orows = obs_s.get(sn)
                 if erows != orows:
                     if not isinstance(erows, list) or not isinstance(orows, list):
-                        issues = [*issues, f"hint: sheet {sn!r} must be a list of rows"]
+                        issues = [*issues, f"hint: sheet {sn!r} must be a list of rows, or pass expected={{'cells':[{{'sheet':{sn!r},'address':'A1','value':...}}]}} for sparse cell edits"]
                     else:
                         diff_idx = next((idx for idx, (er, orow) in enumerate(zip(erows, orows)) if er != orow), None)
                         if diff_idx is not None:

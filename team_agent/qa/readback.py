@@ -246,5 +246,28 @@ async def re_read(a, ctx, timeout_ms):
             only_rows = next(iter(values["sheets"].values()))
             if isinstance(only_rows, list):
                 values = {"header": only_rows[0] if only_rows else [], "rows": only_rows[1:]}
+        elif (set(a.expected) == {"cells"} and isinstance(a.expected.get("cells"), list)
+              and a.expected["cells"] and isinstance(values.get("sheets"), dict)):
+            import re as _re
+            obs_cells = []
+            valid_cells = True
+            for it in a.expected["cells"]:
+                if not isinstance(it, dict) or not isinstance(it.get("sheet"), str) or not isinstance(it.get("address"), str):
+                    valid_cells = False
+                    break
+                m_ref = _re.fullmatch(r"([A-Za-z]{1,3})([1-9][0-9]*)", it["address"].strip())
+                if not m_ref:
+                    valid_cells = False
+                    break
+                col_i = 0
+                for ch in m_ref.group(1).upper():
+                    col_i = 26 * col_i + (ord(ch) - 64)
+                row_i = int(m_ref.group(2)) - 1
+                col_i -= 1
+                srows = values["sheets"].get(it["sheet"])
+                actual_v = srows[row_i][col_i] if (isinstance(srows, list) and row_i < len(srows) and isinstance(srows[row_i], list) and col_i < len(srows[row_i])) else None
+                obs_cells.append({"sheet": it["sheet"], "address": it["address"], "value": actual_v})
+            if valid_cells:
+                values = {"cells": obs_cells}
     a.observed = values
     return None
