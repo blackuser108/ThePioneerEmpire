@@ -92,7 +92,7 @@ _TOOLS = [
             "artifact": {"type": "string"}, "expected": {"type": "object"},
             "observed": {"type": "object"}, "evidence": {"type": "array", "items": {"type": "string"}},
             "uncertain": {"type": "array", "items": {"type": "string"}},
-            "mode": {"type": "string", "enum": ["exact", "subset", "schema", "numeric"]},
+            "mode": {"type": "string", "enum": ["exact", "subset", "numeric"]},
             "tolerance": {"type": ["number", "null"]},
         }, "required": ["artifact", "expected", "observed", "evidence", "uncertain"]}),
 ]
@@ -107,7 +107,7 @@ _OPENAI_TOOLS = [
         "Inspect a task file.", "Run bounded data processing.", "Write and read back an output file.",
         "Observe current permitted UI state.", "Capture a screenshot of the current permitted UI.",
         'Act once on a verified UI element. On gui.local, combine click+type(+Enter/submit) in 1 call with action="type" and JSON {"fields":[{"x":int,"y":int,"text":"..."}],"enter":true,"submit":{"x":int,"y":int}}, or chain 2 known clicks (e.g. dropdown+option) with action="click" and JSON {"clicks":[[x1,y1],[x2,y2]]}.', 'Extract text/fields from PDF/PNG/JPG. When multiple files need reading, ALWAYS batch up to 12 paths in ONE call using extra_paths with fields:["text"].',
-        "Compare independently observed results to expected results.",
+        "Compare independently observed results to expected results (use mode=exact or subset, or numeric with tolerance).",
     ))
 ]
 
@@ -392,6 +392,14 @@ class TeamAgent(BaseAgent):
                 from .ui.validation import parse_target as _pt
                 acted_ch = {_pt(t[3:])[0] for t in state.actions & state.verified}
                 missing_mut = sorted(state.profile.mutations - acted_ch)
+                missing_outputs = sorted(state.profile.outputs - state.written)
+                copied_dirs = {t.rpartition("/")[0] + "/" for t in state.copied & state.verified}
+                missing_copy_dirs = sorted(state.profile.copy_dirs - copied_dirs)
+                missing_out_dirs = sorted(
+                    d for d in state.profile.output_dirs
+                    if not any(w.startswith(d) for w in state.written)
+                )
+                missing_dirs = sorted(set(missing_copy_dirs) | set(missing_out_dirs))
                 pending_ver = state.unverified() & state.written
                 _repaired = set(state.repairs) & (state.written | state.profile.outputs)
                 _real_sources = {s for s in adapter.sources if isinstance(s, str) and not s.startswith("/app/output/")}
@@ -399,9 +407,11 @@ class TeamAgent(BaseAgent):
                     not _real_sources
                     or last_verdict == "PASS"
                     or bool(pending_ver - _repaired)
+                    or bool(missing_outputs)
+                    or bool(missing_dirs)
                     or all(t.startswith("ui:") for t in _repaired)
                 )
-                if not done and not core.blocked and (not _repaired or _allow_retry_nudge) and nudges < 8 and (not state.written or bool(missing_mut) or bool(pending_ver)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 4_000:
+                if not done and not core.blocked and (not _repaired or _allow_retry_nudge) and nudges < 8 and (not state.written or bool(missing_mut) or bool(pending_ver) or bool(missing_dirs)) and (state.observed or adapter.sources or state.written) and adapter.remaining_ms() > 4_000:
                     nudges += 1
                     seen_ui_ch = set()
                     missing_ver = []
@@ -420,13 +430,18 @@ class TeamAgent(BaseAgent):
                         if valid_ev
                         else (f"Use evidence=[{sample_ev!r}] (literal substring from prompt) in qa_verify." if sample_ev else "Copy an exact literal substring (>=20 chars) from the task prompt as 'instruction:<excerpt>'.")
                     )
+                    dir_hint = (
+                        f" Missing required output directories (no files written yet): {missing_dirs} — use data_write (e.g. tar_extract_batch / copy_batch / per-file writes) to populate them!"
+                        if missing_dirs else ""
+                    )
+                    out_hint = f" Missing required output files: {missing_outputs}." if missing_outputs else ""
                     messages.append({
                         "role": "user",
                         "content": (
                             f"Task is not complete yet. Unverified targets: {missing_ver}. "
-                            f"Missing required software mutations on channels: {missing_mut}. "
+                            f"Missing required software mutations on channels: {missing_mut}.{out_hint}{dir_hint} "
                             f"{ev_hint} "
-                            "Do not stop with text only; perform all required mutations with ui_act, write required outputs, and call qa_verify for EACH unverified target (for ui: targets use mode='subset', expected={'state': '<exact observed state>'}, observed={}, evidence=[<valid path or instruction:excerpt>])."
+                            "Do not stop with text only; perform all required mutations with ui_act, write all required outputs/directories, and call qa_verify for EACH unverified target (for ui: targets use mode='subset', expected={'state': '<exact observed state>'}, observed={}, evidence=[<valid path or instruction:excerpt>])."
                         ),
                     })
                     continue
@@ -480,13 +495,14 @@ class TeamAgent(BaseAgent):
                         tool=tool,
                         **args,
                     )
+                    state.record(tool, args, result)
                     if tool in ("data.write", "ui.act") and (
                         result.success
                         or not result.error
                         or result.error.code not in ("INVALID_INPUT", "STATE_CHANGED")
                     ):
-                        last_verdict = None
-                    state.record(tool, args, result)
+                        if not (tool == "data.write" and result.success and args.get("path") in state.verified):
+                            last_verdict = None
                     if tool == "data.write":
                         adapter.copies.pop(args["path"], None)
                         if result.success and args["content"] == {"operation": "copy"} and args.get("source"):
@@ -531,16 +547,28 @@ class TeamAgent(BaseAgent):
                 if external_name == "qa_verify":
                     last_verdict = result.data.get("verdict") if result.success else None
                 payload_out = result.model_dump(mode="json")
-                if external_name == "qa_verify" and last_verdict == "PASS" and state.complete() and not core.blocked:
-                    if adapter.remaining_ms() < 25_000:
-                        trajectory.append({
-                            "type": "finished", "status": "PASS",
-                            "answer": "All required outputs and UI mutations verified.",
-                            "elapsed_ms": int((time.monotonic() - started) * 1000),
-                            "remaining_tokens": budget.remaining,
-                        })
-                        return "PASS"
-                    payload_out = dict(payload_out, status_hint="ALL_REQUIRED_TARGETS_VERIFIED: stop immediately with a concise summary; do NOT mutate or call more tools.")
+                if external_name == "qa_verify" and last_verdict == "PASS" and not core.blocked:
+                    if state.complete():
+                        if adapter.remaining_ms() < 25_000:
+                            trajectory.append({
+                                "type": "finished", "status": "PASS",
+                                "answer": "All required outputs and UI mutations verified.",
+                                "elapsed_ms": int((time.monotonic() - started) * 1000),
+                                "remaining_tokens": budget.remaining,
+                            })
+                            return "PASS"
+                        payload_out = dict(payload_out, status_hint="ALL_REQUIRED_TARGETS_VERIFIED: stop immediately with a concise summary; do NOT mutate or call more tools.")
+                    else:
+                        _rem_out = sorted(state.profile.outputs - state.written)
+                        _rem_dirs = sorted(
+                            d for d in (state.profile.output_dirs | state.profile.copy_dirs)
+                            if not any(w.startswith(d) for w in state.written)
+                        )
+                        if _rem_out or _rem_dirs:
+                            payload_out = dict(
+                                payload_out,
+                                remaining_hint=f"NOT_COMPLETE_YET: still missing outputs={_rem_out}, output_dirs={_rem_dirs}. Write/extract all required files before stopping.",
+                            )
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call_id,

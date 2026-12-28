@@ -1,8 +1,11 @@
 """Python source shipped to the task. No runtime host file access."""
 
 WORKER = r'''
+import _strptime
 import ast
 import csv
+from datetime import datetime as _dt_warm
+_dt_warm.strptime('2020-01-01', '%Y-%m-%d')
 import gzip
 import hashlib
 import io
@@ -954,8 +957,9 @@ def _transform(inputs, params):
                         isinstance(node.func, ast.Name) and (node.func.id in _BUILTINS or node.func.id in defined_funcs or node.func.id in imported_names)):
                     fname = node.func.id if isinstance(node.func, ast.Name) else type(node.func).__name__
                     raise DataError("INVALID_INPUT", f"unsupported transform function: {fname} (use inputs[0] or read_file('/app/...'))")
+        _RUNTIME_SAFE_MODS = _SAFE_MODS | frozenset({"_strptime", "time", "locale", "calendar", "_locale", "zlib", "_compression", "encodings", "encodings.utf_8", "encodings.latin_1", "encodings.ascii"})
         def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-            if level != 0 or name not in _SAFE_MODS:
+            if level != 0 or name not in _RUNTIME_SAFE_MODS:
                 raise ImportError(f"import not allowed: {name}")
             return __import__(name, globals, locals, fromlist, level)
         builtins_copy = _BUILTINS.copy()
@@ -976,7 +980,7 @@ def _transform(inputs, params):
                 hint += f" len={len(val)}"
             raise DataError("INVALID_INPUT", f"result is {nbytes} bytes (max 65536, {hint}); filter/aggregate/slice in Python before assigning result")
         return {"value": json.loads(raw)}
-    except (ArithmeticError, AttributeError, LookupError, NameError, RecursionError,
+    except (ArithmeticError, AttributeError, ImportError, LookupError, NameError, RecursionError,
             SyntaxError, TypeError, ValueError) as exc:
         raise DataError("INVALID_INPUT", f"transform {type(exc).__name__}: {str(exc)[:160]}") from exc
 
@@ -1335,6 +1339,15 @@ def _handle_local(req):
         return Result(version=req.version, call_id=req.call_id, success=False,
                       data={}, evidence=[], error=Failure(code="INTERNAL",
                           message=f"{type(exc).__name__}: {exc}", retryable=False))
+    except Exception as exc:
+        if mutated:
+            return Result(version=req.version, call_id=req.call_id, success=False,
+                          data={}, evidence=[], error=Failure(code="UNKNOWN_EFFECT",
+                              message=f"output may have changed; read it again: {type(exc).__name__}: {str(exc)[:180]}",
+                              retryable=False))
+        return Result(version=req.version, call_id=req.call_id, success=False,
+                      data={}, evidence=[], error=Failure(code="INTERNAL",
+                          message=f"{type(exc).__name__}: {str(exc)[:180]}", retryable=False))
 
 
 def _cell_readback(cell, archive):

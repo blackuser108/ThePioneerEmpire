@@ -151,5 +151,133 @@ class D3Round2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed["content"]["operation"], "copy_batch")
 
 
+
+class D3RuntimeAndCompletionTests(unittest.IsolatedAsyncioTestCase):
+    def test_python_transform_datetime_strptime_works_in_worker(self):
+        import subprocess
+        import sys
+        from team_agent.data.worker import WORKER
+
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "app" / "files").mkdir(parents=True)
+            patched = WORKER.replace('_FS_ROOT = Path("/")', f'_FS_ROOT = Path({td!r})')
+            payload = json.dumps({
+                "version": "2.1",
+                "call_id": "t-strptime",
+                "args": {
+                    "tool": "data.run",
+                    "engine": "python",
+                    "task": "parse ts",
+                    "inputs": [],
+                    "params": {
+                        "operation": "transform",
+                        "code": (
+                            "from datetime import datetime, timedelta\n"
+                            "dt = datetime.strptime('2026-04-12T05:20:56', '%Y-%m-%dT%H:%M:%S') + timedelta(hours=7)\n"
+                            "result = dt.strftime('%Y-%m-%d %H:%M:%S')\n"
+                        ),
+                    },
+                },
+            })
+            proc = subprocess.run([sys.executable, "-I", "-c", patched, payload], text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out = json.loads(proc.stdout)
+            self.assertTrue(out["success"], out)
+            self.assertEqual(out["data"]["result"]["value"], "2026-04-12 12:20:56")
+
+    def test_qa_verify_tool_schema_excludes_schema_mode(self):
+        from team_agent.agent import _OPENAI_TOOLS
+        qa_tool = next(t for t in _OPENAI_TOOLS if t["function"]["name"] == "qa_verify")
+        modes = qa_tool["function"]["parameters"]["properties"]["mode"]["enum"]
+        self.assertNotIn("schema", modes)
+        self.assertEqual(set(modes), {"exact", "subset", "numeric"})
+
+    async def test_agent_nudges_when_output_dir_still_empty_after_answer_verified(self):
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = (
+            "Khôi phục các tệp hợp lệ sang `/app/output/khoi_phuc/`. "
+            "Ghi báo cáo tổng hợp vào `/app/output/answer.json`."
+        )
+        seen_requests = []
+
+        def make_resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid,
+                model="fake-model",
+                usage=SimpleNamespace(total_tokens=15),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+
+        def make_call(cid, name, args):
+            return SimpleNamespace(
+                id=cid, type="function",
+                function=SimpleNamespace(name=name, arguments=json.dumps(args)),
+            )
+
+        responses = [
+            make_resp("r1", calls=[make_call("c1", "data_write", {
+                "path": "/app/output/answer.json",
+                "content": {"ban_hong": [], "tu_choi": []},
+            })]),
+            make_resp("r2", calls=[make_call("c2", "qa_verify", {
+                "artifact": "/app/output/answer.json",
+                "expected": {"ban_hong": [], "tu_choi": []},
+                "observed": {"ban_hong": [], "tu_choi": []},
+                "evidence": ["/app/files/yeu_cau.txt"],
+                "uncertain": [],
+                "mode": "exact",
+            })]),
+            # Model prematurely stops without extracting files to /app/output/khoi_phuc/
+            make_resp("r3", content="Done with answer.json"),
+            # After nudge, model writes into /app/output/khoi_phuc/
+            make_resp("r4", calls=[make_call("c4", "data_write", {
+                "path": "/app/output/khoi_phuc/doc.txt",
+                "content": "restored",
+            })]),
+            make_resp("r5", content="All files restored and verified."),
+        ]
+
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                seen_requests.append(kwargs["messages"])
+                return responses.pop(0)
+
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+
+        async def fake_data(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"path": req.args.path, "verified": True}, evidence=["ok"], error=None)
+
+        async def fake_qa(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"verdict": "PASS", "issues": []}, evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"data": fake_data, "qa": fake_qa}, trajectory=trajectory
+            )
+            ctx = SimpleNamespace(metadata={})
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), ctx)
+            traj = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))
+            self.assertEqual(traj["events"][-1]["status"], "PASS", traj["events"][-3:])
+            all_text = " ".join(str(m.get("content", "")) for req in seen_requests for m in req if m.get("role") == "user")
+            self.assertIn("/app/output/khoi_phuc/", all_text)
+
+
 if __name__ == "__main__":
     unittest.main()
