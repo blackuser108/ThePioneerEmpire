@@ -351,5 +351,55 @@ class D3RuntimeAndCompletionTests(unittest.IsolatedAsyncioTestCase):
         joined = " ".join(res.data["issues"])
         self.assertIn("top-level keys ['khong_chuyen', 'tep_du_lieu_ca_nhan']", joined)
 
+    async def test_batch_doc_extract_isolates_single_file_connection_error(self):
+        class APIConnectionError(Exception):
+            pass
+
+        class FakeCtx:
+            async def exec(self, command, timeout_ms):
+                if command.startswith("rm "):
+                    return 0, "", ""
+                return 0, json.dumps({"pages": [[1, "", True]], "count": 1}), ""
+
+            async def infer(self, prompt, images, timeout_ms):
+                if "flaky.png" in images[0]:
+                    raise APIConnectionError("connection dropped")
+                return f"OCR({images[0]})"
+
+        req = Request(
+            version="2.1", call_id="b-conn", timeout_ms=30000,
+            args={
+                "tool": "doc.extract",
+                "path": "/app/files/good.png",
+                "extra_paths": ["/app/files/flaky.png"],
+                "fields": ["text"],
+                "pages": None,
+            },
+        )
+        res = check(req, await doc_handle(req, FakeCtx()))
+        self.assertTrue(res.success, res)
+        txt = res.data["values"]["text"]
+        self.assertIn("OCR(/app/files/good.png)", txt)
+        self.assertIn("[UNREADABLE:", txt)
+
+    def test_compact_pins_up_to_six_early_doc_extracts(self):
+        profile = TaskProfile.parse("Write /app/output/answer.json")
+        st = RunState(profile)
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "instr"},
+        ]
+        # 5 distinct early doc.extract tool outputs + enough filler to exceed compaction threshold
+        for i in range(5):
+            msgs.append({"role": "assistant", "content": None, "tool_calls": [{"id": f"d{i}", "type": "function", "function": {"name": "doc_extract", "arguments": "{}"}}]})
+            msgs.append({"role": "tool", "tool_call_id": f"d{i}", "content": json.dumps({"data": {"values": {"text": f"DOC_RULE_{i}_MARKER " + ("x" * 1800)}}})})
+        for j in range(40):
+            msgs.append({"role": "assistant", "content": "step " + ("y" * 2000), "tool_calls": [{"id": f"r{j}", "type": "function", "function": {"name": "data_run", "arguments": "{}"}}]})
+            msgs.append({"role": "tool", "tool_call_id": f"r{j}", "content": json.dumps({"data": {"result": {"v": "z" * 4000}}})})
+        compacted = st.compact(msgs, force=False)
+        blob = json.dumps(compacted, ensure_ascii=False)
+        for i in range(5):
+            self.assertIn(f"DOC_RULE_{i}_MARKER", blob)
+
 if __name__ == "__main__":
     unittest.main()

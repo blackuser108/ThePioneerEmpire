@@ -322,5 +322,28 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             await adapter.complete(vis_msgs, max_tokens=256)
         self.assertEqual(seen[-1], "v-swift")
 
+    async def test_api_connection_error_after_429_streak_retries_and_rotates_fallback(self):
+        class APIConnectionError(Exception):
+            pass
+
+        seen = []
+        calls = {"n": 0}
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            calls["n"] += 1
+            if calls["n"] <= 4:
+                raise RateLimitError("429", retry_after=1)
+            if calls["n"] == 5:
+                raise APIConnectionError("connection reset")
+            return _ok_resp("ok-after-conn-err", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            resp = await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=128)
+        self.assertEqual(resp.id, "ok-after-conn-err")
+        self.assertEqual(len(seen), 6)
+
 if __name__ == "__main__":
     unittest.main()

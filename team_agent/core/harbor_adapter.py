@@ -195,6 +195,7 @@ class HarborAdapter:
                 if m != active_model and (not need_128k or _model_context_limit(m) >= 128_000)
             ]
             fallbacks.sort(key=_fallback_sort_key)
+            non_429_errors = 0
             for attempt, delay in enumerate((1.5, 4.0, 8.0, 14.0, 22.0, 32.0, None)):
                 left = self.remaining_ms()
                 if left <= 0:
@@ -230,9 +231,10 @@ class HarborAdapter:
                         "model": kwargs.get("model", active_model),
                         "elapsed_ms": int((time.monotonic() - started) * 1000),
                     })
-                    retryable = (name == "RateLimitError") or (
-                        attempt < 4 and name in {"APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
-                    )
+                    _transient = {"RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
+                    if name != "RateLimitError" and name in _transient:
+                        non_429_errors += 1
+                    retryable = (name == "RateLimitError") or (name in _transient and non_429_errors <= 4)
                     if retryable and delay is not None:
                         wait = delay
                         hdrs = getattr(getattr(exc, "response", None), "headers", None)
@@ -251,8 +253,9 @@ class HarborAdapter:
                         wait = max(1.0, wait * random.uniform(0.75, 1.35))
                         rem_ms = self.remaining_ms()
                         # Retry active_model once unless it is already in a 429 streak or deadline is tight.
-                        if fallbacks and name in ("APITimeoutError", "RateLimitError") and (
+                        if fallbacks and name in _transient and (
                             attempt >= 1
+                            or name in ("APIConnectionError", "InternalServerError", "ServiceUnavailableError")
                             or (name == "RateLimitError" and (self._consec_429.get(cur_model, 0) >= 2 or rem_ms <= int((wait + 15) * 1000)))
                         ):
                             other = [m for m in fallbacks if m != cur_model] or fallbacks
@@ -260,7 +263,7 @@ class HarborAdapter:
                         if rem_ms > int((wait + 15) * 1000):
                             await asyncio.sleep(wait)
                             continue
-                        if name == "RateLimitError" and kwargs.get("model", active_model) != cur_model and rem_ms > 2_000:
+                        if name in _transient and kwargs.get("model", active_model) != cur_model and rem_ms > 2_000:
                             sleep_s = min(wait, 0.25) if rem_ms <= 6_000 else min(wait, max(0.25, (rem_ms - 6_000) / 1000))
                             await asyncio.sleep(sleep_s)
                             continue

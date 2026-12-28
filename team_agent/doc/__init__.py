@@ -61,6 +61,10 @@ async def _handle_batch(req: Request, ctx: Context, a: Extract, end: float) -> R
                 sub_res = await handle(sub_req, ctx)
             except TimeoutError:
                 return path_str, "[UNREADABLE: timeout]", []
+            except Exception as exc:
+                if type(exc).__name__ in {"APIConnectionError", "APITimeoutError", "RateLimitError", "InternalServerError", "ServiceUnavailableError"}:
+                    return path_str, f"[UNREADABLE: {type(exc).__name__}]", []
+                raise
             if sub_res.success:
                 val = sub_res.data.get("values", {}).get(field_name)
                 txt = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
