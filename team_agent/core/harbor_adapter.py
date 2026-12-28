@@ -44,18 +44,18 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
             for x in range(50,w,50):
                 if x%100==0:
                     red_l.append(f'line {x},0 {x},{h}')
-                    txt_l+=[f'text {x+2},14 "{x}"',f'text {x+2},{h//2-2} "{x}"',f'text {x+2},{h-4} "{x}"']
+                    txt_l+=[f'text {x+2},14 "{x}"',f'text {x+2},{h-4} "{x}"']
                 else:
                     blue_l.append(f'line {x},0 {x},{h}')
             for y in range(50,h,50):
                 if y%100==0:
                     red_l.append(f'line 0,{y} {w},{y}')
-                    txt_l+=[f'text 2,{y-3} "{y}"',f'text {w//2+2},{y-3} "{y}"',f'text {w-32},{y-3} "{y}"']
+                    txt_l+=[f'text 2,{y-3} "{y}"',f'text {w-32},{y-3} "{y}"']
                 else:
                     blue_l.append(f'line 0,{y} {w},{y}')
-            draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.16)','-draw',' '.join(blue_l),
-                   '-stroke','rgba(255,0,0,0.45)','-draw',' '.join(red_l),
-                   '-stroke','none','-undercolor','rgba(255,255,255,0.45)','-fill','rgba(220,0,0,0.98)','-pointsize','14','-draw',' '.join(txt_l)]
+            draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.08)','-draw',' '.join(blue_l),
+                   '-stroke','rgba(255,0,0,0.18)','-draw',' '.join(red_l),
+                   '-stroke','none','-undercolor','rgba(255,255,255,0.72)','-fill','rgba(210,0,0,0.95)','-pointsize','13','-draw',' '.join(txt_l)]
             if mark and 0<=mark[0]<=w and 0<=mark[1]<=h:
                 mx,my=mark
                 lx=min(max(4,mx+16),max(4,w-115))
@@ -64,10 +64,15 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
                         '-draw',f'circle {mx},{my} {mx+12},{my} line {max(0,mx-20)},{my} {min(w,mx+20)},{my} line {mx},{max(0,my-20)} {mx},{min(h,my+20)}',
                         '-stroke','none','-undercolor','rgba(255,255,255,0.82)','-fill','rgba(0,150,0,0.98)','-pointsize','14',
                         '-draw',f'text {lx},{ly} "CLICK {mx},{my}"']
-            out=subprocess.check_output(['convert',str(r),*draws,'-quality','90','jpeg:-'],timeout=5)
-            if out.startswith(b'\\xff\\xd8\\xff') and len(out)<=4194304:
+            out=subprocess.check_output(['convert',str(r),*draws,'png:-'],timeout=5)
+            if out.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and len(out)<=460800:
                 b=out
-                mime='image/jpeg'
+                mime='image/png'
+            else:
+                out=subprocess.check_output(['convert',str(r),*draws,'-sampling-factor','4:4:4','-quality','95','jpeg:-'],timeout=5)
+                if out.startswith(b'\\xff\\xd8\\xff') and len(out)<=4194304:
+                    b=out
+                    mime='image/jpeg'
     except Exception:
         pass
 _dim={}

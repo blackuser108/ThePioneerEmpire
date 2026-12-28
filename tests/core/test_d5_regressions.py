@@ -1151,5 +1151,156 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("error", res)
         self.assertEqual(res["error"]["code"], "INVALID_INPUT")
 
+    def test_image_script_uses_edge_only_labels_and_png_450kb_444_fallback(self):
+        from team_agent.core.harbor_adapter import _IMAGE_SCRIPT
+
+        self.assertNotIn("h//2", _IMAGE_SCRIPT)
+        self.assertNotIn("w//2", _IMAGE_SCRIPT)
+        self.assertIn("rgba(255,0,0,0.18)", _IMAGE_SCRIPT)
+        self.assertIn("rgba(0,80,255,0.08)", _IMAGE_SCRIPT)
+        self.assertIn("'png:-'", _IMAGE_SCRIPT)
+        self.assertIn("460800", _IMAGE_SCRIPT)
+        self.assertIn("'-sampling-factor','4:4:4'", _IMAGE_SCRIPT)
+        self.assertIn("'-quality','95'", _IMAGE_SCRIPT)
+
+    def test_compact_trims_old_data_run_tool_call_arguments_immutably_and_pins_6000_doc(self):
+        import copy
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("Xử lý tại http://shop.local:8080/ và ghi /app/output/answer.json")
+        st = RunState(prof)
+        big_code = "rows = [" + ",".join(f"{i}" for i in range(1500)) + "]\nresult = {'n': len(rows)}"
+        big_args = json.dumps({
+            "engine": "python", "task": "compute big table",
+            "inputs": ["/app/files/a.csv"],
+            "params": {"operation": "transform", "code": big_code},
+        })
+        self.assertGreater(len(big_args), 4000)
+        doc_text = "START_RULE " + ("d" * 4800) + " RULE_TAIL_5000"
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "tool", "tool_call_id": "c-doc", "content": json.dumps({"success": True, "data": {"values": {"text": doc_text}}})},
+            {"role": "assistant", "content": "running script", "tool_calls": [
+                {"id": "c-run", "type": "function", "function": {"name": "data_run", "arguments": big_args}}
+            ]},
+            {"role": "tool", "tool_call_id": "c-run", "content": json.dumps({"success": True, "data": {"result": {"n": 1500}}})},
+        ] + [
+            {"role": "assistant", "content": "x" * 1800} for _ in range(25)
+        ]
+        snapshot = copy.deepcopy(msgs)
+        c1 = st.compact(msgs)
+        # Immutability: input msgs untouched
+        self.assertEqual(msgs, snapshot)
+        # Old data_run arguments trimmed to valid compact JSON and idempotent
+        trimmed_tc = c1[3]["tool_calls"][0]["function"]["arguments"]
+        self.assertLess(len(trimmed_tc), 600)
+        parsed = json.loads(trimmed_tc)
+        self.assertEqual(parsed["engine"], "python")
+        self.assertEqual(parsed["inputs"], ["/app/files/a.csv"])
+        self.assertIn("omitted", parsed["params"]["code"])
+        c2 = st.compact(c1)
+        self.assertEqual(c2[3]["tool_calls"][0]["function"]["arguments"], trimmed_tc)
+
+        # Hard-trim (>35K tokens) preserves up to 6000 chars of [doc]
+        huge_msgs = msgs + [{"role": "assistant", "content": "z" * 4000} for _ in range(30)]
+        hc = st.compact(huge_msgs)
+        self.assertIn("RULE_TAIL_5000", hc[2]["content"])
+
+    def test_prompts_no_pdf_zoom_out_and_requires_pre_mutation_verification(self):
+        from team_agent.core.hybrid import TaskProfile
+        from team_agent.core.prompts import build_system_prompt
+
+        p_gui = TaskProfile.parse("Mở hộp thư trên Chromium tại http://gui.local:8000 để xử lý và ghi `/app/output/answer.json`.")
+        pg = build_system_prompt(p_gui)
+        self.assertNotIn("Zoom PDFs out", pg)
+        self.assertIn('NEVER press "ctrl+-"', pg)
+        self.assertIn("irreversible", pg.lower())
+
+        p_web = TaskProfile.parse("Duyệt phiếu chi tại http://shop.local:8080/quan-ly và ghi `/app/output/answer.json`.")
+        pw = build_system_prompt(p_web)
+        self.assertIn("SAME observed page target", pw)
+        self.assertIn("irreversible", pw.lower())
+
+    def test_driver_web_act_html_form_error_explains_detail_page_vs_final_state(self):
+        ns = _load_driver()
+        with patch.dict(os.environ, {"TEAM_WEB_BASE_URLS": json.dumps({"shop": "http://shop.local:8080"})}):
+            res = ns["_handle_web"]({
+                "op": "act", "channel": "shop", "record_id": "/quan-ly/phieu-chi/xem?ma=PC-1",
+                "action": "click",
+                "value": json.dumps({"path": "/quan-ly/phieu-chi/duyet", "method": "POST", "data": {"ma": "PC-1"}}),
+                "allowed_hosts": ["shop.local"],
+                "allowed_actions": [],
+            }, 5.0)
+        self.assertIn("error", res)
+        msg = res["error"]["message"]
+        self.assertIn("detail page", msg)
+        self.assertIn("final state", msg)
+
+    async def test_agent_observe_error_lists_recent_targets_and_emits_batch_hint_after_3_web_gets(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở http://shop.local:8080/quan-ly để duyệt phiếu chi và ghi `/app/output/answer.json`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        obs_targets = [f"shop:/quan-ly/chung-tu-kho/xem?ma=NK-{i:04d}" for i in range(1, 10)] + [
+            "shop:/quan-ly/phieu-chi/xem?ma=PC-99"
+        ]
+        responses = [
+            resp(f"r{i}", calls=[mkc(f"c{i}", "ui_observe", {"target": t})])
+            for i, t in enumerate(obs_targets, 1)
+        ] + [
+            resp("r-act", calls=[mkc("c-act", "ui_act", {
+                "target": "shop:/quan-ly/phieu-chi/duyet",
+                "action": "click", "value": "{}",
+                "expected_before": "page:1", "expected_after": "screen_changed", "operation_id": "op1",
+            })]),
+            resp("r-end", content="done"),
+        ]
+        class FakeGW:
+            def __init__(self):
+                self.seen_messages = []
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                self.seen_messages.append(kwargs["messages"])
+                return responses.pop(0) if responses else resp("r-stop", content="done")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+        async def fake_ui(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "page:1", "elements": [{"id": "a", "role": "link", "text": "x"}]},
+                          evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            gw = FakeGW()
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: gw
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"ui": fake_ui}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            tool_errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
+            self.assertTrue(any("PC-99" in m and "HTML forms" in m for m in tool_errs), tool_errs)
+            last_msgs = gw.seen_messages[-1]
+            tool_payloads = [m["content"] for m in last_msgs if m.get("role") == "tool"]
+            self.assertTrue(any("batch_hint" in tp and "web_get" in tp for tp in tool_payloads), tool_payloads[-3:])
+
 if __name__ == "__main__":
     unittest.main()

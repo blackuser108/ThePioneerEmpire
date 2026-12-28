@@ -77,7 +77,7 @@ def _path(raw, output=False, exists=True):
         raise DataError("INVALID_INPUT", "path must be inside /app")
     parts = PurePosixPath(raw).parts
     if any(part.casefold() in {".session", ".gui_token"} for part in parts[2:]):
-        raise DataError("INVALID_INPUT", "path traversal is not allowed: private credential file is auto-injected by web_get(), web_download(), ui_observe, and ui_act — never read it directly")
+        raise DataError("INVALID_INPUT", "path traversal is not allowed: private credential file is auto-injected by web_get(), web_download(), ui_observe, and ui_act — never read it directly. Fetch ALL needed web GET pages/APIs in ONE data_run python call using web_get('http://<channel>.local:8080/...')!")
     if (".." in parts or "\\" in raw or "\0" in raw or str(PurePosixPath(raw)) != raw
             or any(_private_name(part) for part in parts[2:])):
         raise DataError("INVALID_INPUT", "path traversal is not allowed")

@@ -351,6 +351,7 @@ class TeamAgent(BaseAgent):
         clicked_on_screen = {}
         ctrlf_on_screen = {}
         visited_screens = {}
+        web_obs_count = {}
 
         for _ in range(96):
             try:
@@ -525,10 +526,11 @@ class TeamAgent(BaseAgent):
                         if not args.get("target"):
                             raise ValueError("missing required field: target")
                         if args["target"] not in state.observed and str(args["target"]).partition("#")[0] not in state.observed:
-                            _obs = sorted(state.observed)[:8]
+                            _obs = list(reversed(state.observed_order))[:4] or sorted(state.observed)[:4]
                             raise ValueError(
-                                f"observe this target first — or for POST/PUT/PATCH actions reuse an already-observed page target from {_obs} "
-                                'WITH that exact target\'s observed state as expected_before and value={"path":"/endpoint","method":"POST","data":{...}}'
+                                "observe this target first. For HTML forms (non-/api/), do NOT observe the POST URL or reuse a list/other record — "
+                                "ui_observe the exact detail page first, then call ui_act on THAT target. "
+                                f"For JSON /api/ only, reuse an observed target (recent: {_obs})."
                             )
                         if (str(args["target"]).startswith(("gui.local", "xvfb"))
                                 and args.get("action") in ("click", "double_click")
@@ -671,6 +673,21 @@ class TeamAgent(BaseAgent):
                 payload_out = result.model_dump(mode="json")
                 if revisit_warning:
                     payload_out = dict(payload_out, loop_warning=revisit_warning)
+                if tool == "ui.observe" and result.success and isinstance(args.get("target"), str):
+                    from .ui.validation import parse_target as _pt_obs
+                    _obs_ch = _pt_obs(args["target"])[0]
+                    if _obs_ch in ("shop", "erp", "mail") and not str((result.data or {}).get("state", "")).startswith("script:"):
+                        web_obs_count[_obs_ch] = web_obs_count.get(_obs_ch, 0) + 1
+                        if web_obs_count[_obs_ch] > 3:
+                            payload_out = dict(
+                                payload_out,
+                                batch_hint=(
+                                    f"EFFICIENCY: You already called ui_observe {web_obs_count[_obs_ch]} times on {_obs_ch}:. "
+                                    f"STOP calling ui_observe one-by-one on GET pages — read ALL remaining list/detail pages & attachments in ONE data_run python call "
+                                    f"using web_get('http://{_obs_ch}.local:8080/...') and web_download(...) (session cookie is auto-injected!). "
+                                    "Only call ui_observe on a detail page right before submitting an HTML form on it."
+                                ),
+                            )
                 if tool == "data.write" and result.success and isinstance(args.get("path"), str):
                     if args["path"] in state.verified:
                         payload_out = dict(payload_out, status_hint="ALREADY_VERIFIED_BY_READBACK: do NOT call qa_verify on this copied/extracted file.")

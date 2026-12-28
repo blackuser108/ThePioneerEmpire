@@ -100,6 +100,7 @@ class RunState:
     written: set = field(default_factory=set)
     verified: set = field(default_factory=set)
     observed: set = field(default_factory=set)
+    observed_order: list = field(default_factory=list)
     actions: set = field(default_factory=set)
     copied: set = field(default_factory=set)
     repairs: dict = field(default_factory=dict)
@@ -141,6 +142,9 @@ class RunState:
                     self.actions.add(target)
         if tool == "ui.observe" and result.success:
             self.observed.add(args["target"])
+            if args["target"] in self.observed_order:
+                self.observed_order.remove(args["target"])
+            self.observed_order.append(args["target"])
         if tool == "qa.verify":
             target = args["artifact"]
             if result.success and result.data.get("verdict") == "PASS" and args.get("mode","exact") != "schema":
@@ -265,7 +269,7 @@ class RunState:
             return msg
 
         raw_est = sum(_msg_tokens(m) for m in trimmed)
-        tight = force or raw_est >= 16_000
+        tight = force or raw_est >= 14_000
         recent_cutoff = max(2, len(trimmed) - (4 if force else (8 if tight else 10)))
         html_cutoff = max(2, len(trimmed) - (2 if force else 4))
         script_cap = 4_000 if force else 16_000
@@ -276,9 +280,38 @@ class RunState:
         for i in range(2, upper):
             m = trimmed[i]
             if (tight or force) and i < recent_cutoff and m.get("role") == "assistant" and m.get("tool_calls"):
+                new_m = m
                 ac = m.get("content")
                 if isinstance(ac, str) and len(ac) > 420:
-                    trimmed[i] = dict(m, content=ac[:400].rstrip() + "...[trimmed]")
+                    new_m = dict(new_m, content=ac[:400].rstrip() + "...[trimmed]")
+                tcs = m.get("tool_calls") or []
+                new_tcs = None
+                for idx_tc, tc in enumerate(tcs):
+                    fn = tc.get("function") if isinstance(tc, dict) else None
+                    if (isinstance(fn, dict) and fn.get("name") == "data_run"
+                            and isinstance(fn.get("arguments"), str) and len(fn["arguments"]) > 1500):
+                        try:
+                            parsed_a = _json.loads(fn["arguments"])
+                        except Exception:
+                            parsed_a = None
+                        if isinstance(parsed_a, dict):
+                            p_obj = parsed_a.get("params") if isinstance(parsed_a.get("params"), dict) else {}
+                            compact_a = _json.dumps({
+                                "engine": str(parsed_a.get("engine") or "python"),
+                                "task": str(parsed_a.get("task") or "transform")[:80],
+                                "inputs": list(parsed_a.get("inputs") or [])[:6],
+                                "params": {
+                                    "operation": str(p_obj.get("operation") or "transform"),
+                                    "code": "[earlier script omitted]",
+                                },
+                            }, ensure_ascii=False, separators=(",", ":"))
+                            if new_tcs is None:
+                                new_tcs = list(tcs)
+                            new_tcs[idx_tc] = dict(tc, function=dict(fn, arguments=compact_a))
+                if new_tcs is not None:
+                    new_m = dict(new_m, tool_calls=new_tcs)
+                if new_m is not m:
+                    trimmed[i] = new_m
                 continue
             if m.get("role") != "tool" or not isinstance(m.get("content"), str):
                 continue
@@ -309,7 +342,7 @@ class RunState:
 
         # Leave ~5.6k headroom below 64K for _OPENAI_TOOLS schema (~1.5k) and max_tokens (4k/8k).
         est_tokens = sum(_msg_tokens(m) for m in trimmed)
-        threshold = 18_000 if force else 44_000
+        threshold = 18_000 if force else 35_000
         if est_tokens < threshold and (force or len(trimmed) < 160):
             return trimmed
 
@@ -335,10 +368,10 @@ class RunState:
                 sig = raw_v[:40]
                 if sig not in seen_keys and len([k for k in seen_keys if not k.startswith("script:")]) < 6:
                     seen_keys.add(sig)
-                    pinned_parts.append(f"[doc] {raw_v[:3000]}")
+                    pinned_parts.append(f"[doc] {raw_v[:6000]}")
         note = f"Written {sorted(self.written)}. Verified {sorted(self.verified)}. Outstanding {sorted((self.written | self.profile.outputs) - self.verified)}. Re-observe missing evidence."
         if pinned_parts:
-            pinned_blob = "\n".join(pinned_parts)[:(8500 if force else 16000)]
+            pinned_blob = "\n".join(pinned_parts)[:(8500 if force else 20000)]
             note += "\nPinned earlier facts (do NOT re-extract):\n" + pinned_blob
         tail_sizes = (12, 8, 4, 2) if force else (28,)
         result = trimmed

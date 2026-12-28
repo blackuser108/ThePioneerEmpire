@@ -573,7 +573,11 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             and ("json" in spec or urllib.parse.urlsplit(url).path.startswith("/api/"))
         )
         if (post_url != url and post_url not in allowed_actions and not same_host_api) or not _is_allowed_url(post_url, payload):
-            return _fail("INVALID_INPUT", "web act must target the observed record")
+            return _fail(
+                "INVALID_INPUT",
+                "web act must target the observed record: for HTML forms (non-/api/), do NOT reuse a list page or different record and do NOT observe the POST action URL — "
+                "first ui_observe the exact detail page containing that form action (if that detail page was already observed and no longer contains the form, the record is already in a final state).",
+            )
         if "json" in spec:
             if not isinstance(spec["json"], dict):
                 return _fail("INVALID_INPUT", 'web API json body must be a JSON object {...}, not a list — to send multiple items use {"requests":[{"path":"/api/...","method":"POST","json":{...}},...]}')
