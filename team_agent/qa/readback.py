@@ -269,5 +269,10 @@ async def re_read(a, ctx, timeout_ms):
                 obs_cells.append({"sheet": it["sheet"], "address": it["address"], "value": actual_v})
             if valid_cells:
                 values = {"cells": obs_cells}
+    if not ui and a.artifact.lower().endswith(".csv") and isinstance(a.expected, dict):
+        if isinstance(a.expected.get("header"), list) and all(isinstance(c, (str, int, float, bool)) or c is None for c in a.expected["header"]):
+            a.expected["header"] = ["" if c is None else str(c) for c in a.expected["header"]]
+        if isinstance(a.expected.get("rows"), list) and all(isinstance(r, list) and all(isinstance(c, (str, int, float, bool)) or c is None for c in r) for r in a.expected["rows"]):
+            a.expected["rows"] = [["" if c is None else str(c) for c in r] for r in a.expected["rows"]]
     a.observed = values
     return None

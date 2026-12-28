@@ -354,5 +354,29 @@ class PromptsAndCompactionTests(unittest.TestCase):
         r_bad = asyncio.run(qa_handle(req_bad, FakeCtx()))
         self.assertEqual(r_bad.data["verdict"], "REPAIR")
 
+    def test_csv_readback_accepts_numeric_expected_cells_matching_csv_strings(self):
+        import asyncio
+        from team_agent.contracts import Request, Verify
+        from team_agent.qa import handle as qa_handle
+        class FakeCtx:
+            sources = {"/app/files/in.xlsx"}
+            copies = {}
+            async def exec(self, cmd, timeout_ms):
+                if cmd.startswith("test -f"):
+                    return 0, "", ""
+                return 0, json.dumps({"header": ["Ma", "So tien"], "rows": [["DN01", "0"], ["DN02", "55000000"]]}), ""
+        req_ok = Request(version="2.1", call_id="csv-ok", timeout_ms=5000, args=Verify(
+            tool="qa.verify", artifact="/app/output/ket_qua.csv",
+            expected={"header": ["Ma", "So tien"], "rows": [["DN01", 0], ["DN02", 55000000]]},
+            observed={}, evidence=["/app/files/in.xlsx"], uncertain=[],
+        ))
+        self.assertEqual(asyncio.run(qa_handle(req_ok, FakeCtx())).data["verdict"], "PASS")
+        req_bad = Request(version="2.1", call_id="csv-bad", timeout_ms=5000, args=Verify(
+            tool="qa.verify", artifact="/app/output/ket_qua.csv",
+            expected={"header": ["Ma", "So tien"], "rows": [["DN01", 1], ["DN02", 55000000]]},
+            observed={}, evidence=["/app/files/in.xlsx"], uncertain=[],
+        ))
+        self.assertEqual(asyncio.run(qa_handle(req_bad, FakeCtx())).data["verdict"], "REPAIR")
+
 if __name__ == "__main__":
     unittest.main()
