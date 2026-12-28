@@ -369,10 +369,9 @@ class RunState:
             elif i < recent_cutoff or force:
                 if not force and not tight and "result" not in pdata and "values" not in pdata:
                     continue
-                _dr_cap = (500 if (tight and i < len(trimmed) - 16) else data_run_cap)
                 trimmed[i] = _truncate_tool(
                     m, script_cap=script_cap, pdf_cap=pdf_cap,
-                    data_run_cap=_dr_cap, older_cap=older_cap,
+                    data_run_cap=data_run_cap, older_cap=older_cap,
                     allow_recent_html=force,
                 )
 

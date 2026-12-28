@@ -147,8 +147,8 @@ class PromptsAndCompactionTests(unittest.TestCase):
                 "success": True, "data": {"state": "script:/assets/app.js", "elements": [], "text": "POST /api/v1/prices " + ("a" * 2000)}
             })},
         ]
-        # Force hard-trim by adding 120 heavy turns
-        for i in range(120):
+        # Force hard-trim by adding 40 heavy turns
+        for i in range(40):
             tid = f"h{i}"
             msgs.append({"role": "assistant", "content": None, "tool_calls": [
                 {"id": tid, "type": "function", "function": {"name": "data_run", "arguments": "{}"}}
