@@ -1873,5 +1873,42 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r2.error.code, "STATE_CHANGED")
         self.assertEqual(len(calls), 1)
 
+    async def test_ui_blocks_reworded_duplicate_json_outbox_reply_with_camelcase_inReplyTo(self):
+        from team_agent.contracts import Request
+        from team_agent.ui import handle as ui_handle
+
+        calls = []
+        class FakeCtx:
+            instruction = "Trả lời thư tại http://shop.local:8080/"
+            async def exec(self, cmd, timeout_ms):
+                import shlex
+                p_arg = json.loads(shlex.split(cmd)[-1])
+                if p_arg.get("op") == "observe":
+                    return 0, json.dumps({"state": "Shop SPA", "elements": [], "text": "ok"}), ""
+                calls.append(p_arg)
+                return 0, json.dumps({"ok": True, "evidence": "POST 201", "api_response": '{"id": 1}'}), ""
+
+        ctx = FakeCtx()
+        await ui_handle(Request(version="2.1", call_id="c0", timeout_ms=5000,
+                                args={"tool": "ui.observe", "target": "shop:/"}), ctx)
+        r1 = await ui_handle(Request(version="2.1", call_id="c1", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "shop:/", "action": "click",
+            "value": json.dumps({"path": "/api/v1/outbox", "method": "POST", "json": {
+                "to": "a@b.vn", "inReplyTo": "M-107", "subject": "Re: X", "body": "Body 1",
+            }}),
+            "expected_before": "Shop SPA", "expected_after": "screen_changed", "operation_id": "op-1",
+        }), ctx)
+        self.assertTrue(r1.success, r1)
+        r2 = await ui_handle(Request(version="2.1", call_id="c2", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "shop:/", "action": "click",
+            "value": json.dumps({"path": "/api/v1/outbox", "method": "POST", "json": {
+                "to": "a@b.vn", "inReplyTo": "M-107", "subject": "Re: X", "body": "Body 2 different",
+            }}),
+            "expected_before": "Shop SPA", "expected_after": "screen_changed", "operation_id": "op-2",
+        }), ctx)
+        self.assertFalse(r2.success)
+        self.assertEqual(r2.error.code, "STATE_CHANGED")
+        self.assertEqual(len(calls), 1)
+
 if __name__ == "__main__":
     unittest.main()

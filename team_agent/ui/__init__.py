@@ -365,9 +365,9 @@ async def handle(req: Request, ctx: Context) -> Result:
         elif reply_id is None and isinstance(spec, dict) and str(spec.get("method", "POST")).upper() == "POST":
             src = spec.get("json") if isinstance(spec.get("json"), dict) else (spec.get("data") if isinstance(spec.get("data"), dict) else None)
             if isinstance(src, dict):
-                rep = next((str(src[k]).strip() for k in ("in_reply_to", "MOI[TRA_LOI]", "tra_loi", "reply_to")
+                rep = next((str(src[k]).strip() for k in ("in_reply_to", "inReplyTo", "MOI[TRA_LOI]", "tra_loi", "reply_to", "replyTo")
                             if isinstance(src.get(k), str) and src[k].strip()), None)
-                recip = next((str(src[k]).strip().lower() for k in ("to", "to_addr", "MOI[DEN]", "nguoi_nhan", "recipient")
+                recip = next((str(src[k]).strip().lower() for k in ("to", "to_addr", "toAddr", "MOI[DEN]", "nguoi_nhan", "recipient")
                               if isinstance(src.get(k), str) and src[k].strip()), None)
                 if rep and recip:
                     reply_id = f"{channel}:{recip}:{rep}"

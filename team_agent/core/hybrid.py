@@ -300,12 +300,12 @@ class RunState:
             return msg
 
         raw_est = sum(_msg_tokens(m) for m in trimmed)
-        tight = force or raw_est >= 14_000
-        recent_cutoff = max(2, len(trimmed) - (4 if force else (8 if tight else 10)))
+        tight = force or raw_est >= 12_000
+        recent_cutoff = max(2, len(trimmed) - (4 if force else (6 if tight else 8)))
         html_cutoff = max(2, len(trimmed) - (2 if force else 4))
-        script_cap = 4_000 if force else 16_000
-        pdf_cap = 4_000 if force else 10_000
-        data_run_cap = 1_500 if (force or tight) else 10_000
+        script_cap = 4_000 if force else (8_000 if tight else 14_000)
+        pdf_cap = 4_000 if force else (6_000 if tight else 10_000)
+        data_run_cap = 1_500 if (force or tight) else 6_000
         older_cap = 1_500
         upper = len(trimmed) if force else max(recent_cutoff, html_cutoff)
         for i in range(2, upper):
@@ -321,7 +321,7 @@ class RunState:
                 for idx_tc, tc in enumerate(tcs):
                     fn = tc.get("function") if isinstance(tc, dict) else None
                     if (isinstance(fn, dict) and fn.get("name") == "data_run"
-                            and isinstance(fn.get("arguments"), str) and len(fn["arguments"]) > 1500):
+                            and isinstance(fn.get("arguments"), str) and len(fn["arguments"]) > 800):
                         try:
                             parsed_a = _json.loads(fn["arguments"])
                         except Exception:
