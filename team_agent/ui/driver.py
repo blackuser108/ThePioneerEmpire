@@ -702,6 +702,8 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                 out["path"] = saved[0]
         return out
 
+    if payload["action"] in ("type", "key") and "gui.local:8000" in str(payload.get("value") or "").lower():
+        return _fail("INVALID_INPUT", "gui.local:8000 is the screenshot/action API, NOT the web app URL — never type gui.local:8000 into Chromium!")
     seq_bodies = None
     if payload["action"] == "type" and (payload.get("value") or "").strip().startswith("{"):
         try:

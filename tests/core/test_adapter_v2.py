@@ -489,5 +489,20 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             self.assertGreaterEqual(cd, 40.0)
             self.assertLessEqual(cd, 125.0)
 
+    async def test_near_deadline_caps_primary_timeout_leaving_room_for_fallback(self):
+        seen_timeouts = []
+
+        async def create(**kwargs):
+            seen_timeouts.append((kwargs["model"], kwargs["timeout"]))
+            return _ok_resp("ok-cap", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        adapter.deadline = time.monotonic() + 36.0
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}):
+            await adapter.complete([{"role": "user", "content": "final"}], max_tokens=128)
+        self.assertEqual(seen_timeouts[0][0], "v-pro")
+        self.assertLessEqual(seen_timeouts[0][1], 25.0)
+
 if __name__ == "__main__":
     unittest.main()

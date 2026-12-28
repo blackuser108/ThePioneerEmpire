@@ -1137,5 +1137,19 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(out["success"], out)
             self.assertEqual(out["data"]["result"]["value"], {"f": ["ABC", "abc"], "s": "xbx", "m": True})
 
+    def test_gui_local_rejects_typing_screenshot_api_url_into_browser(self):
+        ns = _load_driver()
+        with tempfile.TemporaryDirectory() as td:
+            tf = Path(td) / "tok"
+            tf.write_text("tok", encoding="utf-8")
+            with patch.dict(os.environ, {"TEAM_GUI_BASE_URL": "http://gui.local:8000", "TEAM_GUI_TOKEN_FILE": str(tf)}):
+                res = ns["_handle_gui_local"]({
+                    "op": "act", "channel": "gui.local", "action": "key",
+                    "value": json.dumps({"sequence": ["ctrl+l", "type:gui.local:8000", "enter"]}),
+                    "allowed_hosts": ["gui.local"],
+                }, 5.0)
+        self.assertIn("error", res)
+        self.assertEqual(res["error"]["code"], "INVALID_INPUT")
+
 if __name__ == "__main__":
     unittest.main()

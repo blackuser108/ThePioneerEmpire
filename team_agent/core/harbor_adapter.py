@@ -236,7 +236,10 @@ class HarborAdapter:
                 has_img = any(isinstance(m.get("content"), list) for m in messages)
                 cur_try = kwargs.get("model", active_model)
                 base_t = 50.0 if _is_model_role(cur_try, "v-pro") else (35.0 if tools else 45.0)
-                req_timeout = min(base_t, left / 1000)
+                if fallbacks and left > 25_000 and attempt == 0:
+                    req_timeout = min(base_t, max(18.0, (left / 1000) - 12.0))
+                else:
+                    req_timeout = min(base_t, left / 1000)
                 kwargs["timeout"] = req_timeout
                 if _is_model_role(kwargs.get("model", ""), "v-pro"):
                     kwargs["reasoning_effort"] = "low"
