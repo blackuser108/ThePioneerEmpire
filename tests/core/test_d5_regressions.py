@@ -2262,5 +2262,52 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(dispatched, ["clk1", "back1", "clk2", "back2"])
 
 
+    async def test_qa_verify_strips_stray_scheme_prefix_on_app_artifact(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Ghi `/app/output/answer.json`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "data_write", {"path": "/app/output/answer.json", "content": {"ok": 1}})]),
+            resp("r2", calls=[mkc("c2", "qa_verify", {"artifact": "json:/app/output/answer.json", "expected": {"ok": 1}, "observed": {}, "evidence": ["instruction:Ghi `/app/output/answer.json`."]})]),
+            resp("r3", content="done"),
+        ]
+        seen_art = []
+        class FakeGW:
+            def __init__(self): self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs): return responses.pop(0) if responses else resp("r-end", content="done")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec): return 0, "", ""
+        async def fake_data(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True, data={"path": "/app/output/answer.json", "verified": True}, evidence=["ok"], error=None)
+        async def fake_qa(req, ctx):
+            seen_art.append(req.args.artifact)
+            return Result(version="2.1", call_id=req.call_id, success=True, data={"verdict": "PASS", "issues": []}, evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            gw = FakeGW()
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: gw
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"data": fake_data, "qa": fake_qa}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            self.assertEqual(seen_art, ["/app/output/answer.json"])
+
+
 if __name__ == "__main__":
     unittest.main()

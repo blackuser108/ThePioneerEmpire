@@ -619,6 +619,8 @@ class TeamAgent(BaseAgent):
                                     "If on a PDF tab press 'ctrl+1'; to go back press 'alt+left'; otherwise click the actual target pixel from the red 100px grid."
                                 )
                     if tool == "qa.verify" and isinstance(args.get("artifact"), str):
+                        if args["artifact"].startswith(("json:/app/", "csv:/app/", "txt:/app/", "xlsx:/app/", "file:/app/")):
+                            args["artifact"] = args["artifact"].split(":", 1)[1]
                         _art = args["artifact"]
                         _known_outs = state.written | state.profile.outputs
                         _known_dirs = state.profile.output_dirs | state.profile.copy_dirs
