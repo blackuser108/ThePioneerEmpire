@@ -431,5 +431,32 @@ class D6MacroGuardAndClosingNudgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(act.success)
         self.assertIn('"fields"', act.error.message)
 
+    def test_screen_geometry_detects_text_labeled_bright_red_and_teal_buttons_and_excludes_taskbar(self):
+        from team_agent.core.screen import GEOMETRY_SCRIPT
+
+        ns = {}
+        exec(GEOMETRY_SCRIPT, ns)
+        w, h = 1280, 720
+        rgb = bytearray(b"\xff" * (3 * w * h))
+        def fill_rect(x0, y0, rw, rh, c):
+            row = bytes(c) * rw
+            for yy in range(y0, y0 + rh):
+                i = 3 * (w * yy + x0)
+                rgb[i:i + rw * 3] = row
+        # Teal button with white label text breaking the middle 14 rows
+        fill_rect(1039, 186, 80, 32, (15, 118, 110))
+        fill_rect(1055, 195, 48, 14, (255, 255, 255))
+        # Bright red (#ef4444, R=239) button with white label text breaking middle 14 rows
+        fill_rect(798, 527, 90, 32, (239, 68, 68))
+        fill_rect(814, 536, 58, 14, (255, 255, 255))
+        # OS taskbar box at y=694..716 (center y=705) must NOT be reported
+        for yy in (694, 716):
+            i = 3 * (w * yy + 160)
+            rgb[i:i + 120 * 3] = bytes((120, 120, 120)) * 120
+        geo = ns["screen_geometry"](bytes(rgb), w, h)
+        self.assertTrue(any(abs(x - 1079) <= 2 and abs(y - 202) <= 2 for x, y in geo.get("buttons", [])), geo)
+        self.assertTrue(any(abs(x - 843) <= 2 and abs(y - 543) <= 2 for x, y in geo.get("buttons", [])), geo)
+        self.assertFalse(any(y >= 685 for _, y, _, _ in geo.get("boxes", [])), geo)
+
 if __name__ == "__main__":
     unittest.main()

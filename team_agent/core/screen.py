@@ -9,7 +9,8 @@ def screen_geometry(rgb, width, height):
     stride = width * 3
     links, edges, fills = [], {}, {}
     # Horizontal runs of equal RGB pixels reveal underlines, panel edges, and filled buttons.
-    runs = re.compile(rb'([\x00-\xdf][\x00-\xdf][\x00-\xff])\1{13,}')
+    runs = re.compile(rb'([\x00-\xdf][\x00-\xff][\x00-\xff]|[\xe0-\xff][\x00-\xcf][\x00-\xcf])\1{13,}')
+    y_max_ui = height - 35 if height >= 700 else height - 2
     for y in range(height):
         row = rgb[y*stride:(y+1)*stride]
         for match in runs.finditer(row):
@@ -32,11 +33,11 @@ def screen_geometry(rgb, width, height):
                     ys = edges.setdefault(key, [])
                     if len(ys) < 7:
                         ys.append(y)
-            if 36 <= span <= 220 and 80 <= y < height - 35 and (max(color) - min(color)) >= 30:
+            if 36 <= span <= 220 and 80 <= y < y_max_ui and (max(color) - min(color)) >= 30:
                 fk = (x, span, color)
                 if fk in fills:
                     lo_y, hi_y, cnt_y = fills[fk]
-                    if y <= hi_y + 2:
+                    if y <= hi_y + 24 and (y - lo_y) <= 48:
                         fills[fk] = (lo_y, y, cnt_y + 1)
                 elif len(fills) < 512:
                     fills[fk] = (y, y, 1)
@@ -44,8 +45,8 @@ def screen_geometry(rgb, width, height):
     for (x, span, color), ys in edges.items():
         top, bottom = ys[0], ys[-1]
         size = bottom - top
-        # Ignore repeated cell boundaries and incomplete boxes.
-        if (len(ys) == 2 and 16 <= size <= 130 and bottom < height-2
+        # Ignore repeated cell boundaries, taskbar widgets (y>=height-35), and incomplete boxes.
+        if (len(ys) == 2 and 16 <= size <= 130 and bottom < y_max_ui
                 and max(color)-min(color) <= 24 and min(color) >= 45):
             boxes.append((x+span//2, top+size//2, span, size))
         if (span >= width * 0.36 and size >= height * 0.15 and 2 <= len(ys) <= 6
@@ -53,14 +54,19 @@ def screen_geometry(rgb, width, height):
                 and (panel is None or span*(size+1) > panel[2]*panel[3])):
             panel = (x, top, span, size+1)
     filled_buttons = []
-    for (x, span, _c), (lo_y, hi_y, cnt_y) in fills.items():
+    for (x, span, color), (lo_y, hi_y, cnt_y) in fills.items():
         bh = hi_y - lo_y + 1
-        if 20 <= bh <= 46 and cnt_y >= bh * 0.6:
-            cx, cy = x + span // 2, lo_y + bh // 2
-            if not any(abs(cx - fx) <= 12 and abs(cy - fy) <= 12 for fx, fy in filled_buttons):
-                filled_buttons.append((cx, cy))
-            if not any(abs(cx - bx) <= 12 and abs(cy - by) <= 12 for bx, by, _, _ in boxes):
-                boxes.append((cx, cy, span, bh))
+        if 18 <= bh <= 48 and cnt_y >= 4:
+            cy = lo_y + bh // 2
+            mid_off = cy * stride
+            lp = rgb[mid_off + (x + 2) * 3:mid_off + (x + 3) * 3]
+            rp = rgb[mid_off + (x + span - 3) * 3:mid_off + (x + span - 2) * 3]
+            if cnt_y >= bh * 0.6 or (lp == color and rp == color):
+                cx = x + span // 2
+                if not any(abs(cx - fx) <= 12 and abs(cy - fy) <= 12 for fx, fy in filled_buttons):
+                    filled_buttons.append((cx, cy))
+                if not any(abs(cx - bx) <= 12 and abs(cy - by) <= 12 for bx, by, _, _ in boxes):
+                    boxes.append((cx, cy, span, bh))
     out = {"links": links, "boxes": sorted(boxes, key=lambda a: (a[1], a[0]))[:12], "panel": panel}
     if filled_buttons:
         out["buttons"] = sorted(filled_buttons, key=lambda a: (a[1], a[0]))[:12]
