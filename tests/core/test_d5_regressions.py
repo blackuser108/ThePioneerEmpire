@@ -1167,8 +1167,8 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertNotIn("h//2", _IMAGE_SCRIPT)
         self.assertNotIn("w//2", _IMAGE_SCRIPT)
-        self.assertIn("rgba(255,0,0,0.15)", _IMAGE_SCRIPT)
-        self.assertIn("rgba(0,80,255,0.07)", _IMAGE_SCRIPT)
+        self.assertIn("rgba(255,0,0,0.28)", _IMAGE_SCRIPT)
+        self.assertIn("rgba(0,80,255,0.12)", _IMAGE_SCRIPT)
         self.assertIn("blue_txt", _IMAGE_SCRIPT)
         self.assertIn("'png:-'", _IMAGE_SCRIPT)
         self.assertIn("460800", _IMAGE_SCRIPT)
@@ -1454,8 +1454,8 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         from team_agent.core.hybrid import TaskProfile
         from team_agent.core.prompts import build_system_prompt
 
-        self.assertIn("rgba(255,0,0,0.15)", _IMAGE_SCRIPT)
-        self.assertIn("rgba(0,80,255,0.07)", _IMAGE_SCRIPT)
+        self.assertIn("rgba(255,0,0,0.28)", _IMAGE_SCRIPT)
+        self.assertIn("rgba(0,80,255,0.12)", _IMAGE_SCRIPT)
         p_gui = TaskProfile.parse("Mở hộp thư trên Chromium tại http://gui.local:8000 để trả lời và ghi `/app/output/answer.json`.")
         prompt = build_system_prompt(p_gui)
         self.assertIn("From/Người gửi", prompt)

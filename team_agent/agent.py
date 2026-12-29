@@ -629,6 +629,13 @@ class TeamAgent(BaseAgent):
                                         "(e.g. opening an attachment instead of a Reply/Action form). "
                                         "STOP repeating these coordinates — use Ctrl+F for HTML text links, or return to the main Inbox/list page and scroll down to find the compose/action form."
                                     )
+                                if (len(recent_gui_clicks) >= 3
+                                        and all(abs(_cy - _ry) <= 6 and abs(_cx - _rx) <= 130 for _rx, _ry in recent_gui_clicks[-3:])):
+                                    raise ValueError(
+                                        f"SAME-Y CLICK LOOP: your last 3 clicks all stayed on y≈{_cy} ({recent_gui_clicks[-3:]}) without navigating! "
+                                        "Your Y coordinate is misaligned — check the red/blue 50px edge labels and shift Y by >=15px, "
+                                        'use Ctrl+F {"sequence":["ctrl+f","ctrl+a","backspace","type:<exact link text>","escape","return"]} for HTML text links, or press "alt+left" to go back.'
+                                    )
                                 if (len(recent_gui_clicks) >= 4
                                         and abs(_cx - recent_gui_clicks[-2][0]) <= 10 and abs(_cy - recent_gui_clicks[-2][1]) <= 10
                                         and abs(_cx - recent_gui_clicks[-4][0]) <= 10 and abs(_cy - recent_gui_clicks[-4][1]) <= 10
