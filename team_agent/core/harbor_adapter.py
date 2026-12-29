@@ -9,6 +9,8 @@ import json
 import os
 import shlex
 import time
+from urllib.parse import urlsplit
+from .screen import GEOMETRY_SCRIPT, geometry_hint
 
 try:
     from openai import AsyncOpenAI
@@ -16,9 +18,17 @@ except ImportError:  # offline test environments may not have the openai SDK ins
     AsyncOpenAI = None
 
 
-_IMAGE_SCRIPT = """import base64,json,pathlib,shutil,struct,subprocess,sys
+_IMAGE_SCRIPT = GEOMETRY_SCRIPT + """import base64,json,pathlib,shutil,struct,subprocess,sys
+geometry={}
+detail=None
 p=pathlib.Path(sys.argv[1])
-grid=len(sys.argv)>2 and sys.argv[2]=='grid'
+grid='grid' in sys.argv[2:]
+mark=None
+for _a in sys.argv[2:]:
+    if _a.startswith('mark='):
+        _xy=_a[5:].split(',')
+        if len(_xy)==2:
+            mark=(int(_xy[0]),int(_xy[1]))
 r=p.resolve(strict=True)
 roots=(pathlib.Path('/app').resolve(),pathlib.Path('/tmp').resolve())
 if not any(r == root or root in r.parents for root in roots): raise SystemExit('image path outside task')
@@ -33,29 +43,64 @@ if grid and mime=='image/png' and len(b)>=24 and shutil.which('convert'):
     try:
         w,h=struct.unpack('>II',b[16:24])
         if 200<=w<=2560 and 200<=h<=1600:
-            red_l,blue_l,txt_l=[],[],[]
+            try:
+                rgb=subprocess.check_output(['convert','png:-[0]','-depth','8','rgb:-'],input=b,timeout=3)
+                geometry=screen_geometry(rgb,w,h)
+                panel=geometry.get('panel')
+                if panel:
+                    px,py,pw,ph=panel
+                    # Read document digits from a clean crop, before drawing the pointer/grid.
+                    zoom=subprocess.check_output(['convert','png:-[0]','-crop',f'{pw}x{ph}+{px}+{py}',
+                        '+repage','-resize','175%','-resize','1600x1000>','png:-'],input=b,timeout=3)
+                    if zoom.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and len(zoom)<=200000:
+                        detail=base64.b64encode(zoom).decode('ascii')
+            except Exception:
+                pass
+            red_l,blue_l,txt_l,blue_txt=[],[],[],[]
             for x in range(50,w,50):
                 if x%100==0:
                     red_l.append(f'line {x},0 {x},{h}')
-                    txt_l+=[f'text {x+2},14 "{x}"',f'text {x+2},{h//2-2} "{x}"',f'text {x+2},{h-4} "{x}"']
+                    txt_l+=[f'text {x+2},14 "{x}"',f'text {x+2},{h-4} "{x}"']
                 else:
                     blue_l.append(f'line {x},0 {x},{h}')
             for y in range(50,h,50):
                 if y%100==0:
                     red_l.append(f'line 0,{y} {w},{y}')
-                    txt_l+=[f'text 2,{y-3} "{y}"',f'text {w//2+2},{y-3} "{y}"',f'text {w-32},{y-3} "{y}"']
+                    txt_l+=[f'text 2,{y-3} "{y}"',f'text {w-32},{y-3} "{y}"']
                 else:
                     blue_l.append(f'line 0,{y} {w},{y}')
-            draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.16)','-draw',' '.join(blue_l),
-                   '-stroke','rgba(255,0,0,0.40)','-draw',' '.join(red_l),
-                   '-stroke','none','-fill','rgba(220,0,0,0.95)','-pointsize','13','-draw',' '.join(txt_l)]
-            out=subprocess.check_output(['convert',str(r),*draws,'-quality','90','jpeg:-'],timeout=5)
-            if out.startswith(b'\\xff\\xd8\\xff') and len(out)<=4194304:
+                    blue_txt+=[f'text 2,{y-2} "{y}"',f'text {w-28},{y-2} "{y}"']
+            draws=['-strokewidth','1','-stroke','rgba(0,80,255,0.09)','-draw',' '.join(blue_l),
+                   '-stroke','rgba(255,0,0,0.20)','-draw',' '.join(red_l),
+                   '-stroke','none','-undercolor','rgba(255,255,255,0.72)','-fill','rgba(210,0,0,0.95)','-pointsize','13','-draw',' '.join(txt_l)]
+            if blue_txt:
+                draws+=['-stroke','none','-undercolor','rgba(255,255,255,0.72)','-fill','rgba(0,70,210,0.92)','-pointsize','11','-draw',' '.join(blue_txt)]
+            if mark and 0<=mark[0]<=w and 0<=mark[1]<=h:
+                mx,my=mark
+                lx=min(max(4,mx+16),max(4,w-115))
+                ly=max(18,my-10)
+                draws+=['-undercolor','none','-strokewidth','3','-stroke','rgba(0,200,0,0.95)','-fill','none',
+                        '-draw',f'circle {mx},{my} {mx+12},{my} line {max(0,mx-20)},{my} {min(w,mx+20)},{my} line {mx},{max(0,my-20)} {mx},{min(h,my+20)}',
+                        '-stroke','none','-undercolor','rgba(255,255,255,0.82)','-fill','rgba(0,150,0,0.98)','-pointsize','14',
+                        '-draw',f'text {lx},{ly} "CLICK {mx},{my}"']
+            out=subprocess.check_output(['convert',str(r),*draws,'png:-'],timeout=5)
+            if out.startswith(b'\\x89PNG\\r\\n\\x1a\\n') and len(out)<=460800:
                 b=out
-                mime='image/jpeg'
+                mime='image/png'
+            else:
+                out=subprocess.check_output(['convert',str(r),*draws,'-sampling-factor','4:4:4','-quality','95','jpeg:-'],timeout=5)
+                if out.startswith(b'\\xff\\xd8\\xff') and len(out)<=4194304:
+                    b=out
+                    mime='image/jpeg'
     except Exception:
         pass
-print(json.dumps({'mime':mime,'data':base64.b64encode(b).decode('ascii')}))
+_dim={}
+if mime=='image/png' and len(b)>=24:
+    _w,_h=struct.unpack('>II',b[16:24])
+    _dim={'w':_w,'h':_h}
+elif 'w' in locals() and 'h' in locals():
+    _dim={'w':w,'h':h}
+print(json.dumps({'mime':mime,'data':base64.b64encode(b).decode('ascii'),'geometry':geometry,'detail':detail,**_dim}))
 """
 
 
@@ -102,6 +147,13 @@ class HarborAdapter:
         self.sources = set()
         self.copies = {}
         self.instruction = ""
+        self._sem = asyncio.Semaphore(4)
+        self._model_cooldown = {}
+        self._consec_429 = {}
+        self._had_ok = set()
+        self._last_img_size = None
+        self._screen_hint = ""
+        self._screen_detail = None
 
     async def readback(self, target, timeout_ms):
         from ..contracts import Request, check
@@ -130,11 +182,17 @@ class HarborAdapter:
             stderr = _value(result, "stderr", "")
         return int(code), _text(stdout), _text(stderr)
 
-    async def _image_url(self, path, timeout_ms, *, grid=False):
+    async def _image_url(self, path, timeout_ms, *, grid=False, mark=None):
+        self._screen_hint = ""
+        self._screen_detail = None
+        self._last_img_size = None
         if (not isinstance(path, str) or not path.startswith(("/app/", "/tmp/"))
                 or "\\" in path or ".." in path.split("/")):
             raise ValueError("image path must be a normalized /app or /tmp path")
-        command = "python3 -c " + shlex.quote(_IMAGE_SCRIPT) + " " + shlex.quote(path) + (" grid" if grid else "")
+        extra = (" grid" if grid else "")
+        if isinstance(mark, tuple) and len(mark) == 2:
+            extra += f" mark={int(mark[0])},{int(mark[1])}"
+        command = "python3 -c " + shlex.quote(_IMAGE_SCRIPT) + " " + shlex.quote(path) + extra
         code, stdout, stderr = await self.exec(command, timeout_ms)
         if code:
             raise ValueError(f"image read failed: {stderr[:300]}")
@@ -142,6 +200,14 @@ class HarborAdapter:
             value = json.loads(stdout)
             mime, encoded = value["mime"], value["data"]
             base64.b64decode(encoded, validate=True)
+            if isinstance(value.get("w"), int) and isinstance(value.get("h"), int):
+                self._last_img_size = (value["w"], value["h"])
+                if grid:
+                    self._screen_hint = geometry_hint(value.get("geometry"), *self._last_img_size)
+                    detail = value.get("detail")
+                    if isinstance(detail, str) and len(detail) <= 266668:
+                        if base64.b64decode(detail, validate=True).startswith(b"\x89PNG\r\n\x1a\n"):
+                            self._screen_detail = "data:image/png;base64," + detail
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
             raise ValueError("image reader returned invalid metadata") from exc
         return f"data:{mime};base64,{encoded}"
@@ -150,89 +216,184 @@ class HarborAdapter:
         left = self.remaining_ms()
         if left <= 0:
             raise TimeoutError("task deadline exhausted")
-        active_model = model if (isinstance(model, str) and model in MODELS) else self.model
+        allowed_env = _allowed_env_models()
+        valid_models = set(allowed_env) if allowed_env else set(MODELS)
+        active_model = model if (isinstance(model, str) and (model in valid_models or model == self.model)) else self.model
         payload = {"messages": messages, "tools": tools or []}
         if tool_choice is not None:
             payload["tool_choice"] = tool_choice
-        reservation = self.budget.reserve(payload, max_tokens)
-        kwargs = {
-            "model": active_model,
-            "messages": messages,
-            "max_tokens": reservation["max_tokens"],
-            "stream": False,
-            "parallel_tool_calls": False,
-            "timeout": left / 1000,
-        }
-        if tools is not None:
-            kwargs["tools"] = tools
-        if tool_choice is not None:
-            kwargs["tool_choice"] = tool_choice
-        started = time.monotonic()
-        create = self.model_connection.chat.completions.create
-        allowed_env = [m.strip() for m in os.environ.get("VNPTAI_MODELS", "").split(",") if m.strip()]
-        fallbacks = [m for m in allowed_env if m != active_model and m in MODELS]
-        fallbacks.sort(key=lambda m: 0 if m.endswith("/v-flash") else (1 if m.endswith("/v-pro") else 2))
-        for attempt, delay in enumerate((0.6, 2.0, 5.0, 10.0, 18.0, 28.0, None)):
-            left = self.remaining_ms()
-            if left <= 0:
-                raise TimeoutError("task deadline exhausted")
-            has_img = any(isinstance(m.get("content"), list) for m in messages)
-            base_t = 38.0 if (attempt == 0 and has_img and tools) else 55.0
-            req_timeout = min(base_t, left / 1000)
-            kwargs["timeout"] = req_timeout
-            if str(kwargs.get("model", "")).endswith("/v-pro"):
-                kwargs["reasoning_effort"] = "low"
-            else:
-                kwargs.pop("reasoning_effort", None)
-            try:
-                async with asyncio.timeout(req_timeout + 5.0):
-                    response = await _await(create(**kwargs))
-                break
-            except asyncio.CancelledError as exc:
-                self.trajectory.append({
-                    "type": "model_error",
-                    "error": f"{type(exc).__name__}: cancelled",
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
-                })
-                raise
-            except Exception as exc:
-                name = type(exc).__name__
-                self.trajectory.append({
-                    "type": "model_error",
-                    "error": name,
-                    "elapsed_ms": int((time.monotonic() - started) * 1000),
-                })
-                retryable = (name == "RateLimitError") or (
-                    attempt < 4 and name in {"APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError"}
-                )
-                if retryable and delay is not None:
-                    if name in ("APITimeoutError", "RateLimitError") and fallbacks:
-                        kwargs["model"] = fallbacks[attempt % len(fallbacks)]
-                    wait = delay
-                    hdrs = getattr(getattr(exc, "response", None), "headers", None)
-                    if name == "RateLimitError" and hdrs and hdrs.get("retry-after"):
-                        try:
-                            wait = max(1.0, min(float(hdrs["retry-after"]), 35.0))
-                        except ValueError:
-                            pass
-                    wait = max(1.0, wait * random.uniform(0.75, 1.35))
-                    if self.remaining_ms() > int((wait + 15) * 1000):
-                        await asyncio.sleep(wait)
-                        continue
-                raise
-        usage = _value(response, "usage")
-        used = _value(usage, "total_tokens")
-        self.budget.settle(reservation, used)
+        est_in = max(1, self.budget._estimate(payload))
+        has_img = any(isinstance(m.get("content"), list) for m in messages)
+        now = time.monotonic()
+        need_128k_init = (est_in + max_tokens) > 60_000
+        init_fallbacks = [
+            m for m in allowed_env
+            if m != active_model and (not need_128k_init or _model_context_limit(m) >= 128_000)
+        ]
+        init_fallbacks.sort(key=lambda m: _fallback_sort_key(m, has_img=has_img))
+        if self._model_cooldown.get(active_model, 0.0) > now and init_fallbacks:
+            pool = [active_model, *init_fallbacks]
+            pool.sort(key=lambda m: (
+                1 if self._model_cooldown.get(m, 0.0) > now else 0,
+                self._consec_429.get(m, 0),
+                self._model_cooldown.get(m, 0.0),
+                _fallback_sort_key(m, has_img=has_img),
+            ))
+            active_model = pool[0]
+        reservation = self.budget.reserve(payload, max_tokens, context_limit=_model_context_limit(active_model))
+        settled = False
+        try:
+            kwargs = {
+                "model": active_model,
+                "messages": messages,
+                "max_tokens": reservation["max_tokens"],
+                "stream": False,
+                "parallel_tool_calls": False,
+                "timeout": left / 1000,
+            }
+            if tools is not None:
+                kwargs["tools"] = tools
+            if tool_choice is not None:
+                kwargs["tool_choice"] = tool_choice
+            started = time.monotonic()
+            create = self.model_connection.chat.completions.create
+            need_128k = (reservation["estimated_input"] + reservation["max_tokens"]) > 60_000
+            fallbacks = [
+                m for m in allowed_env
+                if (not need_128k or _model_context_limit(m) >= 128_000)
+            ]
+            fallbacks.sort(key=lambda m: _fallback_sort_key(m, has_img=has_img))
+            non_429_errors = 0
+            # Preserve server delays across rotations of this request. Concurrent
+            # calls use the shared cooldown to select a healthy model independently.
+            retry_after = {}
+            for attempt, delay in enumerate((1.0, 2.0, 3.5, 5.5, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, None)):
+                left = self.remaining_ms()
+                if left <= 0:
+                    raise TimeoutError("task deadline exhausted")
+                has_img = any(isinstance(m.get("content"), list) for m in messages)
+                cur_try = kwargs.get("model", active_model)
+                base_t = 50.0 if _is_model_role(cur_try, "v-pro") else (35.0 if tools else 45.0)
+                if fallbacks and left > 25_000 and attempt == 0:
+                    req_timeout = min(base_t, max(18.0, (left / 1000) - 12.0))
+                else:
+                    req_timeout = min(base_t, left / 1000)
+                kwargs["timeout"] = req_timeout
+                if _is_model_role(kwargs.get("model", ""), "v-pro"):
+                    kwargs["reasoning_effort"] = "low"
+                else:
+                    kwargs.pop("reasoning_effort", None)
+                try:
+                    async with asyncio.timeout(req_timeout + 5.0):
+                        # Semaphore wraps ONLY the HTTP call and is released before retry sleep.
+                        async with self._sem:
+                            response = await _await(create(**kwargs))
+                    _ok_m = kwargs.get("model", active_model)
+                    self._consec_429[_ok_m] = 0
+                    self._had_ok.add(_ok_m)
+                    break
+                except asyncio.CancelledError as exc:
+                    self.trajectory.append({
+                        "type": "model_error",
+                        "error": f"{type(exc).__name__}: cancelled",
+                        "model": kwargs.get("model", active_model),
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    })
+                    raise
+                except Exception as exc:
+                    name = type(exc).__name__
+                    self.trajectory.append({
+                        "type": "model_error",
+                        "error": name,
+                        "model": kwargs.get("model", active_model),
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    })
+                    _transient = {"RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError"}
+                    _status = getattr(exc, "status_code", None)
+                    _is_429 = (name == "RateLimitError") or (_status == 429)
+                    _is_transient = (name in _transient) or (_status in (429, 500, 502, 503, 504))
+                    if not _is_429 and _is_transient:
+                        non_429_errors += 1
+                    retryable = _is_429 or (_is_transient and non_429_errors <= 4)
+                    if retryable and delay is not None:
+                        wait = delay
+                        hdrs = getattr(getattr(exc, "response", None), "headers", None)
+                        if _is_429 and hdrs and hdrs.get("retry-after"):
+                            try:
+                                seconds = float(hdrs["retry-after"])
+                                if math.isfinite(seconds) and seconds > 0:
+                                    wait = max(1.0, seconds)
+                                    retry_after[cur_try] = max(
+                                        retry_after.get(cur_try, 0.0), time.monotonic() + seconds)
+                            except (TypeError, ValueError):
+                                pass
+                        cur_model = kwargs.get("model", active_model)
+                        now_r = time.monotonic()
+                        if _is_429:
+                            # Escalate cooldown up to 120s on persistent streaks.
+                            streak = self._consec_429.get(cur_model, 0) + 1
+                            self._consec_429[cur_model] = streak
+                            base_cd = min(120.0, 12.0 * (2 ** min(streak - 1, 3)))
+                            self._model_cooldown[cur_model] = now_r + max(wait, base_cd)
+                        # Jitter must not shorten Retry-After when the request stays throttled.
+                        wait = max(wait if _is_429 else 1.0, wait * random.uniform(0.75, 1.35))
+                        rem_ms = self.remaining_ms()
+                        # Do not retry a newly throttled model while a compatible one is ready.
+                        # If the whole pool is cooling, retain the normal backoff instead.
+                        ready_alternative = any(
+                            m != cur_model and self._model_cooldown.get(m, 0.0) <= now_r
+                            for m in fallbacks
+                        )
+                        if fallbacks and _is_transient and (
+                            attempt >= 1
+                            or name in ("APIConnectionError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError")
+                            or _status in (500, 502, 503, 504)
+                            or (_is_429 and (
+                                ready_alternative or self._consec_429.get(cur_model, 0) >= 2
+                                or rem_ms <= int((wait + 15) * 1000)
+                            ))
+                        ):
+                            candidates = [m for m in fallbacks if m != cur_model] or list(fallbacks)
+                            candidates.sort(key=lambda m: (
+                                1 if self._model_cooldown.get(m, 0.0) > now_r else 0,
+                                self._consec_429.get(m, 0),
+                                max(0.0, retry_after.get(m, 0.0) - now_r),
+                                _fallback_sort_key(m, has_img=has_img),
+                            ))
+                            kwargs["model"] = candidates[0]
+                            if kwargs["model"] != cur_model and self._model_cooldown.get(kwargs["model"], 0.0) <= now_r:
+                                wait = min(wait, random.uniform(0.35, 0.75))
+                        wait = max(wait, retry_after.get(kwargs["model"], 0.0) - now_r)
+                        if rem_ms > (wait + 8) * 1000:
+                            await asyncio.sleep(wait)
+                            continue
+                        if (kwargs["model"] != cur_model and rem_ms > 2_000
+                                and self._model_cooldown.get(kwargs["model"], 0.0) <= now_r):
+                            sleep_s = min(wait, 0.25) if rem_ms <= 6_000 else min(wait, max(0.25, (rem_ms - 6_000) / 1000))
+                            await asyncio.sleep(sleep_s)
+                            continue
+                        if _is_429 and rem_ms > 10_000:
+                            await asyncio.sleep(min(wait, max(1.0, (rem_ms - 8_000) / 1000)))
+                            continue
+                    raise
+            usage = _value(response, "usage")
+            used = _value(usage, "total_tokens")
+            self.budget.settle(reservation, used)
+            settled = True
+        except BaseException:
+            if not settled:
+                self.budget.release(reservation)
+            raise
         rid = _value(response, "id")
         if not isinstance(rid, str) or not rid.strip() or rid in self.response_ids:
             self.trajectory.append({"type": "model_error", "error": "missing or duplicate response id",
-                                    "usage": _model_dump(usage)})
+                                    "model": kwargs["model"], "usage": _model_dump(usage)})
             raise ValueError("invalid gateway response id")
         self.response_ids.add(rid)
         self.trajectory.append({
             "type": "model",
             "response_id": _value(response, "id"),
-            "model": _value(response, "model", self.model),
+            "model": _value(response, "model") or kwargs["model"],
             "messages": _safe_messages(messages),
             "response": _model_dump(response),
             "usage": _model_dump(usage),
@@ -250,8 +411,8 @@ class HarborAdapter:
         for image in images:
             parts.append({"type": "image_url", "image_url": {
                 "url": await self._image_url(image, deadline - int((time.monotonic()-started)*1000))}})
-        allowed_env = [m.strip() for m in os.environ.get("VNPTAI_MODELS", "").split(",") if m.strip()]
-        vision_model = next((m for m in allowed_env if m.endswith("/v-flash") and m in MODELS), self.model)
+        allowed_env = _allowed_env_models()
+        vision_model = next((m for m in allowed_env if _is_model_role(m, "v-flash")), self.model)
         async with asyncio.timeout_at(min(self.deadline, started + deadline / 1000)):
             response = await self.complete([
                 {"role": "system", "content": (
@@ -265,7 +426,6 @@ class HarborAdapter:
             raise ValueError("gateway returned no choices")
         message = _value(choices[0], "message")
         return _text(_value(message, "content"))
-
 
 def _model_dump(value):
     if value is None:
@@ -289,14 +449,58 @@ GATEWAY = "https://api.genai.vnpt.vn/llm/v1"
 MODELS = tuple("vnptai-hackathon-2026/v-" + suffix for suffix in ("swift", "flash", "pro"))
 
 
+def _allowed_env_models():
+    return [m.strip() for m in os.environ.get("VNPTAI_MODELS", "").split(",") if m.strip()]
+
+
+def _is_model_role(model, role):
+    return isinstance(model, str) and (model == role or model.endswith("/" + role))
+
+
+def _fallback_sort_key(model, *, has_img=False):
+    if _is_model_role(model, "v-pro"):
+        return 0
+    if has_img:
+        if _is_model_role(model, "v-flash"):
+            return 1
+        if _is_model_role(model, "v-swift"):
+            return 2
+        return 3
+    if _is_model_role(model, "v-swift"):
+        return 1
+    if _is_model_role(model, "v-flash"):
+        return 2
+    return 3
+
+
+def _model_context_limit(model):
+    if _is_model_role(model, "v-flash") or (isinstance(model, str) and "flash" in model.lower()):
+        return 128_000
+    return 64_000
+
+
+def _validated_base_url(base_url):
+    if not isinstance(base_url, str):
+        raise ValueError("unapproved gateway URL")
+    cleaned = base_url.strip().rstrip("/")
+    if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("unapproved gateway URL")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError("unapproved gateway URL")
+    return cleaned
+
+
 @contextlib.asynccontextmanager
 async def gateway_client(base_url, api_key, model):
-    if not isinstance(base_url, str) or base_url.rstrip("/") != GATEWAY or model not in MODELS:
+    resolved_url = _validated_base_url(base_url)
+    allowed = _allowed_env_models() or list(MODELS)
+    if not isinstance(model, str) or model not in allowed:
         raise ValueError("unapproved gateway or model")
     if not api_key or AsyncOpenAI is None:
         raise RuntimeError("gateway requires SDK and credentials")
     import httpx
     async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as transport:
-        async with AsyncOpenAI(base_url=GATEWAY, api_key=api_key, max_retries=0,
+        async with AsyncOpenAI(base_url=resolved_url, api_key=api_key, max_retries=0,
                                http_client=transport) as client:
             yield client

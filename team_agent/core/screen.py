@@ -1,0 +1,100 @@
+"""Screenshot-only geometry. No DOM access or action dispatch."""
+
+# Included verbatim in the isolated reader. The task image has no PIL or numpy.
+GEOMETRY_SCRIPT = r'''
+def screen_geometry(rgb, width, height):
+    import re
+    if not (0 < width <= 2560 and 0 < height <= 1600 and len(rgb) == width * height * 3):
+        return {}
+    stride = width * 3
+    links, edges, fills = [], {}, {}
+    # Horizontal runs of equal RGB pixels reveal underlines, panel edges, and filled buttons.
+    runs = re.compile(rb'([\x00-\xdf][\x00-\xdf][\x00-\xff])\1{13,}')
+    for y in range(height):
+        row = rgb[y*stride:(y+1)*stride]
+        for match in runs.finditer(row):
+            lo, hi = match.span()
+            if lo % 3:
+                continue
+            x, span = lo // 3, (hi - lo) // 3
+            color = match[1]
+            r, g, b = color
+            if 7 < y < height-4 and span <= 380 and b > max(r, g) + 35 and b > 130 and min(r, g) < 105:
+                # Avoid classifying filled buttons or blue banners as links.
+                if len(links) < 24 and all(
+                    rgb[i+lo:i+hi].count(color) < span * 0.55
+                    for i in ((y-1)*stride, (y+1)*stride)
+                ):
+                    links.append((x + span//2, y-6))
+            if 30 <= span < width * 0.95 and max(color) <= 226 and min(color) <= 215:
+                key = (x, span, color)
+                if key in edges or len(edges) < 2048:
+                    ys = edges.setdefault(key, [])
+                    if len(ys) < 7:
+                        ys.append(y)
+            if 36 <= span <= 220 and 80 <= y < height - 35 and (max(color) - min(color)) >= 40:
+                fk = (x, span, color)
+                if fk in fills:
+                    lo_y, hi_y, cnt_y = fills[fk]
+                    if y <= hi_y + 2:
+                        fills[fk] = (lo_y, y, cnt_y + 1)
+                elif len(fills) < 512:
+                    fills[fk] = (y, y, 1)
+    boxes, panel = [], None
+    for (x, span, color), ys in edges.items():
+        top, bottom = ys[0], ys[-1]
+        size = bottom - top
+        # Ignore repeated cell boundaries and incomplete boxes.
+        if (len(ys) == 2 and 16 <= size <= 130 and bottom < height-2
+                and max(color)-min(color) <= 24 and min(color) >= 45):
+            boxes.append((x+span//2, top+size//2, span, size))
+        if (span >= width * 0.36 and size >= height * 0.15 and 2 <= len(ys) <= 6
+                and all(min(y-top, bottom-y) <= 2 for y in ys)
+                and (panel is None or span*(size+1) > panel[2]*panel[3])):
+            panel = (x, top, span, size+1)
+    for (x, span, _c), (lo_y, hi_y, cnt_y) in fills.items():
+        bh = hi_y - lo_y + 1
+        if 20 <= bh <= 44 and cnt_y >= bh * 0.6:
+            cx, cy = x + span // 2, lo_y + bh // 2
+            if not any(abs(cx - bx) <= 12 and abs(cy - by) <= 12 for bx, by, _, _ in boxes):
+                boxes.append((cx, cy, span, bh))
+    return {"links": links, "boxes": sorted(boxes, key=lambda a: (a[1], a[0]))[:12], "panel": panel}
+'''
+
+
+def geometry_hint(value, width, height):
+    """Accept only bounded center coordinates, never text or ambiguous w/h tuples."""
+    if not isinstance(value, dict):
+        return ""
+    parts = []
+    rows = value.get("links")
+    if isinstance(rows, list):
+        coords = [f"({row[0]}, {row[1]})" for row in rows[:24]
+                  if isinstance(row, list) and len(row) == 2
+                  and all(type(n) is int and 0 <= n < bound for n, bound in zip(row, (width, height)))]
+        if coords:
+            parts.append("Possible underlined links (center x,y) " + " ".join(coords))
+    boxes = value.get("boxes")
+    if isinstance(boxes, list):
+        inputs, textareas, buttons = [], [], []
+        for row in boxes[:12]:
+            if (isinstance(row, list) and len(row) == 4
+                    and all(type(n) is int and 0 <= n < bound
+                            for n, bound in zip(row, (width, height, width, height)))):
+                cx, cy, bw, bh = row
+                pt = f"({cx}, {cy})"
+                if bw >= 80 and bh >= 29:
+                    textareas.append(pt)
+                elif bw >= 60 and bh < 29:
+                    inputs.append(pt)
+                elif 16 <= bh <= 36:
+                    buttons.append(pt)
+        if inputs:
+            parts.append("Possible input centers (x,y) " + " ".join(inputs))
+        if textareas:
+            parts.append("Possible textarea centers (x,y) " + " ".join(textareas))
+        if buttons:
+            parts.append("Possible button centers (x,y - click only, NEVER type into) " + " ".join(buttons))
+    if not parts:
+        return ""
+    return "\nCurrent screen only (exact center pixels, do NOT add w/2). Match each candidate to its visible label before acting. " + ". ".join(parts)

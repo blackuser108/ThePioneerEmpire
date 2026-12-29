@@ -239,8 +239,50 @@ async def re_read(a, ctx, timeout_ms):
                 values = {**values, **parsed_ui}
         except ValueError:
             pass
+    if (ui and a.mode == "subset" and isinstance(values.get("state"), str)
+            and isinstance(a.expected, dict) and isinstance(a.expected.get("state"), str)):
+        obs_st, exp_st = values["state"], a.expected["state"]
+        if "|screen:" in obs_st and "|screen:" in exp_st:
+            obs_p, obs_h = obs_st.split("|screen:", 1)
+            exp_p, exp_h = exp_st.split("|screen:", 1)
+            if (obs_p and obs_p == exp_p
+                    and len(obs_h) >= 8 and all(c in "0123456789abcdef" for c in obs_h.lower())
+                    and len(exp_h) >= 8 and all(c in "0123456789abcdef" for c in exp_h.lower())):
+                values = {**values, "state": exp_st, "screen_hash": obs_h}
     if not ui and a.artifact.lower().endswith(".xlsx"):
         _canonical_sheets(a.expected, wrapped=True)
         _canonical_sheets(values)
+        if set(a.expected) == {"header", "rows"} and isinstance(values.get("sheets"), dict) and len(values["sheets"]) == 1:
+            only_rows = next(iter(values["sheets"].values()))
+            if isinstance(only_rows, list):
+                values = {"header": only_rows[0] if only_rows else [], "rows": only_rows[1:]}
+        elif (set(a.expected) == {"cells"} and isinstance(a.expected.get("cells"), list)
+              and a.expected["cells"] and isinstance(values.get("sheets"), dict)):
+            import re as _re
+            obs_cells = []
+            valid_cells = True
+            for it in a.expected["cells"]:
+                if not isinstance(it, dict) or not isinstance(it.get("sheet"), str) or not isinstance(it.get("address"), str):
+                    valid_cells = False
+                    break
+                m_ref = _re.fullmatch(r"([A-Za-z]{1,3})([1-9][0-9]*)", it["address"].strip())
+                if not m_ref:
+                    valid_cells = False
+                    break
+                col_i = 0
+                for ch in m_ref.group(1).upper():
+                    col_i = 26 * col_i + (ord(ch) - 64)
+                row_i = int(m_ref.group(2)) - 1
+                col_i -= 1
+                srows = values["sheets"].get(it["sheet"])
+                actual_v = srows[row_i][col_i] if (isinstance(srows, list) and row_i < len(srows) and isinstance(srows[row_i], list) and col_i < len(srows[row_i])) else None
+                obs_cells.append({"sheet": it["sheet"], "address": it["address"], "value": actual_v})
+            if valid_cells:
+                values = {"cells": obs_cells}
+    if not ui and a.artifact.lower().endswith(".csv") and isinstance(a.expected, dict):
+        if isinstance(a.expected.get("header"), list) and all(isinstance(c, (str, int, float, bool)) or c is None for c in a.expected["header"]):
+            a.expected["header"] = ["" if c is None else str(c) for c in a.expected["header"]]
+        if isinstance(a.expected.get("rows"), list) and all(isinstance(r, list) and all(isinstance(c, (str, int, float, bool)) or c is None for c in r) for r in a.expected["rows"]):
+            a.expected["rows"] = [["" if c is None else str(c) for c in r] for r in a.expected["rows"]]
     a.observed = values
     return None

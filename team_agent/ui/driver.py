@@ -408,11 +408,9 @@ def _handle_web(payload: dict, timeout: float) -> dict:
                     }
             except ValueError:
                 pass
-        if "javascript" in ctype.lower() or obs_url.lower().endswith(".js"):
-            # Extract all API paths and fetch/method/body snippets from the ENTIRE script so
-            # endpoints past byte 12000 are never hidden by truncation.
-            lines = text.splitlines()
-            api_paths = sorted(set(re.findall(r"(/api/[A-Za-z0-9_./{}$-]+)", text)))
+        def _js_api_summary(js_src: str) -> str:
+            lines = js_src.splitlines()
+            api_paths = sorted(set(re.findall(r"(/api/[A-Za-z0-9_./{}$-]+)", js_src)))
             mut_snippets, get_snippets = [], []
             seen_mut, seen_get = set(), set()
             for idx, ln in enumerate(lines):
@@ -437,6 +435,10 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             summary = "\n".join(parts)
             if len(summary) < 12000 and get_snippets:
                 summary += "\nOTHER_API_LINES:\n" + "\n".join(get_snippets[:40])
+            return summary
+
+        if "javascript" in ctype.lower() or obs_url.lower().endswith(".js"):
+            summary = _js_api_summary(text)
             if len(text) <= 9000:
                 out_text = summary + "\n--- FULL SCRIPT ---\n" + text
             else:
@@ -452,13 +454,27 @@ def _handle_web(payload: dict, timeout: float) -> dict:
         parser.feed(text)
         state = parser.state or parser.title or (" | ".join(parser.texts[:3]) or f"http:{status}")
         els = parser.elements[:180]
+        body_text = " | ".join(parser.body_chunks)[:8000]
         if not els and parser.scripts:
             els = [{"id": f"script-{i+1}", "role": "link", "text": f"SPA script: {src}", "href": src}
                    for i, src in enumerate(parser.scripts[:10])]
+            for src in parser.scripts[:2]:
+                if isinstance(src, str) and src.startswith("/") and not src.startswith("//"):
+                    js_url = urllib.parse.urljoin(obs_url, src)
+                    if _is_allowed_url(js_url, payload) and urllib.parse.urlsplit(js_url).netloc == urllib.parse.urlsplit(obs_url).netloc:
+                        try:
+                            js_st, _, js_raw = _http_req(js_url, headers=headers, timeout=min(timeout, 5.0))
+                            if js_st == 200 and js_raw:
+                                js_sum = _js_api_summary(js_raw.decode("utf-8", errors="replace"))
+                                if js_sum:
+                                    body_text = (body_text + f"\n[{src}]\n" + js_sum)[:13800]
+                                    break
+                        except (urllib.error.URLError, TimeoutError, OSError):
+                            pass
         return {
             "state": state[:200],
             "elements": els,
-            "text": " | ".join(parser.body_chunks)[:8000],
+            "text": body_text,
             "record_id": payload["record_id"],
             "evidence": f"web html observe HTTP {status}",
         }
@@ -467,6 +483,13 @@ def _handle_web(payload: dict, timeout: float) -> dict:
     if payload.get("action") in ("wait", "scroll"):
         return _fail("INVALID_INPUT", "Read links using ui.observe. Wait and scroll do not submit forms.")
     val = payload.get("value", "")
+    if isinstance(val, str) and val.lstrip().startswith("{"):
+        try:
+            _vobj = json.loads(val)
+        except ValueError:
+            _vobj = None
+        if isinstance(_vobj, dict) and (set(_vobj) & {"clicks", "fields"}) and not (set(_vobj) & {"path", "requests"}):
+            return _fail("INVALID_INPUT", 'Pixel clicks/fields macros are ONLY for gui.local/xvfb! On web HTTP channels (shop/erp/mail), pass JSON {"path":"/endpoint","method":"POST","data":{...}} or {"path":"/api/...","method":"POST","json":{...}}.')
     method, post_url, body_bytes = "POST", url, None
     post_headers = dict(headers)
     if val.strip().startswith("{"):
@@ -474,6 +497,65 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             spec = json.loads(val)
         except ValueError:
             return _fail("INVALID_INPUT", "invalid web act JSON value")
+        if isinstance(spec, dict) and isinstance(spec.get("requests"), list):
+            reqs = spec["requests"]
+            if not reqs or len(reqs) > 60:
+                return _fail("INVALID_INPUT", "web batch requests must contain 1..60 entries")
+            base_netloc = urllib.parse.urlsplit(url).netloc
+            prepared = []
+            for idx_r, item in enumerate(reqs):
+                if not isinstance(item, dict):
+                    return _fail("INVALID_INPUT", f"web batch item {idx_r} must be an object")
+                m = str(item.get("method", "POST")).upper()
+                if m not in ("POST", "PUT", "PATCH"):
+                    return _fail("INVALID_INPUT", f"disallowed web batch method {m} at item {idx_r}")
+                rp = str(item.get("path") or "").strip()
+                if not rp or any(part.startswith(".") for part in urllib.parse.unquote(urllib.parse.urlsplit(rp).path).split("/")):
+                    return _fail("INVALID_INPUT", f"disallowed web batch path at item {idx_r}")
+                item_url = rp if rp.startswith(("http://", "https://")) else urllib.parse.urljoin(url, rp)
+                item_parts = urllib.parse.urlsplit(item_url)
+                if (item_parts.netloc != base_netloc
+                        or not item_parts.path.startswith("/api/")
+                        or item_parts.path.rstrip("/") == "/mail/send"
+                        or not _is_allowed_url(item_url, payload)):
+                    return _fail("INVALID_INPUT", f"web batch item {idx_r} must target same-host /api/ endpoint")
+                ihdr = dict(headers)
+                ibody = None
+                if "json" in item:
+                    ibody = json.dumps(item["json"]).encode("utf-8")
+                    ihdr["Content-Type"] = "application/json"
+                elif "data" in item:
+                    ibody = urllib.parse.urlencode(item["data"]).encode("utf-8")
+                    ihdr["Content-Type"] = "application/x-www-form-urlencoded"
+                else:
+                    extra_i = {k: v for k, v in item.items() if k not in ("path", "method")}
+                    if extra_i:
+                        ibody = json.dumps(extra_i).encode("utf-8")
+                        ihdr["Content-Type"] = "application/json"
+                prepared.append((m, item_url, ihdr, ibody, item_parts.path))
+            results = []
+            for idx_r, (m, item_url, ihdr, ibody, rel_path) in enumerate(prepared):
+                try:
+                    st_i, _, rb_i = _http_req(item_url, method=m, headers=ihdr, body=ibody, timeout=timeout)
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    return _fail("UNKNOWN_EFFECT", f"web batch transport error at item {idx_r} ({idx_r}/{len(prepared)} applied): {type(exc).__name__}", dispatched=True)
+                if 300 <= st_i < 400 or st_i >= 500:
+                    return _fail("UNKNOWN_EFFECT", f"web batch HTTP {st_i} at item {idx_r} ({idx_r}/{len(prepared)} applied)", dispatched=True)
+                if st_i in (409, 412):
+                    if idx_r == 0:
+                        return _fail("STATE_CHANGED", f"web batch conflict HTTP {st_i} at item 0", dispatched=False)
+                    return _fail("UNKNOWN_EFFECT", f"web batch conflict HTTP {st_i} at item {idx_r} ({idx_r}/{len(prepared)} applied)", dispatched=True)
+                if st_i >= 400:
+                    detail_i = " ".join(re.sub(r"<[^>]+>", " ", rb_i.decode("utf-8", errors="replace")).split())[:200]
+                    if idx_r == 0:
+                        return _fail("VERIFY_FAILED", f"web batch rejected HTTP {st_i} at item 0: {detail_i}", dispatched=False)
+                    return _fail("UNKNOWN_EFFECT", f"web batch rejected HTTP {st_i} at item {idx_r} ({idx_r}/{len(prepared)} applied): {detail_i}", dispatched=True)
+                results.append({"i": idx_r, "path": rel_path, "status": st_i, "body": rb_i.decode("utf-8", errors="replace")[:100]})
+            return {
+                "ok": True,
+                "evidence": f"web batch {len(results)} API requests OK",
+                "api_response": json.dumps({"completed": len(results), "results": results}, ensure_ascii=False)[:1900],
+            }
         method = str(spec.get("method", "POST")).upper()
         if method not in ("POST", "PUT", "PATCH"):
             return _fail("INVALID_INPUT", f"disallowed web act method {method}; for GET forms/links use ui_observe with query params instead of ui_act")
@@ -491,8 +573,14 @@ def _handle_web(payload: dict, timeout: float) -> dict:
             and ("json" in spec or urllib.parse.urlsplit(url).path.startswith("/api/"))
         )
         if (post_url != url and post_url not in allowed_actions and not same_host_api) or not _is_allowed_url(post_url, payload):
-            return _fail("INVALID_INPUT", "web act must target the observed record")
+            return _fail(
+                "INVALID_INPUT",
+                "web act must target the observed record: for HTML forms (non-/api/), do NOT reuse a list page or different record and do NOT observe the POST action URL — "
+                "first ui_observe the exact detail page containing that form action (if that detail page was already observed and no longer contains the form, the record is already in a final state).",
+            )
         if "json" in spec:
+            if not isinstance(spec["json"], dict):
+                return _fail("INVALID_INPUT", 'web API json body must be a JSON object {...}, not a list — to send multiple items use {"requests":[{"path":"/api/...","method":"POST","json":{...}},...]}')
             body_bytes = json.dumps(spec["json"]).encode("utf-8")
             post_headers["Content-Type"] = "application/json"
         elif "data" in spec:
@@ -527,7 +615,7 @@ def _handle_web(payload: dict, timeout: float) -> dict:
                 urllib.parse.urlsplit(post_url),
             )
             same = parts.path == before.path
-            inbox = payload["channel"] == "mail" and parts.path == "/mail"
+            inbox = payload["channel"] == "mail" and (parts.path == "/mail" or (parts.path == post_parts.path and parts.path != "/mail/send" and bool(parts.query)))
             same_host_app = (
                 payload["channel"] in ("shop", "erp", "web")
                 and (parts.path != post_parts.path or parts.path == before.path)
@@ -618,6 +706,8 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                 out["path"] = saved[0]
         return out
 
+    if payload["action"] in ("type", "key") and "gui.local:8000" in str(payload.get("value") or "").lower():
+        return _fail("INVALID_INPUT", "gui.local:8000 is the screenshot/action API, NOT the web app URL — never type gui.local:8000 into Chromium!")
     seq_bodies = None
     if payload["action"] == "type" and (payload.get("value") or "").strip().startswith("{"):
         try:
@@ -628,6 +718,8 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
             items = obj["fields"] if isinstance(obj.get("fields"), list) else [obj]
             if not items or len(items) > 12:
                 return _fail("INVALID_INPUT", "gui.local form fields must contain 1..12 entries")
+            if len(items) >= 3 and (obj.get("submit") is not None or obj.get("enter")):
+                return _fail("INVALID_INPUT", "For gui.local forms with >=3 fields, omit submit/enter first so you can visually verify every field on the screenshot before clicking Send/Submit in a separate call.")
             steps = []
             for it in items:
                 if not isinstance(it, dict) or type(it.get("x")) is not int or type(it.get("y")) is not int or not isinstance(it.get("text"), str):
@@ -650,6 +742,8 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                 sy = min(719, max(0, sub["y"])) if -8 <= sub["y"] <= 728 else sub["y"]
                 steps.append({"type": "click", "x": sx, "y": sy})
             seq_bodies = steps
+        elif isinstance(obj, dict) and (set(obj) & {"sequence", "click", "clicks", "keys", "key"}):
+            return _fail("INVALID_INPUT", "JSON macro with sequence/click/keys must use action='key' or 'click', not 'type' (for typing use {'fields':[{'x':int,'y':int,'text':'...'}]})")
     elif payload["action"] == "click" and (payload.get("value") or "").strip().startswith("{"):
         try:
             obj = json.loads(payload["value"])
@@ -670,6 +764,37 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
                 gx = min(1279, max(0, px)) if -8 <= px <= 1288 else px
                 gy = min(719, max(0, py)) if -8 <= py <= 728 else py
                 steps.append({"type": "click", "x": gx, "y": gy})
+            seq_bodies = steps
+
+    elif payload["action"] == "key" and (payload.get("value") or "").strip().startswith("{"):
+        try:
+            obj = json.loads(payload["value"])
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and isinstance(obj.get("sequence"), list):
+            seq_keys = obj["sequence"]
+            if not seq_keys or len(seq_keys) > 10:
+                return _fail("INVALID_INPUT", "gui.local key sequence must contain 1..10 entries")
+            steps = []
+            clk = obj.get("click")
+            if clk is not None:
+                if isinstance(clk, list) and len(clk) == 2 and type(clk[0]) is int and type(clk[1]) is int:
+                    cx, cy = clk[0], clk[1]
+                elif isinstance(clk, dict) and type(clk.get("x")) is int and type(clk.get("y")) is int:
+                    cx, cy = clk["x"], clk["y"]
+                else:
+                    return _fail("INVALID_INPUT", "gui.local key sequence click needs integer x, y")
+                gx = min(1279, max(0, cx)) if -8 <= cx <= 1288 else cx
+                gy = min(719, max(0, cy)) if -8 <= cy <= 728 else cy
+                steps.append({"type": "click", "x": gx, "y": gy})
+            for sk in seq_keys:
+                if isinstance(sk, str) and sk.startswith("type:"):
+                    steps.append({"type": "type", "text": sk[5:]})
+                    continue
+                kb = _build_gui_action("key", str(sk))
+                if kb is None:
+                    return _fail("INVALID_INPUT", f"invalid key in sequence: {sk!r}")
+                steps.append(kb)
             seq_bodies = steps
 
     if seq_bodies is None:
@@ -696,7 +821,7 @@ def _handle_gui_local(payload: dict, timeout: float) -> dict:
             return _fail("UNKNOWN_EFFECT" if dispatched_any else "VERIFY_FAILED", msg, dispatched=dispatched_any)
         dispatched_any = True
         if idx_b + 1 < len(seq_bodies):
-            time.sleep(0.35 if (payload["action"] == "click" and len(seq_bodies) > 1) else 0.08)
+            time.sleep(0.35 if (payload["action"] == "click" and len(seq_bodies) > 1) else (0.18 if payload["action"] == "key" else 0.08))
     return {"ok": True, "evidence": f"gui.local {seq_bodies[-1]['type']} ({len(seq_bodies)} steps) HTTP 200"}
 
 
@@ -797,17 +922,54 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
 
     # act via xdotool
     action, val = payload["action"], payload.get("value", "")
+    _x11_map = {
+        "enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape",
+        "backspace": "BackSpace", "tab": "Tab", "space": "space",
+        "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+        "pagedown": "Page_Down", "page_down": "Page_Down", "pgdn": "Page_Down",
+        "pageup": "Page_Up", "page_up": "Page_Up", "pgup": "Page_Up",
+        "home": "Home", "end": "End", "delete": "Delete", "del": "Delete",
+        "-": "minus", "dash": "minus", "=": "equal", "equals": "equal",
+        "+": "plus", "/": "slash", "control": "ctrl", "cmd": "Super_L",
+    }
+    def _map_x11_chord(raw_spec: str) -> str | None:
+        ps = [p.strip() for p in re.split(r"[+\s]+", raw_spec.strip()) if p.strip()]
+        if not ps:
+            return None
+        return "+".join(_x11_map.get(p.lower(), p) for p in ps)
+
     cmds: list[list[str]] = []
+    step_delay = 0.0
     if action in ("click", "double_click"):
-        if val.strip():
-            xy = _parse_xy(val)
-            if not xy:
-                return _fail("INVALID_INPUT", f"invalid xvfb coordinates for {action}")
-            cmds.append([xdotool, "mousemove", "--sync", str(xy[0]), str(xy[1])])
-        if action == "click":
-            cmds.append([xdotool, "click", "1"])
-        else:
-            cmds.append([xdotool, "click", "--repeat", "2", "--delay", "80", "1"])
+        raw_c = val.strip()
+        if action == "click" and raw_c.startswith("{"):
+            try:
+                obj_c = json.loads(raw_c)
+            except ValueError:
+                obj_c = None
+            if isinstance(obj_c, dict) and isinstance(obj_c.get("clicks"), list):
+                pts = obj_c["clicks"]
+                if not pts or len(pts) > 5:
+                    return _fail("INVALID_INPUT", "xvfb clicks must contain 1..5 points")
+                for pt in pts:
+                    if isinstance(pt, list) and len(pt) == 2 and type(pt[0]) is int and type(pt[1]) is int:
+                        px, py = pt[0], pt[1]
+                    elif isinstance(pt, dict) and type(pt.get("x")) is int and type(pt.get("y")) is int:
+                        px, py = pt["x"], pt["y"]
+                    else:
+                        return _fail("INVALID_INPUT", "each xvfb click point needs integer x, y")
+                    cmds.append([xdotool, "mousemove", "--sync", str(px), str(py), "click", "1"])
+                step_delay = 0.25
+        if not cmds:
+            if raw_c:
+                xy = _parse_xy(raw_c)
+                if not xy:
+                    return _fail("INVALID_INPUT", f"invalid xvfb coordinates for {action}")
+                cmds.append([xdotool, "mousemove", "--sync", str(xy[0]), str(xy[1])])
+            if action == "click":
+                cmds.append([xdotool, "click", "1"])
+            else:
+                cmds.append([xdotool, "click", "--repeat", "2", "--delay", "80", "1"])
     elif action == "drag":
         coords = _parse_drag(val)
         if not coords:
@@ -817,37 +979,114 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
                      "mousemove", "--sync", str(coords[2]), str(coords[3]),
                      "sleep", "0.05", "mouseup", "1"])
     elif action == "type":
-        cmds.append([xdotool, "type", "--delay", "20", "--", val])
+        raw_t = val.strip()
+        handled_macro = False
+        if raw_t.startswith("{"):
+            try:
+                obj_t = json.loads(raw_t)
+            except ValueError:
+                obj_t = None
+            if isinstance(obj_t, dict) and (isinstance(obj_t.get("fields"), list) or ("x" in obj_t and "y" in obj_t and isinstance(obj_t.get("text"), str))):
+                items = obj_t["fields"] if isinstance(obj_t.get("fields"), list) else [obj_t]
+                if not items or len(items) > 12:
+                    return _fail("INVALID_INPUT", "xvfb form fields must contain 1..12 entries")
+                for it in items:
+                    if not isinstance(it, dict) or type(it.get("x")) is not int or type(it.get("y")) is not int or not isinstance(it.get("text"), str):
+                        return _fail("INVALID_INPUT", "each xvfb form field needs integer x, y and string text")
+                    cmds.append([xdotool, "mousemove", "--sync", str(it["x"]), str(it["y"]), "click", "1"])
+                    if it.get("clear", True):
+                        cmds.append([xdotool, "click", "--repeat", "3", "--delay", "40", "1"])
+                        cmds.append([xdotool, "key", "--", "BackSpace"])
+                        cmds.append([xdotool, "key", "--", "Home"])
+                        cmds.append([xdotool, "key", "--", "shift+End"])
+                        cmds.append([xdotool, "key", "--", "BackSpace"])
+                    if it["text"]:
+                        cmds.append([xdotool, "type", "--delay", "20", "--", it["text"]])
+                if obj_t.get("enter"):
+                    cmds.append([xdotool, "key", "--", "Return"])
+                sub = obj_t.get("submit")
+                if sub is not None:
+                    if not isinstance(sub, dict) or type(sub.get("x")) is not int or type(sub.get("y")) is not int:
+                        return _fail("INVALID_INPUT", "xvfb form submit needs integer x and y")
+                    cmds.append([xdotool, "mousemove", "--sync", str(sub["x"]), str(sub["y"]), "click", "1"])
+                step_delay = 0.08
+                handled_macro = True
+            elif isinstance(obj_t, dict) and (set(obj_t) & {"sequence", "click", "clicks", "keys", "key"}):
+                return _fail("INVALID_INPUT", "JSON macro with sequence/click/keys must use action='key' or 'click', not 'type' (for typing use {'fields':[{'x':int,'y':int,'text':'...'}]})")
+        if not handled_macro:
+            cmds.append([xdotool, "type", "--delay", "20", "--", val])
     elif action == "key":
         raw_k = val.strip()
         if not raw_k:
             return _fail("INVALID_INPUT", "empty xvfb key value")
         parts = None
+        handled_seq = False
         if raw_k.startswith(("[", "{")):
             try:
                 obj = json.loads(raw_k)
-                if isinstance(obj, list):
-                    parts = [str(k).strip() for k in obj if str(k).strip()]
-                elif isinstance(obj, dict) and isinstance(obj.get("keys"), list):
-                    parts = [str(k).strip() for k in obj["keys"] if str(k).strip()]
-                elif isinstance(obj, dict) and isinstance(obj.get("key"), str):
-                    parts = [p.strip() for p in re.split(r"[+\s]+", obj["key"].strip()) if p.strip()]
             except ValueError:
-                pass
-        if not parts:
-            parts = [p.strip() for p in re.split(r"[+\s]+", raw_k) if p.strip()]
-        _x11_map = {
-            "enter": "Return", "return": "Return", "esc": "Escape", "escape": "Escape",
-            "backspace": "BackSpace", "tab": "Tab", "space": "space",
-            "up": "Up", "down": "Down", "left": "Left", "right": "Right",
-            "pagedown": "Page_Down", "page_down": "Page_Down", "pgdn": "Page_Down",
-            "pageup": "Page_Up", "page_up": "Page_Up", "pgup": "Page_Up",
-            "home": "Home", "end": "End", "delete": "Delete", "del": "Delete",
-            "-": "minus", "dash": "minus", "=": "equal", "equals": "equal",
-            "+": "plus", "/": "slash", "control": "ctrl", "cmd": "Super_L",
-        }
-        mapped = [_x11_map.get(p.lower(), p) for p in parts]
-        cmds.append([xdotool, "key", "--", "+".join(mapped)])
+                return _fail("INVALID_INPUT", "invalid xvfb key JSON value")
+            if isinstance(obj, dict) and isinstance(obj.get("sequence"), list):
+                seq_keys = obj["sequence"]
+                if not seq_keys or len(seq_keys) > 10:
+                    return _fail("INVALID_INPUT", "xvfb key sequence must contain 1..10 entries")
+                clk = obj.get("click")
+                if clk is not None:
+                    if isinstance(clk, list) and len(clk) == 2 and type(clk[0]) is int and type(clk[1]) is int:
+                        cx, cy = clk[0], clk[1]
+                    elif isinstance(clk, dict) and type(clk.get("x")) is int and type(clk.get("y")) is int:
+                        cx, cy = clk["x"], clk["y"]
+                    else:
+                        return _fail("INVALID_INPUT", "xvfb key sequence click needs integer x, y")
+                    cmds.append([xdotool, "mousemove", "--sync", str(cx), str(cy), "click", "1"])
+                _known_keys = set(_x11_map.keys()) | {v.lower() for v in _x11_map.values()} | {
+                    "ctrl", "alt", "shift", "super", "super_l", "meta", "period", "comma", "colon",
+                    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12",
+                }
+                idx_sk = 0
+                while idx_sk < len(seq_keys):
+                    raw_sk = str(seq_keys[idx_sk])
+                    if not raw_sk.strip():
+                        return _fail("INVALID_INPUT", f"invalid key in sequence: {seq_keys[idx_sk]!r}")
+                    if raw_sk.startswith("type:"):
+                        cmds.append([xdotool, "type", "--delay", "20", "--", raw_sk[5:]])
+                        idx_sk += 1
+                        continue
+                    norm_sk = _map_x11_chord(raw_sk) or ""
+                    nxt_norm = (_map_x11_chord(str(seq_keys[idx_sk + 1])) or "") if idx_sk + 1 < len(seq_keys) else ""
+                    if norm_sk.lower() == "ctrl+a" and nxt_norm in ("BackSpace", "Delete"):
+                        cmds.append([xdotool, "click", "--repeat", "3", "--delay", "40", "1"])
+                        cmds.append([xdotool, "key", "--", "BackSpace"])
+                        cmds.append([xdotool, "key", "--", "Home"])
+                        cmds.append([xdotool, "key", "--", "shift+End"])
+                        cmds.append([xdotool, "key", "--", "BackSpace"])
+                        idx_sk += 2
+                        continue
+                    toks = [p.strip() for p in re.split(r"[+\s]+", raw_sk.strip()) if p.strip()]
+                    is_key = bool(toks) and all((len(t) == 1 and t.isalnum()) or t.lower() in _known_keys for t in toks)
+                    if is_key and ("+" in raw_sk or len(toks) == 1):
+                        chord = _map_x11_chord(raw_sk)
+                        if not chord:
+                            return _fail("INVALID_INPUT", f"invalid key in sequence: {seq_keys[idx_sk]!r}")
+                        cmds.append([xdotool, "key", "--", chord])
+                    else:
+                        cmds.append([xdotool, "type", "--delay", "20", "--", raw_sk])
+                    idx_sk += 1
+                step_delay = 0.18
+                handled_seq = True
+            elif isinstance(obj, list):
+                parts = [str(k).strip() for k in obj if str(k).strip()]
+            elif isinstance(obj, dict) and isinstance(obj.get("keys"), list):
+                parts = [str(k).strip() for k in obj["keys"] if str(k).strip()]
+            elif isinstance(obj, dict) and isinstance(obj.get("key"), str):
+                parts = [p.strip() for p in re.split(r"[+\s]+", obj["key"].strip()) if p.strip()]
+            else:
+                return _fail("INVALID_INPUT", "unsupported xvfb key JSON shape (use keys, key, or sequence)")
+        if not handled_seq:
+            if not parts:
+                parts = [p.strip() for p in re.split(r"[+\s]+", raw_k) if p.strip()]
+            mapped = [_x11_map.get(p.lower(), p) for p in parts]
+            cmds.append([xdotool, "key", "--", "+".join(mapped)])
     elif action == "scroll":
         raw_s = val.strip()
         sx, sy, dy = None, None, 3
@@ -883,10 +1122,12 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
         return _fail("INVALID_INPUT", f"unsupported xvfb action {action}")
 
     try:
-        for argv in cmds:
+        for idx_c, argv in enumerate(cmds):
             r = _run_cmd(argv, env, timeout)
             if r.returncode != 0:
                 return _fail("UNKNOWN_EFFECT", f"xdotool exited {r.returncode}", dispatched=True)
+            if step_delay > 0 and idx_c + 1 < len(cmds):
+                time.sleep(step_delay)
     except (subprocess.TimeoutExpired, OSError) as exc:
         return _fail("UNKNOWN_EFFECT", f"xvfb act failed: {type(exc).__name__}", dispatched=True)
     return {"ok": True, "evidence": f"xvfb {action} on {wname}"}

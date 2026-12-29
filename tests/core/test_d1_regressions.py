@@ -195,6 +195,22 @@ class QaAndHybridRegressionTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+
+    async def test_qa_matches_case_insensitive_instruction_excerpt_ge_15_chars(self):
+        class Ctx:
+            instruction = "Với mỗi phiếu của Phòng Kế toán: duyệt hoặc từ chối theo quy chế."
+            async def exec(self, command, timeout_ms):
+                return 0, '{"ok": true}', ""
+
+        req = Request(version="2.1", call_id="q2", timeout_ms=5000, args={
+            "tool": "qa.verify", "artifact": "/app/output/answer.json",
+            "expected": {"ok": True}, "observed": {},
+            "evidence": ["instruction:với mỗi phiếu của phòng kế toán: duyệt hoặc từ chối"],
+            "uncertain": [],
+        })
+        res = check(req, await qa.handle(req, Ctx()))
+        self.assertEqual(res.data["verdict"], "PASS")
+
 class GuiActionSchemaTests(unittest.TestCase):
     def test_build_gui_action_matches_btc_env_api_schema(self):
         from team_agent.ui.driver import DRIVER_SOURCE
@@ -211,6 +227,52 @@ class GuiActionSchemaTests(unittest.TestCase):
         self.assertEqual(build("wait", "500"), {"type": "wait", "seconds": 0.5})
         self.assertEqual(build("wait", "2"), {"type": "wait", "seconds": 2.0})
 
+
+    def test_qa_verify_missing_source_hint_gives_concrete_instruction_excerpt_when_no_files(self):
+        from team_agent.contracts import Request, Verify
+        from team_agent.qa import handle as qa_handle
+        class FakeCtx:
+            sources = set()
+            instruction = "Bạn là kế toán trưởng.\nHãy xử lý tất cả phiếu chi của Phòng Kỹ thuật đang chờ duyệt."
+            async def exec(self, cmd, timeout_ms):
+                return 0, '{"ok": true}', ''
+        req = Request(
+            version="2.1", call_id="c1", timeout_ms=5000,
+            args=Verify(
+                tool="qa.verify", artifact="/app/output/answer.json",
+                expected={"ok": True}, observed={"ok": True},
+                evidence=["/app/output/answer.json"], uncertain=[],
+            ),
+        )
+        import asyncio
+        res = asyncio.run(qa_handle(req, FakeCtx()))
+        self.assertEqual(res.data["verdict"], "BLOCKED")
+        joined = " ".join(res.data["issues"])
+        self.assertIn("instruction:Bạn là kế toán trưởng.", joined)
+
+    def test_qa_verify_ui_mismatch_returns_exact_observed_state_hint(self):
+        import asyncio
+        from team_agent.contracts import Request, Verify
+        from team_agent.qa import handle as qa_handle
+        class FakeCtx:
+            sources = set()
+            instruction = "Bạn là kế toán trưởng của Công ty Cổ phần Vật tư Đông Đô."
+            async def readback(self, target, timeout_ms):
+                return {"state": "gui.local|screen:abc123", "elements": []}
+        req = Request(
+            version="2.1", call_id="c2", timeout_ms=5000,
+            args=Verify(
+                tool="qa.verify", artifact="ui:gui.local:desktop",
+                expected={"PC-4526": "TC"}, observed={},
+                evidence=["instruction:Bạn là kế toán trưởng của Công ty Cổ phần Vật tư Đông Đô."],
+                uncertain=[], mode="subset",
+            ),
+        )
+        res = asyncio.run(qa_handle(req, FakeCtx()))
+        self.assertNotEqual(res.data["verdict"], "PASS")
+        joined = " ".join(res.data["issues"])
+        self.assertIn("gui.local|screen:abc123", joined)
+        self.assertIn("mode='subset'", joined)
 
 if __name__ == "__main__":
     unittest.main()

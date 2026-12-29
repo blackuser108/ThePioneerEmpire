@@ -37,7 +37,7 @@ class Core:
             raise ValueError("tool handler is unavailable")
         if isinstance(a, Act):
             if a.operation_id in self.operations:
-                raise ValueError("duplicate operation")
+                raise ValueError(f"duplicate operation_id {a.operation_id!r} — use a NEW unique operation_id (e.g. 'step-{len(self.operations)+1}')")
             self.operations.add(a.operation_id)
         self.memory.append((req, None))
         idx = len(self.memory)-1

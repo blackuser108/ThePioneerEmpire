@@ -29,11 +29,14 @@ class TokenBudget:
             return (len(value.encode("utf-8")) + 2) // 3
         return 0
 
-    def reserve(self, messages, max_tokens):
+    def reserve(self, messages, max_tokens, context_limit=None):
         estimated_input = max(1, self._estimate(messages))
         if type(max_tokens) is not int or max_tokens <= 0:
             raise ValueError("max_tokens must be positive")
-        available = min(self.remaining, self.context_limit) - estimated_input
+        ctx_limit = self.context_limit if context_limit is None else context_limit
+        if type(ctx_limit) is not int or ctx_limit <= 0:
+            raise ValueError("context limit must be a positive integer")
+        available = min(self.remaining, ctx_limit) - estimated_input
         if available <= 0:
             raise QuotaExceeded("task context or token quota exhausted")
         reserved_output = min(max_tokens, available)
@@ -43,8 +46,18 @@ class TokenBudget:
             "estimated_input": estimated_input,
             "max_tokens": reserved_output,
             "reserved": reserved,
+            "_done": False,
         }
 
     def settle(self, reservation, actual):
+        if reservation.get("_done"):
+            return
+        reservation["_done"] = True
         if type(actual) is int and actual >= 0:
-            self.remaining += reservation["reserved"] - actual
+            self.remaining = min(self.limit, self.remaining + reservation["reserved"] - actual)
+
+    def release(self, reservation):
+        if not reservation or reservation.get("_done"):
+            return
+        reservation["_done"] = True
+        self.remaining = min(self.limit, self.remaining + reservation["reserved"])

@@ -66,7 +66,7 @@ class Verify(Model):
         if self.mode == "schema":
             for kind in self.expected.values():
                 if kind not in ("string", "integer", "number", "boolean", "object", "array", "null"):
-                    raise ValueError("unknown field type")
+                    raise ValueError("unknown field type (mode=schema expects JSON type names; use mode=exact or subset for real values)")
         if self.mode == "numeric":
             if self.tolerance is None or not all(matches_type(v, "number") for v in self.expected.values()):
                 raise ValueError("numeric requires numbers and an explicit tolerance")

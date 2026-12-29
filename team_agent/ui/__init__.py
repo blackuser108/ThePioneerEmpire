@@ -1,10 +1,11 @@
 """N3: web (shop/ERP/mail), gui.local, and Xvfb UI observe, screenshot, and act."""
 import asyncio
 from dataclasses import dataclass, field
+from hashlib import sha256
 import json
 import re
 import shlex
-from urllib.parse import unquote, urljoin, urlsplit
+from urllib.parse import unquote, urlencode, urljoin, urlsplit
 from weakref import WeakKeyDictionary
 from ..contracts import Act, Context, Failure, Observe, Request, Result, Shot
 from .validation import is_disallowed_target_or_value, parse_target, redact, safe_screenshot_path
@@ -23,11 +24,38 @@ class _UiSession:
     pending_targets: dict[str, Act] = field(default_factory=dict)
     last_seq: dict[str, int] = field(default_factory=dict)
     replied: set[str] = field(default_factory=set)
+    posted_forms: set[bytes] = field(default_factory=set)
     last_post_actions: dict[str, set[str]] = field(default_factory=dict)
     last_post_state: dict[str, str] = field(default_factory=dict)
 
 
 _SESSIONS: WeakKeyDictionary[object, _UiSession] = WeakKeyDictionary()
+
+
+def _form_post_key(channel: str, record_id: str, spec: dict) -> bytes | None:
+    """Identify form or JSON outbox/mail POST submissions independently of operation ID."""
+    if isinstance(spec.get("requests"), list) or str(spec.get("method", "POST")).upper() != "POST":
+        return None
+    endpoint = urlsplit(urljoin(record_id, str(spec.get("path") or record_id)))
+    if "json" in spec:
+        jbody = spec.get("json")
+        if not isinstance(jbody, dict) or not jbody:
+            return None
+        ep_low = endpoint.path.lower()
+        if not any(tok in ep_low for tok in ("/outbox", "/mail", "/messages", "/email")):
+            return None
+        payload = (channel, endpoint.path, endpoint.query, json.dumps(jbody, sort_keys=True, ensure_ascii=False))
+        return sha256(json.dumps(payload).encode()).digest()
+    fields = spec.get("data", {k: v for k, v in spec.items() if k not in ("path", "method")})
+    if not isinstance(fields, dict) or not fields:
+        return None
+    if endpoint.path.startswith("/api/"):
+        return None
+    # Field order and URL fragments do not identify a different form submission.
+    # The driver validates the origin for this channel at dispatch. Represent the
+    # same action consistently whether the form supplied a full URL or a path.
+    payload = (channel, endpoint.path, endpoint.query, urlencode(sorted(fields.items())))
+    return sha256(json.dumps(payload).encode()).digest()
 
 
 def _session_for(ctx: object) -> _UiSession:
@@ -246,7 +274,7 @@ async def handle(req: Request, ctx: Context) -> Result:
         and bool(pre_text)
         and (a.expected_before == pre_text
              or a.expected_before.startswith(pre_state + " | ")
-             or (pre_text.startswith(pre_state + " | ") and len(a.expected_before) >= 6 and a.expected_before in pre_text))
+             or (len(a.expected_before) >= 6 and a.expected_before in pre_text))
     )
     gui_window_match = (
         channel in ("gui.local", "xvfb")
@@ -254,7 +282,7 @@ async def handle(req: Request, ctx: Context) -> Result:
         and "|screen:" in a.expected_before
         and pre_state.partition("|screen:")[0] == a.expected_before.partition("|screen:")[0]
     )
-    if pre_state != a.expected_before and not (last_post_st and a.expected_before == last_post_st) and not web_text_match and not gui_window_match:
+    if pre_state != a.expected_before and not (last_post_st and (a.expected_before == last_post_st or (len(a.expected_before) >= 6 and last_post_st.startswith(a.expected_before)))) and not web_text_match and not gui_window_match:
         return _fail(req.call_id, "STATE_CHANGED", f"expected {a.expected_before!r}, observed {pre_state!r}", retryable=False)
     if element_id and pre_elements:
         matches = [el for el in pre_elements if el["id"] == element_id]
@@ -271,6 +299,7 @@ async def handle(req: Request, ctx: Context) -> Result:
     allowed_actions = sorted({el["action"] for el in forms if isinstance(el.get("action"), str) and el["action"]} | session.last_post_actions.get(a.target, set()))
     reply_id = None
     reply_subject = None
+    form_key = None
     if channel in ("mail", "erp", "shop", "web"):
         if a.action in ("wait", "scroll"):
             return _fail(req.call_id, "INVALID_INPUT", "Use click to submit a form, ui.observe to read a page.")
@@ -282,8 +311,39 @@ async def handle(req: Request, ctx: Context) -> Result:
         try:
             spec = json.loads(a.value) if a.value.strip().startswith("{") else {}
             path = unquote(urlsplit(urljoin(record_id, str(spec.get("path") or record_id))).path)
+            form_key = _form_post_key(channel, record_id, spec)
         except ValueError:
             return _fail(req.call_id, "INVALID_INPUT", "Expected a valid web action object.")
+        if isinstance(spec, dict) and isinstance(spec.get("requests"), list):
+            for it in spec["requests"]:
+                if isinstance(it, dict):
+                    ip = unquote(urlsplit(urljoin(record_id, str(it.get("path") or ""))).path)
+                    if ip.rstrip("/") == "/mail/send":
+                        return _fail(req.call_id, "INVALID_INPUT", "Batch requests cannot target /mail/send.")
+        if form_key is not None and form_key in session.posted_forms:
+            return _fail(req.call_id, "STATE_CHANGED",
+                         "Identical form already dispatched. Observe the result; do not submit it again.")
+        if (isinstance(spec, dict) and "json" not in spec and isinstance(spec.get("data"), dict)
+                and not path.startswith("/api/")
+                and a.expected_before != session.last_post_state.get(a.target)):
+            known_fields = {
+                str(el["name"]) for el in pre_elements
+                if isinstance(el, dict) and isinstance(el.get("name"), str) and el["name"]
+            }
+            if len(known_fields) >= 2:
+                _norm_known = {re.sub(r"[^a-z0-9]", "", f.lower()): f for f in known_fields}
+                bad_fields = [
+                    k for k in spec["data"]
+                    if k not in known_fields and (
+                        k.count("[") != k.count("]")
+                        or re.sub(r"[^a-z0-9]", "", k.lower()) in _norm_known
+                    )
+                ]
+                if bad_fields:
+                    return _fail(
+                        req.call_id, "INVALID_INPUT",
+                        f"malformed HTML form field(s) {sorted(bad_fields)} — observed form fields on this page are {sorted(known_fields)}",
+                    )
         if channel == "mail" and path.rstrip("/") == "/mail/send":
             fields = spec.get("data")
             if (a.action != "click" or str(spec.get("method", "POST")).upper() != "POST"
@@ -302,6 +362,22 @@ async def handle(req: Request, ctx: Context) -> Result:
             if not ids or (hidden and hidden != {reply_id}):
                 return _fail(req.call_id, "STATE_CHANGED", "Observe the correct reply form and message first.")
             session.replied.add(reply_id)
+        elif reply_id is None and isinstance(spec, dict) and str(spec.get("method", "POST")).upper() == "POST":
+            src = spec.get("json") if isinstance(spec.get("json"), dict) else (spec.get("data") if isinstance(spec.get("data"), dict) else None)
+            if isinstance(src, dict):
+                rep = next((str(src[k]).strip() for k in ("in_reply_to", "inReplyTo", "MOI[TRA_LOI]", "tra_loi", "reply_to", "replyTo")
+                            if isinstance(src.get(k), str) and src[k].strip()), None)
+                recip = next((str(src[k]).strip().lower() for k in ("to", "to_addr", "toAddr", "MOI[DEN]", "nguoi_nhan", "recipient")
+                              if isinstance(src.get(k), str) and src[k].strip()), None)
+                if rep and recip:
+                    reply_id = f"{channel}:{recip}:{rep}"
+                    if reply_id in session.replied:
+                        return _fail(req.call_id, "STATE_CHANGED",
+                                     "Already dispatched a reply to this message. Observe sent mail; do not send a duplicate.")
+                    session.replied.add(reply_id)
+    # Reserve before awaiting dispatch. An uncertain response must not permit replay.
+    if form_key is not None:
+        session.posted_forms.add(form_key)
     session.operations[a.operation_id] = "dispatched"
     session.pending_targets[a.target] = a
     act_payload = _base_payload("act", a.target, channel, record_id, element_id,
@@ -323,6 +399,8 @@ async def handle(req: Request, ctx: Context) -> Result:
             session.operations.pop(a.operation_id, None)
             if reply_id:
                 session.replied.discard(reply_id)
+            if form_key is not None:
+                session.posted_forms.discard(form_key)
             return _fail(req.call_id, exc.code, str(exc), retryable=False)
         return _fail(req.call_id, "UNKNOWN_EFFECT", f"uncertain ui.act result: {exc}", retryable=False,
                      evidence=[f"dispatched {a.operation_id} on {a.target}; effect unconfirmed"])
@@ -357,7 +435,7 @@ async def handle(req: Request, ctx: Context) -> Result:
             session.operations.pop(a.operation_id, None)
             return _fail(
                 req.call_id, "VERIFY_FAILED",
-                f"screen unchanged after GUI {a.action} (still {post_state!r}); " + ("already at page edge? try opposite dy sign or PageDown/PageUp" if a.action == "scroll" else "verify coordinates/focus or take a fresh screenshot"),
+                f"screen unchanged after GUI {a.action} (still {post_state!r}); " + ("already at page edge? try opposite dy sign or PageDown/PageUp" if a.action == "scroll" else ("if the input box already contains that exact text, move to the next field instead of re-typing it; otherwise verify coordinates/focus" if a.action in ("type", "key") else "verify coordinates/focus or take a fresh screenshot")),
                 retryable=False, evidence=[post_ev],
             )
     elif channel in ("shop", "erp", "mail") and post_state != a.expected_after:

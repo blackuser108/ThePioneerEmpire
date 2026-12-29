@@ -93,6 +93,7 @@ class _MockServer:
         self.web_posts = []
         self.fail_gui_500 = False
         self.fail_erp_502 = False
+        self.fail_api_path = None
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -115,6 +116,8 @@ class _MockServer:
 
                 if self.headers.get("Cookie") != outer.session_cookie:
                     return self._send(401, "unauthorized", "text/plain")
+                if self.path == "/":
+                    return self._send(200, "<html><title>Shop SPA</title><script src=\"/assets/app.js\"></script></html>", "text/html")
                 if self.path.startswith("/order/101"):
                     html = f'<html><title>Shop</title><div data-state="{outer.shop_state}"><button id="cancel">Cancel</button></div></html>'
                     return self._send(200, html, "text/html")
@@ -158,6 +161,10 @@ class _MockServer:
                         return self._send(502, '{"error":"bad gateway"}')
                     outer.erp_state = "approved"
                     return self._send(200, '{"ok":true}')
+                if self.path.startswith("/api/v1/items/"):
+                    if outer.fail_api_path and self.path == outer.fail_api_path:
+                        return self._send(400, '{"error":"invalid item"}')
+                    return self._send(200, json.dumps({"ok": True, "path": self.path}))
                 return self._send(404, '{"error":"not found"}')
 
         self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -397,6 +404,230 @@ class DriverTransportTests(unittest.IsolatedAsyncioTestCase):
                 ctx.cleanup()
                 srv.close()
 
+
+    async def test_web_batch_api_requests_atomic_validation_and_partial_failure(self):
+        srv = _MockServer()
+        with tempfile.TemporaryDirectory() as td:
+            sess = Path(td) / ".session"
+            sess.write_text(srv.session_cookie, encoding="utf-8")
+            base_map = json.dumps({"shop": f"http://127.0.0.1:{srv.port}"})
+            ctx = SubprocessDriverContext(
+                env_overrides={"TEAM_SESSION_FILE": str(sess), "TEAM_WEB_BASE_URLS": base_map, "PATH": ""},
+                allowed_channels={"shop"},
+                allowed_hosts={"127.0.0.1"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="shop:/")
+                self.assertTrue(obs.success)
+                st = obs.data["state"]
+
+                # Upfront validation: one non-/api/ path in batch rejects BEFORE dispatching ANY item.
+                bad = await core.call(
+                    tool="ui.act", target="shop:/", action="type",
+                    value=json.dumps({"requests": [
+                        {"path": "/api/v1/items/1", "method": "POST", "json": {"price": 100}},
+                        {"path": "/order/101", "method": "POST", "json": {"x": 1}},
+                    ]}),
+                    expected_before=st, expected_after="screen_changed", operation_id="batch-bad-1",
+                )
+                self.assertFalse(bad.success)
+                self.assertEqual(bad.error.code, "INVALID_INPUT")
+                self.assertEqual(len(srv.web_posts), 0)
+
+                # Valid 3-item API batch completes in ONE ui.act call.
+                ok = await core.call(
+                    tool="ui.act", target="shop:/", action="type",
+                    value=json.dumps({"requests": [
+                        {"path": "/api/v1/items/1", "method": "POST", "json": {"price": 100}},
+                        {"path": "/api/v1/items/2", "method": "POST", "json": {"price": 200}},
+                        {"path": "/api/v1/items/3", "method": "POST", "json": {"price": 300}},
+                    ]}),
+                    expected_before=st, expected_after="screen_changed", operation_id="batch-ok-1",
+                )
+                self.assertTrue(ok.success, ok.error)
+                self.assertEqual([p for p, _ in srv.web_posts], ["/api/v1/items/1", "/api/v1/items/2", "/api/v1/items/3"])
+                resp = json.loads(ok.data["api_response"])
+                self.assertEqual(resp["completed"], 3)
+
+                # Partial failure on item index 1 returns UNKNOWN_EFFECT (dispatched=True) and stops immediately.
+                srv.web_posts.clear()
+                srv.fail_api_path = "/api/v1/items/2"
+                partial = await core.call(
+                    tool="ui.act", target="shop:/", action="type",
+                    value=json.dumps({"requests": [
+                        {"path": "/api/v1/items/1", "method": "POST", "json": {"price": 111}},
+                        {"path": "/api/v1/items/2", "method": "POST", "json": {"price": 222}},
+                        {"path": "/api/v1/items/3", "method": "POST", "json": {"price": 333}},
+                    ]}),
+                    expected_before=st, expected_after="screen_changed", operation_id="batch-part-1",
+                )
+                self.assertFalse(partial.success)
+                self.assertEqual(partial.error.code, "UNKNOWN_EFFECT")
+                self.assertEqual([p for p, _ in srv.web_posts], ["/api/v1/items/1", "/api/v1/items/2"])
+            finally:
+                ctx.cleanup()
+                srv.close()
+
+    async def test_gui_local_key_sequence_macro_with_optional_click(self):
+        srv = _MockServer()
+        with tempfile.TemporaryDirectory() as td_dir:
+            tok = Path(td_dir) / ".gui_token"
+            tok.write_text(srv.gui_token, encoding="utf-8")
+            ctx = SubprocessDriverContext(
+                env_overrides={
+                    "TEAM_GUI_BASE_URL": f"http://127.0.0.1:{srv.port}",
+                    "TEAM_GUI_TOKEN_FILE": str(tok),
+                    "TEAM_UI_TMP_DIR": "/tmp",
+                },
+                allowed_channels={"gui.local"},
+                allowed_hosts={"127.0.0.1"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="gui.local:desktop")
+                self.assertTrue(obs.success)
+                act = await core.call(
+                    tool="ui.act", target="gui.local:desktop", action="key",
+                    value=json.dumps({"click": [55, 640], "sequence": ["down", "return"]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="gui-seq-1",
+                )
+                self.assertTrue(act.success, act.error)
+                self.assertEqual(srv.gui_actions, [
+                    {"type": "click", "x": 55, "y": 640},
+                    {"type": "key", "keys": ["down"]},
+                    {"type": "key", "keys": ["return"]},
+                ])
+            finally:
+                ctx.cleanup()
+                srv.close()
+
+    async def test_xvfb_key_sequence_macro_and_invalid_json_key_fails_cleanly(self):
+        with tempfile.TemporaryDirectory() as td_dir:
+            td_path = Path(td_dir)
+            bin_dir = td_path / "bin"
+            bin_dir.mkdir()
+            state_file = td_path / "xvfb_state.json"
+            state_file.write_text(json.dumps({"win_id": "2097715", "win_name": "TkApp", "screen_tag": 1, "actions": []}), encoding="utf-8")
+            _install_xvfb_shims(bin_dir, state_file)
+            ctx = SubprocessDriverContext(
+                env_overrides={"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "TEAM_UI_TMP_DIR": "/tmp"},
+                allowed_channels={"xvfb"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="xvfb:99:current")
+                self.assertTrue(obs.success, obs.error)
+
+                # Invalid JSON shape fails closed with INVALID_INPUT (not UNKNOWN_EFFECT!)
+                bad = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value=json.dumps({"bogus": 1}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-bad-1",
+                )
+                self.assertFalse(bad.success)
+                self.assertEqual(bad.error.code, "INVALID_INPUT")
+                self.assertFalse(core.blocked)
+
+                # Valid click + key sequence executes cleanly in 1 call
+                ok = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value=json.dumps({"click": [355, 370], "sequence": ["down", "down", "return"]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-seq-1",
+                )
+                self.assertTrue(ok.success, ok.error)
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertEqual(st["actions"], [
+                    ["mousemove", "--sync", "355", "370", "click", "1"],
+                    ["key", "--", "Down"],
+                    ["key", "--", "Down"],
+                    ["key", "--", "Return"],
+                ])
+            finally:
+                ctx.cleanup()
+
+    async def test_xvfb_fields_clear_uses_tkinter_safe_selection_and_seq_types_literal_text(self):
+        with tempfile.TemporaryDirectory() as td_dir:
+            td_path = Path(td_dir)
+            bin_dir = td_path / "bin"
+            bin_dir.mkdir()
+            state_file = td_path / "xvfb_state.json"
+            state_file.write_text(json.dumps({"win_id": "2097715", "win_name": "TkApp", "screen_tag": 1, "actions": []}), encoding="utf-8")
+            _install_xvfb_shims(bin_dir, state_file)
+            ctx = SubprocessDriverContext(
+                env_overrides={"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "TEAM_UI_TMP_DIR": "/tmp"},
+                allowed_channels={"xvfb"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="xvfb:99:current")
+                self.assertTrue(obs.success, obs.error)
+
+                act1 = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="type",
+                    value=json.dumps({"fields": [{"x": 1130, "y": 659, "text": "26.449.200"}]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-fld-1",
+                )
+                self.assertTrue(act1.success, act1.error)
+                st1 = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertIn(["key", "--", "shift+End"], st1["actions"])
+                self.assertNotIn(["key", "--", "ctrl+a"], st1["actions"])
+
+                obs2 = await core.call(tool="ui.observe", target="xvfb:99:current")
+                act2 = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value=json.dumps({"click": [1130, 659], "sequence": ["Home", "shift+End", "BackSpace", "26.449.200"]}),
+                    expected_before=obs2.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-seq-txt-1",
+                )
+                self.assertTrue(act2.success, act2.error)
+                st2 = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertIn(["type", "--delay", "20", "--", "26.449.200"], st2["actions"])
+            finally:
+                ctx.cleanup()
+
+    async def test_xvfb_type_rejects_unknown_json_and_seq_handles_ctrl_a_delete_and_type_prefix(self):
+        with tempfile.TemporaryDirectory() as td_dir:
+            td_path = Path(td_dir)
+            bin_dir = td_path / "bin"
+            bin_dir.mkdir()
+            state_file = td_path / "xvfb_state.json"
+            state_file.write_text(json.dumps({"win_id": "2097715", "win_name": "TkApp", "screen_tag": 1, "actions": []}), encoding="utf-8")
+            _install_xvfb_shims(bin_dir, state_file)
+            ctx = SubprocessDriverContext(
+                env_overrides={"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "TEAM_UI_TMP_DIR": "/tmp"},
+                allowed_channels={"xvfb"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="xvfb:99:current")
+                self.assertTrue(obs.success, obs.error)
+
+                bad = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="type",
+                    value=json.dumps({"click": [1090, 575], "sequence": ["ctrl+a", "Delete"]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-bad-type-json",
+                )
+                self.assertFalse(bad.success)
+                self.assertEqual(bad.error.code, "INVALID_INPUT")
+
+                ok = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value=json.dumps({"click": [1130, 620], "sequence": ["ctrl+a", "Delete", "type:43.41"]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-seq-type-prefix",
+                )
+                self.assertTrue(ok.success, ok.error)
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertIn(["key", "--", "shift+End"], st["actions"])
+                self.assertIn(["type", "--delay", "20", "--", "43.41"], st["actions"])
+            finally:
+                ctx.cleanup()
 
 if __name__ == "__main__":
     unittest.main()
