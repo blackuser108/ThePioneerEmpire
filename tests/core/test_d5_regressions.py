@@ -1934,5 +1934,61 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(out["success"], out)
             self.assertEqual(out["data"]["result"]["value"], "sum= 42")
 
+    async def test_ui_rejects_literal_enum_pipe_placeholder_in_gui_and_web_act(self):
+        from team_agent.contracts import Request
+        from team_agent.ui import handle as ui_handle
+
+        calls = []
+        class FakeCtx:
+            instruction = "Gửi thư tại http://gui.local:8000"
+            async def exec(self, cmd, timeout_ms):
+                import shlex
+                p_arg = json.loads(shlex.split(cmd)[-1])
+                if p_arg.get("op") == "observe":
+                    return 0, json.dumps({"state": "gui.local|screen:abc123", "elements": [], "text": "ok"}), ""
+                calls.append(p_arg)
+                return 0, json.dumps({"ok": True, "evidence": "typed"}), ""
+
+        ctx = FakeCtx()
+        await ui_handle(Request(version="2.1", call_id="c0", timeout_ms=5000,
+                                args={"tool": "ui.observe", "target": "gui.local:desktop"}), ctx)
+        r1 = await ui_handle(Request(version="2.1", call_id="c1", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "gui.local:desktop", "action": "type",
+            "value": json.dumps({"fields": [{"x": 400, "y": 500, "text": "Kết quả cập nhật: CHAP_NHAN | TU_CHOI"}]}),
+            "expected_before": "gui.local|screen:abc123", "expected_after": "screen_changed", "operation_id": "op-enum",
+        }), ctx)
+        self.assertFalse(r1.success)
+        self.assertEqual(r1.error.code, "INVALID_INPUT")
+        self.assertIn("placeholder", r1.error.message.lower())
+        self.assertEqual(calls, [])
+
+    def test_compact_preserves_1600_char_gui_policy_notes_and_2500_char_data_run(self):
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("Mở http://gui.local:8000 và ghi /app/output/answer.json")
+        st = RunState(prof)
+        policy_note = "QUY CHE: " + ("dieu khoan chi tiet " * 70) + "PER_WAREHOUSE_RULE_END"
+        self.assertGreater(len(policy_note), 1300)
+        self.assertLess(len(policy_note), 1750)
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "assistant", "content": policy_note, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "ui_act", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "c1", "content": json.dumps({"success": True, "data": {"state": "gui.local|screen:1"}})},
+        ] + [{"role": "assistant", "content": "step " + ("x" * 3000)} for _ in range(24)]
+        compacted = st.compact(msgs)
+        self.assertIn("PER_WAREHOUSE_RULE_END", compacted[2]["content"])
+
+    def test_prompts_guard_draft_status_and_email_spellcheck(self):
+        from team_agent.core.hybrid import TaskProfile
+        from team_agent.core.prompts import build_system_prompt
+
+        prof = TaskProfile.parse("Mở http://gui.local:8000 và ghi /app/output/answer.json")
+        sp = build_system_prompt(prof)
+        self.assertIn("spell-check", sp.lower())
+        self.assertIn("mới", sp.lower())
+
 if __name__ == "__main__":
     unittest.main()
