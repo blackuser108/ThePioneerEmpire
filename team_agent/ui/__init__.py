@@ -256,6 +256,12 @@ async def handle(req: Request, ctx: Context) -> Result:
         return _fail(req.call_id, "INVALID_INPUT", f"duplicate operation_id {a.operation_id!r}", retryable=False)
     if a.target in session.pending_targets:
         return _fail(req.call_id, "UNKNOWN_EFFECT", "pending operation on target requires fresh observe", retryable=False)
+    if isinstance(a.value, str) and ("\ufffd" in a.value or "\\ufffd" in a.value.lower()):
+        return _fail(
+            req.call_id, "INVALID_INPUT",
+            "Corrupted UTF-8 replacement character in text — rewrite with clean UTF-8 characters.",
+            retryable=False,
+        )
     if isinstance(a.value, str) and re.search(r"\b[A-Z][A-Z0-9_]{2,}\s*\|\s*[A-Z][A-Z0-9_]{2,}\b", a.value):
         return _fail(
             req.call_id, "INVALID_INPUT",

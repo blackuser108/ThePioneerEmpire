@@ -2017,5 +2017,34 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         trimmed = st.compact(msgs, force=True)
         self.assertIn("RECON_TABLE_MARKER", trimmed[2]["content"])
 
+    async def test_ui_rejects_corrupted_utf8_replacement_char_before_dispatch(self):
+        from team_agent.contracts import Request
+        from team_agent.ui import handle as ui_handle
+
+        calls = []
+        class FakeCtx:
+            instruction = "Gửi thư tại http://shop.local:8080/"
+            async def exec(self, cmd, timeout_ms):
+                import shlex
+                p_arg = json.loads(shlex.split(cmd)[-1])
+                if p_arg.get("op") == "observe":
+                    return 0, json.dumps({"state": "Shop SPA", "elements": [], "text": "ok"}), ""
+                calls.append(p_arg)
+                return 0, json.dumps({"ok": True, "evidence": "POST 201"}), ""
+
+        ctx = FakeCtx()
+        await ui_handle(Request(version="2.1", call_id="c0", timeout_ms=5000,
+                                args={"tool": "ui.observe", "target": "shop:/"}), ctx)
+        r1 = await ui_handle(Request(version="2.1", call_id="c1", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "shop:/", "action": "click",
+            "value": json.dumps({"path": "/api/v1/outbox", "method": "POST", "json": {
+                "to": "a@b.vn", "subject": "Re: Ch\ufffdt don", "body": "ok",
+            }}),
+            "expected_before": "Shop SPA", "expected_after": "screen_changed", "operation_id": "op-utf8",
+        }), ctx)
+        self.assertFalse(r1.success)
+        self.assertEqual(r1.error.code, "INVALID_INPUT")
+        self.assertEqual(calls, [])
+
 if __name__ == "__main__":
     unittest.main()
