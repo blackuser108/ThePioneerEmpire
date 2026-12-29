@@ -574,7 +574,7 @@ class TeamAgent(BaseAgent):
                                 _prev_ok = clicked_on_screen.get(args["expected_before"], [])
                                 _miss_hit = any(abs(_cx - _px) <= 6 and abs(_cy - _py) <= 6 for _px, _py in _prev_miss)
                                 _ok_hits = sum(1 for _px, _py in _prev_ok if abs(_cx - _px) <= 6 and abs(_cy - _py) <= 6)
-                                if _miss_hit or _ok_hits >= 2:
+                                if _miss_hit or _ok_hits >= 6:
                                     raise ValueError(
                                         f"You ALREADY clicked ({_cx},{_cy}) on this exact screen! STOP repeating the same coordinates. "
                                         'For HTML text links (<a href>), you can use action="key" {"sequence":["ctrl+f","ctrl+a","backspace","type:<exact link text>","escape","return"]}; '
@@ -584,9 +584,9 @@ class TeamAgent(BaseAgent):
                                         and abs(_cx - recent_gui_clicks[-1][0]) <= 12 and abs(_cy - recent_gui_clicks[-1][1]) <= 12
                                         and abs(_cx - recent_gui_clicks[-2][0]) <= 12 and abs(_cy - recent_gui_clicks[-2][1]) <= 12):
                                     raise ValueError(
-                                        f"REPEATED CLICK LOOP on ({_cx},{_cy})! Your last 2 clicks were ALSO at ({_cx},{_cy}) without progress "
-                                        "(e.g. clicking an attachment link instead of a Reply/Action form). "
-                                        "STOP clicking these coordinates — return to the main Inbox/list page and scroll down to find the compose/action form."
+                                        f"REPEATED CLICK LOOP: You ALREADY clicked ({_cx},{_cy}) in your last 2 clicks without progress "
+                                        "(e.g. opening an attachment instead of a Reply/Action form). "
+                                        "STOP repeating these coordinates — use Ctrl+F for HTML text links, or return to the main Inbox/list page and scroll down to find the compose/action form."
                                     )
                                 if (len(recent_gui_clicks) >= 4
                                         and abs(_cx - recent_gui_clicks[-2][0]) <= 10 and abs(_cy - recent_gui_clicks[-2][1]) <= 10
