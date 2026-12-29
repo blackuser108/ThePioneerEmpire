@@ -458,5 +458,19 @@ class D6MacroGuardAndClosingNudgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(abs(x - 843) <= 2 and abs(y - 543) <= 2 for x, y in geo.get("buttons", [])), geo)
         self.assertFalse(any(y >= 685 for _, y, _, _ in geo.get("boxes", [])), geo)
 
+    def test_screen_geometry_detects_autofocused_2px_blue_ring_input_in_modal(self):
+        from team_agent.core.screen import GEOMETRY_SCRIPT
+
+        ns = {}
+        exec(GEOMETRY_SCRIPT, ns)
+        w, h = 1280, 720
+        rgb = bytearray(b"\xff" * (3 * w * h))
+        # Simulate an autofocused modal input at x=440..840 (span=400), y=287..319 (2px blue ring)
+        for yy in (287, 288, 318, 319):
+            i = 3 * (w * yy + 440)
+            rgb[i:i + 400 * 3] = bytes((37, 99, 235)) * 400
+        geo = ns["screen_geometry"](bytes(rgb), w, h)
+        self.assertTrue(any(abs(x - 640) <= 2 and abs(y - 303) <= 2 for x, y, _, _ in geo.get("boxes", [])), geo)
+
 if __name__ == "__main__":
     unittest.main()

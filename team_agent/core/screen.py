@@ -27,7 +27,7 @@ def screen_geometry(rgb, width, height):
                     for i in ((y-1)*stride, (y+1)*stride)
                 ):
                     links.append((x + span//2, y-6))
-            if 30 <= span < width * 0.95 and max(color) <= 226 and min(color) <= 215:
+            if 30 <= span < width * 0.95 and min(color) <= 215 and (max(color) <= 226 or (min(color) <= 180 and max(color) - min(color) >= 35)):
                 key = (x, span, color)
                 if key in edges or len(edges) < 2048:
                     ys = edges.setdefault(key, [])
@@ -46,9 +46,15 @@ def screen_geometry(rgb, width, height):
         top, bottom = ys[0], ys[-1]
         size = bottom - top
         # Ignore repeated cell boundaries, taskbar widgets (y>=height-35), and incomplete boxes.
-        if (len(ys) == 2 and 16 <= size <= 130 and bottom < y_max_ui
-                and max(color)-min(color) <= 24 and min(color) >= 45):
-            boxes.append((x+span//2, top+size//2, span, size))
+        if (2 <= len(ys) <= 4 and 16 <= size <= 130 and bottom < y_max_ui
+                and all(min(y - top, bottom - y) <= 2 for y in ys)):
+            cx_b, cy_b = x + span // 2, top + size // 2
+            c_off = cy_b * stride + cx_b * 3
+            center_white = min(rgb[c_off], rgb[c_off + 1], rgb[c_off + 2]) >= 220
+            if (len(ys) == 2 and max(color) - min(color) <= 24 and min(color) >= 45) or (
+                    center_white and 60 <= span <= 600 and 20 <= size <= 90 and top >= 80):
+                if not any(abs(cx_b - bx) <= 6 and abs(cy_b - by) <= 6 for bx, by, _, _ in boxes):
+                    boxes.append((cx_b, cy_b, span, size))
         if (span >= width * 0.36 and size >= height * 0.15 and 2 <= len(ys) <= 6
                 and all(min(y-top, bottom-y) <= 2 for y in ys)
                 and (panel is None or span*(size+1) > panel[2]*panel[3])):
