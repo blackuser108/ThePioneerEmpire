@@ -555,10 +555,10 @@ class TeamAgent(BaseAgent):
                                             f"({_cx},{_cy}) is the top-right window close (X) button — clicking it closes Chromium and destroys the session! "
                                             "Use action='key' value='ctrl+1' to return to Tab 1, or in-app links / alt+left instead."
                                         )
-                                    if _cy <= 38:
+                                    if _cy <= 38 and _cx >= 175:
                                         raise ValueError(
-                                            f"({_cx},{_cy}) is on the Chromium tab bar (y<=38) where tab close (X) buttons can destroy the browser session! "
-                                            "NEVER click browser tabs — use action='key' value='ctrl+1' (or 'ctrl+2'/'ctrl+tab') to switch tabs, 'alt+left' to go back, or click web content below y=85."
+                                            f"({_cx},{_cy}) is on the Chromium tab bar close-button zone (x>=175, y<=38) which can close tabs or Chromium! "
+                                            "Use action='key' value='ctrl+1' (or click the Tab 1 title safely at x=40..150, y=20 if a PDF tab eats keyboard focus), 'alt+left' to go back, or click web content below y=85."
                                         )
                                     if _cy >= 685:
                                         if args["expected_before"] not in taskbar_warned or taskbar_clicks >= 2:
