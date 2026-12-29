@@ -590,5 +590,24 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen_timeouts[0][0], "v-pro")
         self.assertLessEqual(seen_timeouts[0][1], 25.0)
 
+    async def test_single_complete_burst_increments_consec_429_at_most_once_per_model(self):
+        calls = {"n": 0}
+        async def create(**kwargs):
+            calls["n"] += 1
+            if calls["n"] <= 6:
+                raise RateLimitError("429", retry_after=1)
+            return _ok_resp("ok-after-burst", model=kwargs["model"], tokens=20)
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            t0 = time.monotonic()
+            resp = await adapter.complete([{"role": "user", "content": "burst"}], max_tokens=128)
+            self.assertEqual(resp.id, "ok-after-burst")
+            # Even though v-pro was retried multiple times inside this single burst, streak <= 1
+            self.assertLessEqual(adapter._consec_429.get("v-pro", 0), 1)
+            if "v-pro" in adapter._model_cooldown:
+                self.assertLess(adapter._model_cooldown["v-pro"] - t0, 20.0)
+
 if __name__ == "__main__":
     unittest.main()

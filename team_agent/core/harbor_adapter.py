@@ -267,6 +267,7 @@ class HarborAdapter:
             # Preserve server delays across rotations of this request. Concurrent
             # calls use the shared cooldown to select a healthy model independently.
             retry_after = {}
+            bumped_429 = set()
             for attempt, delay in enumerate((1.0, 2.0, 3.5, 5.5, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, None)):
                 left = self.remaining_ms()
                 if left <= 0:
@@ -330,9 +331,12 @@ class HarborAdapter:
                         cur_model = kwargs.get("model", active_model)
                         now_r = time.monotonic()
                         if _is_429:
-                            # Escalate cooldown up to 120s on persistent streaks.
-                            streak = self._consec_429.get(cur_model, 0) + 1
-                            self._consec_429[cur_model] = streak
+                            # Increment streak at most once per model per complete() call so one
+                            # transient pool-wide burst does not lock v-pro out for 96s.
+                            if cur_model not in bumped_429:
+                                bumped_429.add(cur_model)
+                                self._consec_429[cur_model] = self._consec_429.get(cur_model, 0) + 1
+                            streak = self._consec_429.get(cur_model, 1)
                             base_cd = min(120.0, 12.0 * (2 ** min(streak - 1, 3)))
                             self._model_cooldown[cur_model] = now_r + max(wait, base_cd)
                         # Jitter must not shorten Retry-After when the request stays throttled.
