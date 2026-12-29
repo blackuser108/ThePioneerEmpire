@@ -628,8 +628,8 @@ class TeamAgent(BaseAgent):
                                 _prev_miss = missed_on_screen.get(args["expected_before"], [])
                                 _prev_ok = clicked_on_screen.get(args["expected_before"], [])
                                 _miss_hit = any(abs(_cx - _px) <= 6 and abs(_cy - _py) <= 6 for _px, _py in _prev_miss)
-                                _ok_hits = sum(1 for _px, _py in _prev_ok if abs(_cx - _px) <= 6 and abs(_cy - _py) <= 6)
-                                if _miss_hit or _ok_hits >= 6:
+                                _ok_hits = sum(1 for _px, _py in _prev_ok if abs(_cx - _px) <= 10 and abs(_cy - _py) <= 10)
+                                if _miss_hit or _ok_hits >= 2:
                                     raise ValueError(
                                         f"You ALREADY clicked ({_cx},{_cy}) on this exact screen! STOP repeating the same coordinates. "
                                         'For HTML text links (<a href>), you can use action="key" {"sequence":["ctrl+f","ctrl+a","backspace","type:<exact link text>","escape","return"]}; '
