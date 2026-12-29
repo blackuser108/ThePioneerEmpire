@@ -384,11 +384,13 @@ class RunState:
 
         pinned_parts = []
         seen_keys = set()
+        last_data_runs = []
         for m in trimmed[2:]:
             if m.get("role") != "tool" or not isinstance(m.get("content"), str):
                 continue
             try:
-                pdata = (_json.loads(m["content"]) or {}).get("data")
+                parsed_m = _json.loads(m["content"]) or {}
+                pdata = parsed_m.get("data")
             except Exception:
                 continue
             if not isinstance(pdata, dict):
@@ -405,6 +407,16 @@ class RunState:
                 if sig not in seen_keys and len([k for k in seen_keys if not k.startswith("script:")]) < 6:
                     seen_keys.add(sig)
                     pinned_parts.append(f"[doc] {raw_v[:6000]}")
+            elif parsed_m.get("success") is True and ("result" in pdata or "result_summary" in pdata):
+                raw_r = (
+                    pdata["result_summary"]
+                    if isinstance(pdata.get("result_summary"), str)
+                    else _json.dumps(pdata.get("result"), ensure_ascii=False, separators=(",", ":"))
+                )
+                if len(raw_r) >= 40:
+                    last_data_runs.append(raw_r[:2500])
+        for dr in last_data_runs[-2:]:
+            pinned_parts.append(f"[data_run] {dr}")
         note = f"Written {sorted(self.written)}. Verified {sorted(self.verified)}. Outstanding {sorted((self.written | self.profile.outputs) - self.verified)}. Re-observe missing evidence."
         if pinned_parts:
             pinned_blob = "\n".join(pinned_parts)[:(8500 if force else 20000)]

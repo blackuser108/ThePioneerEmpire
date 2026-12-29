@@ -999,7 +999,7 @@ def _transform(inputs, params):
                 if not (isinstance(node.func, ast.Attribute) or
                         isinstance(node.func, ast.Name) and (node.func.id in _BUILTINS or node.func.id in defined_funcs or node.func.id in imported_names)):
                     fname = node.func.id if isinstance(node.func, ast.Name) else type(node.func).__name__
-                    raise DataError("INVALID_INPUT", f"unsupported transform function: {fname} (use inputs[0] or read_file('/app/...'))")
+                    raise DataError("INVALID_INPUT", f"unsupported transform function: {fname} (use inputs[0], read_file('/app/...'), read_file('/tmp/web_att_...'), or web_get(url) for XML/HTML)")
         _RUNTIME_SAFE_MODS = _SAFE_MODS | frozenset({"_strptime", "time", "locale", "calendar", "_locale", "zlib", "_compression", "encodings", "encodings.utf_8", "encodings.latin_1", "encodings.ascii", "xml", "xml.etree", "_hashlib", "_elementtree", "pyexpat"})
         def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
             if level != 0 or name not in _RUNTIME_SAFE_MODS:
@@ -1036,6 +1036,8 @@ def _transform(inputs, params):
         msg = f"transform {type(exc).__name__}: {str(exc)[:160]}"
         if ("'dict' object has no attribute 'split'" in msg or "'dict' object has no attribute 'strip'" in msg or "slice(" in msg):
             msg += " (Hint: read_file/inputs on .csv returns {'header':[...],'rows':[...]} dict, on .xlsx returns {sheet:[[...]]} dict — use d['rows'] or d['Sheet1']!)"
+        elif "'list' object has no attribute 'get'" in msg and "html_tables" in code:
+            msg += " (Hint: html_tables(html) returns list of tables [[row1_cells], [row2_cells], ...], NOT dicts — index rows by integer r[0], r[1]!)"
         raise DataError("INVALID_INPUT", msg) from exc
 
 

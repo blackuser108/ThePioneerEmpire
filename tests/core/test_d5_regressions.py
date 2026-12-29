@@ -1990,5 +1990,32 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("spell-check", sp.lower())
         self.assertIn("mới", sp.lower())
 
+    def test_hard_trim_pins_last_data_run_computation_so_mutations_do_not_erase_table(self):
+        from team_agent.core.hybrid import RunState, TaskProfile
+
+        prof = TaskProfile.parse("Duyệt tại http://shop.local:8080/ và ghi /app/output/answer.json")
+        st = RunState(prof)
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+            {"role": "assistant", "content": "computed", "tool_calls": [
+                {"id": "dr1", "type": "function", "function": {"name": "data_run", "arguments": "{}"}},
+            ]},
+            {"role": "tool", "tool_call_id": "dr1", "content": json.dumps({
+                "success": True,
+                "data": {"result": {"value": {"RECON_TABLE_MARKER": 69850000, "rows": [1, 2, 3, 4]}}},
+            })},
+        ]
+        for i in range(60):
+            tid = f"u{i}"
+            msgs.append({"role": "assistant", "content": "x" * 1000, "tool_calls": [
+                {"id": tid, "type": "function", "function": {"name": "ui_act", "arguments": "{}"}},
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": tid, "content": json.dumps({
+                "success": True, "data": {"verified": True, "state": f"page-{i}", "text": "P" * 2000},
+            })})
+        trimmed = st.compact(msgs, force=True)
+        self.assertIn("RECON_TABLE_MARKER", trimmed[2]["content"])
+
 if __name__ == "__main__":
     unittest.main()
