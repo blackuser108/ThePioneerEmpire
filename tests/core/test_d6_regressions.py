@@ -324,6 +324,81 @@ class D6MacroGuardAndClosingNudgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("(1170, 203)", hint)
         self.assertNotIn("textarea centers", hint)
 
+    def test_ui_act_normalizes_placeholder_expected_after_and_key_shortcuts_in_type(self):
+        from team_agent.agent import _tool_arguments
+
+        a1 = _tool_arguments("ui.act", json.dumps({
+            "target": "erp:/admin/chung-tu", "action": "click",
+            "value": json.dumps({"form_requests": [{"path": "/a", "method": "POST", "data": {}}]}),
+            "expected_before": "Đề nghị thanh toán", "expected_after": "requests_submitted", "operation_id": "op1",
+        }))
+        self.assertEqual(a1["expected_after"], "screen_changed")
+        a2 = _tool_arguments("ui.act", json.dumps({
+            "target": "gui.local:desktop", "action": "type", "value": "ctrl+a",
+            "expected_before": "s1", "expected_after": "state_changed", "operation_id": "op2",
+        }))
+        self.assertEqual(a2["action"], "key")
+        self.assertEqual(a2["expected_after"], "screen_changed")
+
+    async def test_gui_local_auto_disambiguates_miscounted_operation_id_for_different_action(self):
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở Chromium tại http://gui.local:8000 để xử lý đơn và ghi `/app/output/answer.json`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "gui.local:desktop"})]),
+            resp("r2", calls=[mkc("c2", "ui_act", {"target": "gui.local:desktop", "action": "click", "value": "200,300", "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "step-1"})]),
+            resp("r3", calls=[mkc("c3", "ui_act", {"target": "gui.local:desktop", "action": "click", "value": "400,500", "expected_before": "gui.local|screen:s2", "expected_after": "screen_changed", "operation_id": "step-1"})]),
+            resp("r4", calls=[mkc("c4", "ui_act", {"target": "gui.local:desktop", "action": "click", "value": "200,300", "expected_before": "gui.local|screen:s3", "expected_after": "screen_changed", "operation_id": "step-1"})]),
+            resp("r5", content="stop"),
+        ]
+        seen_ops = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else resp("r-end", content="stop")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                seen_ops.append((req.args.operation_id, req.args.value))
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": f"gui.local|screen:s{len(seen_ops)+1}",
+                                    "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:s1", "page_state": "gui.local|screen:s1", "elements": []},
+                          evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"ui": fake_ui}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            tool_errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
+            self.assertEqual(len(seen_ops), 2, seen_ops)
+            self.assertEqual(seen_ops[0], ("step-1", "200,300"))
+            self.assertTrue(seen_ops[1][0].startswith("step-1__") and seen_ops[1][1] == "400,500", seen_ops)
+            self.assertTrue(any("duplicate operation_id" in m for m in tool_errs), tool_errs)
+
 
 if __name__ == "__main__":
     unittest.main()

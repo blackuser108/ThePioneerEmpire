@@ -205,7 +205,20 @@ def _tool_arguments(tool, raw):
             "hotkey": "key",
             "input": "type",
         }.get(args["action"].strip().lower(), args["action"])
-        if args.get("expected_before") and args.get("expected_after") == args.get("expected_before"):
+        if (args["action"] == "type" and isinstance(args.get("value"), str)
+                and args["value"].strip().lower() in {
+                    "ctrl+a", "ctrl+c", "ctrl+v", "ctrl+z", "ctrl+f", "ctrl+1", "ctrl+2",
+                    "alt+left", "alt+tab", "enter", "return", "escape", "tab",
+                    "backspace", "page_down", "page_up",
+                }):
+            args["action"] = "key"
+        _ea = str(args.get("expected_after") or "").strip().lower()
+        if ((args.get("expected_before") and args.get("expected_after") == args.get("expected_before"))
+                or _ea in {
+                    "state_changed", "requests_submitted", "form_submitted", "submitted",
+                    "updated", "saved", "changed", "done", "ok", "success",
+                    "applied", "approved", "rejected", "closed", "sent",
+                }):
             args["expected_after"] = "screen_changed"
     if tool == "qa.verify":
         if args.get("tolerance") is None or args.get("tolerance") == "":
@@ -363,6 +376,7 @@ class TeamAgent(BaseAgent):
         ctrlw_warned = set()
         recent_gui_clicks = []
         last_ui_state = {}
+        seen_gui_ops = {}
 
         for _ in range(96):
             try:
@@ -679,6 +693,14 @@ class TeamAgent(BaseAgent):
                             raise ValueError(f"artifact {_art!r} is not a written output target; call qa_verify on one of: {_targets}")
                     if (tool == "ui.act" and adapter.remaining_ms() < 5000) or (tool == "data.write" and adapter.remaining_ms() < 4000):
                         raise ValueError("readback only near deadline")
+                    if (tool == "ui.act"
+                            and str(args.get("target") or "").startswith(("gui.local", "xvfb"))
+                            and isinstance(args.get("operation_id"), str)):
+                        _op = args["operation_id"]
+                        _sig = (args.get("target"), args.get("action"), args.get("value"))
+                        if _op in seen_gui_ops and seen_gui_ops[_op] != _sig:
+                            args["operation_id"] = f"{_op}__{len(core.operations) + 1}"
+                        seen_gui_ops[args["operation_id"]] = _sig
                     result = await core.call(
                         timeout_ms=max(1, adapter.remaining_ms()),
                         tool=tool,
