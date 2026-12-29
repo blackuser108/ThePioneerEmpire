@@ -580,6 +580,14 @@ class TeamAgent(BaseAgent):
                                         'For HTML text links (<a href>), you can use action="key" {"sequence":["ctrl+f","ctrl+a","backspace","type:<exact link text>","escape","return"]}; '
                                         "on a PDF tab press 'ctrl+1'; to go back press 'alt+left'; or shift coordinates >=30px using the green crosshair and red 100px grid."
                                     )
+                                if (len(recent_gui_clicks) >= 2
+                                        and abs(_cx - recent_gui_clicks[-1][0]) <= 12 and abs(_cy - recent_gui_clicks[-1][1]) <= 12
+                                        and abs(_cx - recent_gui_clicks[-2][0]) <= 12 and abs(_cy - recent_gui_clicks[-2][1]) <= 12):
+                                    raise ValueError(
+                                        f"REPEATED CLICK LOOP on ({_cx},{_cy})! Your last 2 clicks were ALSO at ({_cx},{_cy}) without progress "
+                                        "(e.g. clicking an attachment link instead of a Reply/Action form). "
+                                        "STOP clicking these coordinates — return to the main Inbox/list page and scroll down to find the compose/action form."
+                                    )
                                 if (len(recent_gui_clicks) >= 4
                                         and abs(_cx - recent_gui_clicks[-2][0]) <= 10 and abs(_cy - recent_gui_clicks[-2][1]) <= 10
                                         and abs(_cx - recent_gui_clicks[-4][0]) <= 10 and abs(_cy - recent_gui_clicks[-4][1]) <= 10
@@ -592,9 +600,10 @@ class TeamAgent(BaseAgent):
                                     )
                         elif (str(args["target"]).startswith("gui.local")
                                 and args.get("action") == "key"
-                                and isinstance(args.get("value"), str) and "ctrl+w" in args["value"].lower()):
+                                and isinstance(args.get("value"), str)
+                                and any(k in args["value"].lower().replace(" ", "") for k in ("ctrl+w", "ctrl+shift+w", "ctrl+q", "alt+f4"))):
                             raise ValueError(
-                                "Ctrl+W is disabled on gui.local because it can close Chromium and destroy the session! "
+                                "Window/tab-closing shortcuts (Ctrl+W, Ctrl+Shift+W, Ctrl+Q, Alt+F4) are disabled on gui.local because they close Chromium and destroy the session! "
                                 "To return from a PDF/attachment tab to Tab 1 (the main app), press 'ctrl+1' (NEVER click tab close X). "
                                 "To return from an email/record page, click the in-app nav link or press 'alt+left'."
                             )

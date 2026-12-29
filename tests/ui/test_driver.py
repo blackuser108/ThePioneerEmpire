@@ -800,5 +800,95 @@ class DriverTransportTests(unittest.IsolatedAsyncioTestCase):
             srv.shutdown()
             srv.server_close()
 
+
+    async def test_web_two_step_reply_form_allows_confirmation_step_2(self):
+        import http.server, threading, urllib.parse
+        sent = []
+        class _TwoStepMail(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                html = (
+                    "<html><head><title>Hop thu</title></head><body>"
+                    "<div>Tu: billing@vendor.vn</div>"
+                    + ("<div>Da gui thanh cong</div>" if "sent=1" in self.path else "")
+                    + "<form method='POST' action='/thu/gui'>"
+                    "<input type='text' name='nguoi_nhan' value=''/>"
+                    "<input type='text' name='tra_loi' value='M-2102'/>"
+                    "<textarea name='noi_dung'></textarea>"
+                    "<button type='submit'>Gui</button></form></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or "0")).decode("utf-8")
+                qs = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+                if qs.get("xac_nhan") == "1":
+                    sent.append(qs)
+                    self.send_response(303)
+                    self.send_header("Location", "/thu?sent=1")
+                    self.end_headers()
+                else:
+                    html = (
+                        "<html><head><title>Xac nhan thao tac</title></head><body>"
+                        "<form method='POST' action='/thu/gui'>"
+                        f"<input type='hidden' name='nguoi_nhan' value='{qs.get('nguoi_nhan', '')}'/>"
+                        f"<input type='hidden' name='tra_loi' value='{qs.get('tra_loi', '')}'/>"
+                        "<input type='hidden' name='xac_nhan' value='1'/>"
+                        "<button type='submit'>Xac nhan</button></form></body></html>"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TwoStepMail)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base_map = json.dumps({"shop": f"http://127.0.0.1:{srv.server_address[1]}"})
+            ctx = SubprocessDriverContext(
+                env_overrides={"TEAM_WEB_BASE_URLS": base_map, "PATH": ""},
+                allowed_channels={"shop"}, allowed_hosts={"127.0.0.1"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="shop:/thu")
+                self.assertTrue(obs.success, obs.error)
+                r1 = await core.call(
+                    tool="ui.act", target="shop:/thu", action="click",
+                    value=json.dumps({"path": "/thu/gui", "method": "POST", "data": {
+                        "nguoi_nhan": "billing@vendor.vn", "tra_loi": "M-2102", "noi_dung": "hi"
+                    }}),
+                    expected_before=obs.data["state"], expected_after="screen_changed", operation_id="m-step1",
+                )
+                self.assertTrue(r1.success, r1.error)
+                self.assertEqual(len(sent), 0)
+                r2 = await core.call(
+                    tool="ui.act", target="shop:/thu", action="click",
+                    value=json.dumps({"path": "/thu/gui", "method": "POST", "data": {
+                        "nguoi_nhan": "billing@vendor.vn", "tra_loi": "M-2102", "noi_dung": "hi", "xac_nhan": "1"
+                    }}),
+                    expected_before=r1.data["response_state"], expected_after="screen_changed", operation_id="m-step2",
+                )
+                self.assertTrue(r2.success, r2.error)
+                self.assertEqual(len(sent), 1)
+                # Third attempt after actual send MUST still be blocked as duplicate reply
+                r3 = await core.call(
+                    tool="ui.act", target="shop:/thu", action="click",
+                    value=json.dumps({"path": "/thu/gui", "method": "POST", "data": {
+                        "nguoi_nhan": "billing@vendor.vn", "tra_loi": "M-2102", "noi_dung": "hi again", "xac_nhan": "1"
+                    }}),
+                    expected_before=obs.data["state"], expected_after="screen_changed", operation_id="m-step3",
+                )
+                self.assertFalse(r3.success)
+                self.assertEqual(r3.error.code, "STATE_CHANGED")
+            finally:
+                ctx.cleanup()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 if __name__ == "__main__":
     unittest.main()

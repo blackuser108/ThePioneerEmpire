@@ -2203,5 +2203,64 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f"MAIL_BATCH_{i}", joined)
 
 
+    async def test_gui_local_blocks_browser_kill_keys_and_consecutive_same_xy_click_loop(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở hộp thư trên Chromium tại http://gui.local:8000 để xử lý và ghi `/app/output/answer.json`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "gui.local:desktop"})]),
+            resp("r2", calls=[mkc("c2", "ui_act", {"target": "gui.local:desktop", "action": "key", "value": "ctrl+shift+w", "expected_before": "gui.local|screen:s0", "expected_after": "screen_changed", "operation_id": "k1"})]),
+            resp("r3", calls=[mkc("c3", "ui_act", {"target": "gui.local:desktop", "action": "key", "value": "alt+f4", "expected_before": "gui.local|screen:s0", "expected_after": "screen_changed", "operation_id": "k2"})]),
+            resp("r4", calls=[mkc("c4", "ui_act", {"target": "gui.local:desktop", "action": "click", "value": "87,316", "expected_before": "gui.local|screen:s0", "expected_after": "screen_changed", "operation_id": "clk1"})]),
+            resp("r5", calls=[mkc("c5", "ui_act", {"target": "gui.local:desktop", "action": "key", "value": "ctrl+1", "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "back1"})]),
+            resp("r6", calls=[mkc("c6", "ui_act", {"target": "gui.local:desktop", "action": "click", "value": "88,315", "expected_before": "gui.local|screen:s2", "expected_after": "screen_changed", "operation_id": "clk2"})]),
+            resp("r7", calls=[mkc("c7", "ui_act", {"target": "gui.local:desktop", "action": "key", "value": "ctrl+1", "expected_before": "gui.local|screen:s3", "expected_after": "screen_changed", "operation_id": "back2"})]),
+            # 3rd consecutive click at same (87,316) across changing screen hashes must be blocked!
+            resp("r8", calls=[mkc("c8", "ui_act", {"target": "gui.local:desktop", "action": "click", "value": "87,316", "expected_before": "gui.local|screen:s4", "expected_after": "screen_changed", "operation_id": "clk3"})]),
+            resp("r9", content="done"),
+        ]
+        dispatched = []
+        class FakeGW:
+            def __init__(self): self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs): return responses.pop(0) if responses else resp("r-end", content="done")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec): return 0, "", ""
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                dispatched.append(req.args.operation_id)
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": f"gui.local|screen:s{len(dispatched)}",
+                                    "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:s0", "page_state": "gui.local|screen:s0", "elements": []},
+                          evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            gw = FakeGW()
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: gw
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"ui": fake_ui}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            self.assertEqual(dispatched, ["clk1", "back1", "clk2", "back2"])
+
+
 if __name__ == "__main__":
     unittest.main()

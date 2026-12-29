@@ -579,6 +579,9 @@ async def handle(req: Request, ctx: Context) -> Result:
                 session.last_post_actions[a.target] = post_acts
                 if isinstance(post_raw.get("state"), str) and post_raw["state"].strip():
                     session.last_post_state[a.target] = post_raw["state"]
+                # Step 1 of a 2-step confirmation form has NOT sent the reply yet; allow Step 2 confirm.
+                if reply_id:
+                    session.replied.discard(reply_id)
     return Result(
         version="2.1", call_id=req.call_id, success=True,
         data=res_data,
