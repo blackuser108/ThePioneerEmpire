@@ -292,6 +292,38 @@ class D6MacroGuardAndClosingNudgeTests(unittest.IsolatedAsyncioTestCase):
             tool_errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
             self.assertTrue(any("SAME-Y CLICK LOOP" in m for m in tool_errs), tool_errs)
 
+    def test_screen_geometry_reports_wide_colored_buttons_as_buttons_even_with_many_inputs(self):
+        from team_agent.core.screen import GEOMETRY_SCRIPT, geometry_hint
+
+        ns = {}
+        exec(GEOMETRY_SCRIPT, ns)
+        w, h = 1280, 720
+        rgb = bytearray(b"\xff" * (3 * w * h))
+        def line(x, y, width, color):
+            i = 3 * (w * y + x)
+            rgb[i:i + width * 3] = bytes(color) * width
+        # Add 14 grey bordered input boxes above y=180 to exceed boxes[:12]
+        for idx in range(14):
+            bx = 40 + (idx % 7) * 160
+            by = 100 + (idx // 7) * 35
+            line(bx, by, 120, (120, 120, 120))
+            line(bx, by + 22, 120, (120, 120, 120))
+        # Add a 90x34 teal Approve button at x=1020..1110, y=186..220 -> center (1065, 203)
+        for y in range(186, 220):
+            line(1020, y, 90, (15, 130, 120))
+        # Add a 90x34 red Reject button at x=1125..1215, y=186..220 -> center (1170, 203)
+        for y in range(186, 220):
+            line(1125, y, 90, (200, 45, 45))
+        geo = ns["screen_geometry"](bytes(rgb), w, h)
+        self.assertIn("buttons", geo)
+        self.assertTrue(any(abs(x - 1065) <= 2 and abs(y - 203) <= 2 for x, y in geo["buttons"]), geo)
+        self.assertTrue(any(abs(x - 1170) <= 2 and abs(y - 203) <= 2 for x, y in geo["buttons"]), geo)
+        hint = geometry_hint(geo, w, h)
+        self.assertIn("Possible button centers", hint)
+        self.assertIn("(1065, 203)", hint)
+        self.assertIn("(1170, 203)", hint)
+        self.assertNotIn("textarea centers", hint)
+
 
 if __name__ == "__main__":
     unittest.main()

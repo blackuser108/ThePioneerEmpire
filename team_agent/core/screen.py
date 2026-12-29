@@ -32,7 +32,7 @@ def screen_geometry(rgb, width, height):
                     ys = edges.setdefault(key, [])
                     if len(ys) < 7:
                         ys.append(y)
-            if 36 <= span <= 220 and 80 <= y < height - 35 and (max(color) - min(color)) >= 40:
+            if 36 <= span <= 220 and 80 <= y < height - 35 and (max(color) - min(color)) >= 30:
                 fk = (x, span, color)
                 if fk in fills:
                     lo_y, hi_y, cnt_y = fills[fk]
@@ -52,13 +52,19 @@ def screen_geometry(rgb, width, height):
                 and all(min(y-top, bottom-y) <= 2 for y in ys)
                 and (panel is None or span*(size+1) > panel[2]*panel[3])):
             panel = (x, top, span, size+1)
+    filled_buttons = []
     for (x, span, _c), (lo_y, hi_y, cnt_y) in fills.items():
         bh = hi_y - lo_y + 1
-        if 20 <= bh <= 44 and cnt_y >= bh * 0.6:
+        if 20 <= bh <= 46 and cnt_y >= bh * 0.6:
             cx, cy = x + span // 2, lo_y + bh // 2
+            if not any(abs(cx - fx) <= 12 and abs(cy - fy) <= 12 for fx, fy in filled_buttons):
+                filled_buttons.append((cx, cy))
             if not any(abs(cx - bx) <= 12 and abs(cy - by) <= 12 for bx, by, _, _ in boxes):
                 boxes.append((cx, cy, span, bh))
-    return {"links": links, "boxes": sorted(boxes, key=lambda a: (a[1], a[0]))[:12], "panel": panel}
+    out = {"links": links, "boxes": sorted(boxes, key=lambda a: (a[1], a[0]))[:12], "panel": panel}
+    if filled_buttons:
+        out["buttons"] = sorted(filled_buttons, key=lambda a: (a[1], a[0]))[:12]
+    return out
 '''
 
 
@@ -74,14 +80,24 @@ def geometry_hint(value, width, height):
                   and all(type(n) is int and 0 <= n < bound for n, bound in zip(row, (width, height)))]
         if coords:
             parts.append("Possible underlined links (center x,y) " + " ".join(coords))
+    inputs, textareas, buttons = [], [], []
+    btn_coords = []
+    raw_btns = value.get("buttons")
+    if isinstance(raw_btns, list):
+        for row in raw_btns[:12]:
+            if (isinstance(row, (list, tuple)) and len(row) == 2
+                    and all(type(n) is int and 0 <= n < bound for n, bound in zip(row, (width, height)))):
+                btn_coords.append((row[0], row[1]))
+                buttons.append(f"({row[0]}, {row[1]})")
     boxes = value.get("boxes")
     if isinstance(boxes, list):
-        inputs, textareas, buttons = [], [], []
         for row in boxes[:12]:
-            if (isinstance(row, list) and len(row) == 4
+            if (isinstance(row, (list, tuple)) and len(row) == 4
                     and all(type(n) is int and 0 <= n < bound
                             for n, bound in zip(row, (width, height, width, height)))):
                 cx, cy, bw, bh = row
+                if any(abs(cx - bx) <= 12 and abs(cy - by) <= 12 for bx, by in btn_coords):
+                    continue
                 pt = f"({cx}, {cy})"
                 if bw >= 80 and bh >= 29:
                     textareas.append(pt)
@@ -89,12 +105,12 @@ def geometry_hint(value, width, height):
                     inputs.append(pt)
                 elif 16 <= bh <= 36:
                     buttons.append(pt)
-        if inputs:
-            parts.append("Possible input centers (x,y) " + " ".join(inputs))
-        if textareas:
-            parts.append("Possible textarea centers (x,y) " + " ".join(textareas))
-        if buttons:
-            parts.append("Possible button centers (x,y - click only, NEVER type into) " + " ".join(buttons))
+    if inputs:
+        parts.append("Possible input centers (x,y) " + " ".join(inputs))
+    if textareas:
+        parts.append("Possible textarea centers (x,y) " + " ".join(textareas))
+    if buttons:
+        parts.append("Possible button centers (x,y - click only, NEVER type into) " + " ".join(buttons))
     if not parts:
         return ""
     return "\nCurrent screen only (exact center pixels, do NOT add w/2). Match each candidate to its visible label before acting. " + ". ".join(parts)
