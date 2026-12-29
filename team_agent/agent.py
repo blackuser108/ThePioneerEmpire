@@ -362,6 +362,7 @@ class TeamAgent(BaseAgent):
         taskbar_clicks = 0
         ctrlw_warned = set()
         recent_gui_clicks = []
+        last_ui_state = {}
 
         for _ in range(96):
             try:
@@ -481,11 +482,16 @@ class TeamAgent(BaseAgent):
                         if missing_dirs else ""
                     )
                     out_hint = f" Missing required output files: {missing_outputs}." if missing_outputs else ""
+                    ui_known = {t[3:]: last_ui_state[t[3:]] for t in missing_ver if t.startswith("ui:") and t[3:] in last_ui_state}
+                    ui_state_hint = (
+                        f" Already-observed UI states: {ui_known} — call qa_verify DIRECTLY with that exact state (do NOT call redundant ui_observe first!)."
+                        if ui_known else ""
+                    )
                     messages.append({
                         "role": "user",
                         "content": (
                             f"Task is not complete yet. Unverified targets: {missing_ver}. "
-                            f"Missing required software mutations on channels: {missing_mut}.{out_hint}{dir_hint} "
+                            f"Missing required software mutations on channels: {missing_mut}.{out_hint}{dir_hint}{ui_state_hint} "
                             f"{ev_hint} "
                             "Do not stop with text only; perform all required mutations with ui_act, write all required outputs/directories, and call qa_verify for EACH unverified target (for ui: targets use mode='subset', expected={'state': '<exact observed state>'}, observed={}, evidence=[<valid path or instruction:excerpt>])."
                         ),
@@ -542,6 +548,41 @@ class TeamAgent(BaseAgent):
                                 "ui_observe the exact detail page first, then call ui_act on THAT target. "
                                 f"For JSON /api/ only, reuse an observed target (recent: {_obs})."
                             )
+                        if (str(args["target"]).startswith("gui.local")
+                                and isinstance(args.get("value"), str)
+                                and args["value"].lstrip().startswith("{")):
+                            try:
+                                _mobj = json.loads(args["value"])
+                            except Exception:
+                                _mobj = None
+                            if isinstance(_mobj, dict):
+                                _mcoords = []
+                                for _fld in (_mobj.get("fields") if isinstance(_mobj.get("fields"), list) else []):
+                                    if isinstance(_fld, dict) and isinstance(_fld.get("x"), (int, float)) and isinstance(_fld.get("y"), (int, float)):
+                                        _mcoords.append((int(_fld["x"]), int(_fld["y"])))
+                                _sub = _mobj.get("submit")
+                                if isinstance(_sub, dict) and isinstance(_sub.get("x"), (int, float)) and isinstance(_sub.get("y"), (int, float)):
+                                    _mcoords.append((int(_sub["x"]), int(_sub["y"])))
+                                _clk = _mobj.get("click")
+                                if isinstance(_clk, list) and len(_clk) == 2 and all(isinstance(v, (int, float)) for v in _clk):
+                                    _mcoords.append((int(_clk[0]), int(_clk[1])))
+                                for _ptc in (_mobj.get("clicks") if isinstance(_mobj.get("clicks"), list) else []):
+                                    if isinstance(_ptc, list) and len(_ptc) == 2 and all(isinstance(v, (int, float)) for v in _ptc):
+                                        _mcoords.append((int(_ptc[0]), int(_ptc[1])))
+                                for _mx, _my in _mcoords:
+                                    if _mx >= 1245 and _my <= 36:
+                                        raise ValueError(
+                                            f"Macro coordinate ({_mx},{_my}) is on the top-right window close (X) button — clicking it closes Chromium and destroys the session!"
+                                        )
+                                    if _my <= 38 and _mx >= 175:
+                                        raise ValueError(
+                                            f"Macro coordinate ({_mx},{_my}) is on the Chromium tab bar close-button zone (x>=175, y<=38) which can close tabs or Chromium! Use 'ctrl+1' instead."
+                                        )
+                                    if _my >= 685:
+                                        raise ValueError(
+                                            f"Macro coordinate ({_mx},{_my}) is on the OS taskbar (y>=685), NOT inside the web form! Clicking/typing there minimizes Chromium or launches LibreOffice. "
+                                            "Scroll down first (scroll '600,400,6' or key 'Page_Down') so the field/button moves above y=660 before typing/clicking."
+                                        )
                         if (str(args["target"]).startswith(("gui.local", "xvfb"))
                                 and args.get("action") in ("click", "double_click")
                                 and isinstance(args.get("value"), str) and "," in args["value"]
@@ -637,6 +678,10 @@ class TeamAgent(BaseAgent):
                         **args,
                     )
                     state.record(tool, args, result)
+                    if result.success and tool in ("ui.observe", "ui.act") and isinstance(args.get("target"), str):
+                        _st_v = (result.data or {}).get("page_state") or (result.data or {}).get("state")
+                        if isinstance(_st_v, str) and _st_v and _st_v != "screen_changed":
+                            last_ui_state[args["target"]] = _st_v
                     if (tool == "ui.act" and result.success
                             and str(args.get("target") or "").startswith(("gui.local", "xvfb"))
                             and args.get("action") in ("click", "double_click")
@@ -704,7 +749,7 @@ class TeamAgent(BaseAgent):
                                 if visited_screens[_ps] >= 3 and (args.get("action") in ("click", "double_click") or _is_cf):
                                     revisit_warning = (
                                         f"LOOP WARNING: you landed on this EXACT screen {visited_screens[_ps]} times! "
-                                        "STOP repeating the same click or Ctrl+F! Use 'ctrl+w' if on a PDF tab, 'alt+left' to go back, "
+                                        "STOP repeating the same click or Ctrl+F! Use 'ctrl+1' if on a PDF tab, 'alt+left' to go back, "
                                         "a genuinely different coordinate from the red 100px grid, or proceed to mutations and answer.json."
                                     )
                     elif (tool == "ui.act" and not result.success and result.error

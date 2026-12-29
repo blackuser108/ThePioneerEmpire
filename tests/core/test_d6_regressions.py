@@ -150,5 +150,91 @@ class D6RegressionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             prof.guard("data.run", {"engine": "python", "params": {"code": "result = web_get('http://erp.local:8080/')"}})
 
+class D6MacroGuardAndClosingNudgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_gui_local_macro_blocks_taskbar_and_tabbar_and_nudge_includes_last_ui_state(self):
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở Chromium tại http://gui.local:8000 để xử lý đơn và ghi `/app/output/answer.json`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "gui.local:desktop"})]),
+            # Macro type field on taskbar y=705 -> MUST be blocked
+            resp("r2", calls=[mkc("c2", "ui_act", {
+                "target": "gui.local:desktop", "action": "type",
+                "value": json.dumps({"fields": [{"x": 280, "y": 705, "text": "HET_PHEP"}]}),
+                "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op1",
+            })]),
+            # Macro key click on taskbar y=690 -> MUST be blocked
+            resp("r3", calls=[mkc("c3", "ui_act", {
+                "target": "gui.local:desktop", "action": "key",
+                "value": json.dumps({"click": [120, 690], "sequence": ["home", "down", "return"]}),
+                "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op2",
+            })]),
+            # Macro clicks on tabbar close zone x=500,y=22 -> MUST be blocked
+            resp("r4", calls=[mkc("c4", "ui_act", {
+                "target": "gui.local:desktop", "action": "click",
+                "value": json.dumps({"clicks": [[500, 22]]}),
+                "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op3",
+            })]),
+            # Valid mutation -> updates last_ui_state to gui.local|screen:s2
+            resp("r5", calls=[mkc("c5", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "300,400",
+                "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op4",
+            })]),
+            # Attempt to finish without ui qa_verify -> nudge must include exact gui.local|screen:s2
+            resp("r6", content="done early"),
+            resp("r7", content="stop"),
+        ]
+        seen_msgs = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                seen_msgs.append(kwargs["messages"])
+                return responses.pop(0) if responses else resp("r-end", content="stop")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec):
+                return 0, "", ""
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": "gui.local|screen:s2",
+                                    "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:s1", "page_state": "gui.local|screen:s1", "elements": []},
+                          evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            gw = FakeGW()
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: gw
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(
+                adapter, {"ui": fake_ui}, trajectory=trajectory
+            )
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            tool_errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
+            self.assertEqual(sum("OS taskbar" in m for m in tool_errs), 2, tool_errs)
+            self.assertEqual(sum("tab bar close-button zone" in m for m in tool_errs), 1, tool_errs)
+            nudge_texts = [m["content"] for msgs in seen_msgs for m in msgs if m.get("role") == "user" and "Task is not complete yet" in str(m.get("content", ""))]
+            self.assertTrue(any("gui.local|screen:s2" in t and "do NOT call redundant ui_observe" in t for t in nudge_texts), nudge_texts)
+
+
 if __name__ == "__main__":
     unittest.main()
