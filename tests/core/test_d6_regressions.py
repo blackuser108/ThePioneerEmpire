@@ -400,5 +400,36 @@ class D6MacroGuardAndClosingNudgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("duplicate operation_id" in m for m in tool_errs), tool_errs)
 
 
+    def test_prompts_prevent_pdf_zoom_trap_and_open_dropdown_reclick_and_enforce_priority_order(self):
+        from team_agent.core.prompts import build_system_prompt
+
+        prof = TaskProfile.parse("Mở Chromium tại http://gui.local:8000 để xử lý đơn và ghi /app/output/answer.json")
+        prompt = build_system_prompt(prof)
+        self.assertIn("evaluate ALL eligibility/quota/limit conditions in priority order", prompt)
+        self.assertIn('press "ctrl+0" then scroll', prompt)
+        self.assertIn('If a dropdown popup is ALREADY OPEN on screen, omit "click"', prompt)
+        self.assertIn('Your VERY FIRST tool call MUST be ui_observe(target="gui.local:desktop")', prompt)
+
+    async def test_gui_type_unchanged_error_suggests_fields_json_macro(self):
+        from team_agent.contracts import Request
+        from team_agent.ui import handle as ui_handle
+
+        class FakeCtx:
+            sources = set()
+            async def exec(self, cmd, timeout_ms):
+                payload = {"ok": True, "state": "gui.local|screen:same123", "screen_hash": "same123", "screenshot_path": "/tmp/s.png", "elements": [], "evidence": "gui.local screen 1280x720 sha=same123"}
+                return 0, json.dumps(payload), ""
+
+        ctx = FakeCtx()
+        obs = await ui_handle(Request(version="2.1", call_id="c-obs", timeout_ms=5000,
+                                      args={"tool": "ui.observe", "target": "gui.local:desktop"}), ctx)
+        self.assertTrue(obs.success, obs)
+        act = await ui_handle(Request(version="2.1", call_id="c-type", timeout_ms=2000,
+                                      args={"tool": "ui.act", "target": "gui.local:desktop", "action": "type",
+                                            "value": "KH-4809", "expected_before": "gui.local|screen:same123",
+                                            "expected_after": "screen_changed", "operation_id": "op-t1"}), ctx)
+        self.assertFalse(act.success)
+        self.assertIn('"fields"', act.error.message)
+
 if __name__ == "__main__":
     unittest.main()

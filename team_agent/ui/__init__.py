@@ -508,7 +508,7 @@ async def handle(req: Request, ctx: Context) -> Result:
             session.operations.pop(a.operation_id, None)
             return _fail(
                 req.call_id, "VERIFY_FAILED",
-                f"screen unchanged after GUI {a.action} (still {post_state!r}); " + ("already at page edge? try opposite dy sign or PageDown/PageUp" if a.action == "scroll" else ("if the input box already contains that exact text, move to the next field instead of re-typing it; otherwise verify coordinates/focus" if a.action in ("type", "key") else "verify coordinates/focus or take a fresh screenshot")),
+                f"screen unchanged after GUI {a.action} (still {post_state!r}); " + ("already at page edge? try opposite dy sign or PageDown/PageUp" if a.action == "scroll" else ("if the input box already contains that exact text, move to the next field instead of re-typing it; if unfocused, use action='type' JSON {\"fields\":[{\"x\":int,\"y\":int,\"text\":\"...\"}],\"enter\":true} to click+focus+type in 1 turn" if a.action == "type" else ("if the input box already contains that exact text, move to the next field instead of re-typing it; otherwise verify coordinates/focus" if a.action == "key" else "verify coordinates/focus or take a fresh screenshot"))),
                 retryable=False, evidence=[post_ev],
             )
     elif channel in ("shop", "erp", "mail") and post_state != a.expected_after:
