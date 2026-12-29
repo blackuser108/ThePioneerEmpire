@@ -556,6 +556,64 @@ def _handle_web(payload: dict, timeout: float) -> dict:
                 "evidence": f"web batch {len(results)} API requests OK",
                 "api_response": json.dumps({"completed": len(results), "results": results}, ensure_ascii=False)[:1900],
             }
+        if isinstance(spec, dict) and isinstance(spec.get("form_requests"), list):
+            freqs = spec["form_requests"]
+            if not freqs or len(freqs) > 60:
+                return _fail("INVALID_INPUT", "web form_requests must contain 1..60 entries")
+            base_netloc = urllib.parse.urlsplit(url).netloc
+            prepared_f = []
+            for idx_r, item in enumerate(freqs):
+                if not isinstance(item, dict):
+                    return _fail("INVALID_INPUT", f"form_requests[{idx_r}] must be an object")
+                m = str(item.get("method", "POST")).upper()
+                if m != "POST":
+                    return _fail("INVALID_INPUT", f"form_requests[{idx_r}] only supports POST")
+                rp = str(item.get("path") or "").strip()
+                if not rp or any(part.startswith(".") for part in urllib.parse.unquote(urllib.parse.urlsplit(rp).path).split("/")):
+                    return _fail("INVALID_INPUT", f"disallowed form_requests path at item {idx_r}")
+                item_url = rp if rp.startswith(("http://", "https://")) else urllib.parse.urljoin(url, rp)
+                item_parts = urllib.parse.urlsplit(item_url)
+                if (item_parts.netloc != base_netloc
+                        or item_parts.path.rstrip("/") == "/mail/send"
+                        or not _is_allowed_url(item_url, payload)):
+                    return _fail("INVALID_INPUT", f"form_requests[{idx_r}] must target same-host non-/mail/send form")
+                fdata = item.get("data")
+                if not isinstance(fdata, dict) or not fdata:
+                    return _fail("INVALID_INPUT", f"form_requests[{idx_r}] requires non-empty data object")
+                ihdr = dict(headers)
+                ihdr["Content-Type"] = "application/x-www-form-urlencoded"
+                ibody = urllib.parse.urlencode(fdata).encode("utf-8")
+                prepared_f.append((item_url, ihdr, ibody, item_parts.path))
+            fresults = []
+            for idx_r, (item_url, ihdr, ibody, rel_path) in enumerate(prepared_f):
+                try:
+                    st_i, rh_i, rb_i = _http_req(item_url, method="POST", headers=ihdr, body=ibody, timeout=timeout)
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    return _fail("UNKNOWN_EFFECT", f"form_requests transport error at item {idx_r} ({idx_r}/{len(prepared_f)} applied): {type(exc).__name__}", dispatched=(idx_r > 0))
+                if st_i in (301, 302, 303, 307, 308):
+                    loc = ""
+                    if rh_i:
+                        for hk, hv in rh_i.items():
+                            if hk.lower() == "location":
+                                loc = hv
+                                break
+                    if loc:
+                        loc_url = urllib.parse.urljoin(item_url, loc)
+                        if urllib.parse.urlsplit(loc_url).netloc != base_netloc:
+                            return _fail("UNKNOWN_EFFECT", f"form_requests unsafe redirect at item {idx_r}", dispatched=True)
+                elif st_i >= 500:
+                    return _fail("UNKNOWN_EFFECT", f"form_requests HTTP {st_i} at item {idx_r} ({idx_r}/{len(prepared_f)} applied)", dispatched=(idx_r > 0))
+                elif st_i >= 400:
+                    detail_i = " ".join(re.sub(r"<[^>]+>", " ", rb_i.decode("utf-8", errors="replace")).split())[:200]
+                    if idx_r == 0:
+                        return _fail("VERIFY_FAILED", f"form_requests rejected HTTP {st_i} at item 0: {detail_i}", dispatched=False)
+                    return _fail("UNKNOWN_EFFECT", f"form_requests rejected HTTP {st_i} at item {idx_r} ({idx_r}/{len(prepared_f)} applied): {detail_i}", dispatched=True)
+                fresults.append({"i": idx_r, "path": rel_path, "status": st_i})
+            return {
+                "ok": True,
+                "evidence": f"web form batch {len(fresults)}/{len(prepared_f)} applied",
+                "api_response": json.dumps({"completed": len(fresults), "results": fresults[:20]}, ensure_ascii=False)[:1900],
+            }
         method = str(spec.get("method", "POST")).upper()
         if method not in ("POST", "PUT", "PATCH"):
             return _fail("INVALID_INPUT", f"disallowed web act method {method}; for GET forms/links use ui_observe with query params instead of ui_act")

@@ -2046,5 +2046,54 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r1.error.code, "INVALID_INPUT")
         self.assertEqual(calls, [])
 
+    async def test_ui_form_requests_batch_dispatches_and_blocks_duplicate_replies_upfront(self):
+        from team_agent.contracts import Request
+        from team_agent.ui import handle as ui_handle
+
+        calls = []
+        class FakeCtx:
+            instruction = "Xử lý tại http://shop.local:8080/erp"
+            async def exec(self, cmd, timeout_ms):
+                import shlex
+                p_arg = json.loads(shlex.split(cmd)[-1])
+                if p_arg.get("op") == "observe":
+                    return 0, json.dumps({"state": "ERP Tickets", "elements": [], "text": "ok"}), ""
+                calls.append(p_arg)
+                return 0, json.dumps({"ok": True, "evidence": "web form batch 2/2 applied", "api_response": '{"completed": 2}'}), ""
+
+        ctx = FakeCtx()
+        await ui_handle(Request(version="2.1", call_id="c0", timeout_ms=5000,
+                                args={"tool": "ui.observe", "target": "shop:/erp"}), ctx)
+        # Duplicate reply inside batch is rejected BEFORE dispatch
+        bad = await ui_handle(Request(version="2.1", call_id="c1", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "shop:/erp", "action": "click",
+            "value": json.dumps({"form_requests": [
+                {"path": "/erp", "method": "POST", "data": {"MOI[DEN]": "a@b.vn", "MOI[TRA_LOI]": "M-1", "MOI[NOI_DUNG]": "ok"}},
+                {"path": "/erp", "method": "POST", "data": {"MOI[DEN]": "a@b.vn", "MOI[TRA_LOI]": "M-1", "MOI[NOI_DUNG]": "dup"}},
+            ]}),
+            "expected_before": "ERP Tickets", "expected_after": "screen_changed", "operation_id": "fb-bad",
+        }), ctx)
+        self.assertFalse(bad.success)
+        self.assertEqual(bad.error.code, "STATE_CHANGED")
+        self.assertEqual(calls, [])
+        # Valid batch of 2 distinct replies succeeds and blocks subsequent duplicate
+        ok = await ui_handle(Request(version="2.1", call_id="c2", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "shop:/erp", "action": "click",
+            "value": json.dumps({"form_requests": [
+                {"path": "/erp", "method": "POST", "data": {"MOI[DEN]": "a@b.vn", "MOI[TRA_LOI]": "M-1", "MOI[NOI_DUNG]": "ok1"}},
+                {"path": "/erp", "method": "POST", "data": {"MOI[DEN]": "c@d.vn", "MOI[TRA_LOI]": "M-2", "MOI[NOI_DUNG]": "ok2"}},
+            ]}),
+            "expected_before": "ERP Tickets", "expected_after": "screen_changed", "operation_id": "fb-ok",
+        }), ctx)
+        self.assertTrue(ok.success, ok)
+        self.assertEqual(len(calls), 1)
+        dup2 = await ui_handle(Request(version="2.1", call_id="c3", timeout_ms=5000, args={
+            "tool": "ui.act", "target": "shop:/erp", "action": "click",
+            "value": json.dumps({"path": "/erp", "method": "POST", "data": {"MOI[DEN]": "a@b.vn", "MOI[TRA_LOI]": "M-1", "MOI[NOI_DUNG]": "again"}}),
+            "expected_before": "ERP Tickets", "expected_after": "screen_changed", "operation_id": "fb-dup2",
+        }), ctx)
+        self.assertFalse(dup2.success)
+        self.assertEqual(dup2.error.code, "STATE_CHANGED")
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,7 +34,7 @@ _SESSIONS: WeakKeyDictionary[object, _UiSession] = WeakKeyDictionary()
 
 def _form_post_key(channel: str, record_id: str, spec: dict) -> bytes | None:
     """Identify form or JSON outbox/mail POST submissions independently of operation ID."""
-    if isinstance(spec.get("requests"), list) or str(spec.get("method", "POST")).upper() != "POST":
+    if isinstance(spec.get("requests"), list) or isinstance(spec.get("form_requests"), list) or str(spec.get("method", "POST")).upper() != "POST":
         return None
     endpoint = urlsplit(urljoin(record_id, str(spec.get("path") or record_id)))
     if "json" in spec:
@@ -312,6 +312,8 @@ async def handle(req: Request, ctx: Context) -> Result:
     reply_id = None
     reply_subject = None
     form_key = None
+    batch_replies: list[str] = []
+    batch_form_keys: list[bytes] = []
     if channel in ("mail", "erp", "shop", "web"):
         if a.action in ("wait", "scroll"):
             return _fail(req.call_id, "INVALID_INPUT", "Use click to submit a form, ui.observe to read a page.")
@@ -332,6 +334,39 @@ async def handle(req: Request, ctx: Context) -> Result:
                     ip = unquote(urlsplit(urljoin(record_id, str(it.get("path") or ""))).path)
                     if ip.rstrip("/") == "/mail/send":
                         return _fail(req.call_id, "INVALID_INPUT", "Batch requests cannot target /mail/send.")
+        if isinstance(spec, dict) and isinstance(spec.get("form_requests"), list):
+            freqs = spec["form_requests"]
+            if not freqs or len(freqs) > 60:
+                return _fail(req.call_id, "INVALID_INPUT", "form_requests must contain 1..60 entries.")
+            seen_brep: set[str] = set()
+            seen_bfk: set[bytes] = set()
+            for idx_f, it in enumerate(freqs):
+                if not isinstance(it, dict):
+                    return _fail(req.call_id, "INVALID_INPUT", f"form_requests[{idx_f}] must be an object.")
+                ip = unquote(urlsplit(urljoin(record_id, str(it.get("path") or ""))).path)
+                if not ip or ip.rstrip("/") == "/mail/send":
+                    return _fail(req.call_id, "INVALID_INPUT", f"form_requests[{idx_f}] has invalid path or targets /mail/send.")
+                fdata = it.get("data")
+                if not isinstance(fdata, dict) or not fdata:
+                    return _fail(req.call_id, "INVALID_INPUT", f"form_requests[{idx_f}] requires non-empty data object.")
+                rep_f = next((str(fdata[k]).strip() for k in ("in_reply_to", "inReplyTo", "MOI[TRA_LOI]", "tra_loi", "reply_to", "replyTo")
+                              if isinstance(fdata.get(k), str) and fdata[k].strip()), None)
+                recip_f = next((str(fdata[k]).strip().lower() for k in ("to", "to_addr", "toAddr", "MOI[DEN]", "nguoi_nhan", "recipient")
+                                if isinstance(fdata.get(k), str) and fdata[k].strip()), None)
+                if rep_f and recip_f:
+                    rk = f"{channel}:{recip_f}:{rep_f}"
+                    if rk in session.replied or rk in seen_brep:
+                        return _fail(req.call_id, "STATE_CHANGED",
+                                     f"Duplicate reply {rep_f!r} in form_requests[{idx_f}]; already dispatched or repeated in batch.")
+                    seen_brep.add(rk)
+                fk = _form_post_key(channel, record_id, it)
+                if fk is not None:
+                    if fk in session.posted_forms or fk in seen_bfk:
+                        return _fail(req.call_id, "STATE_CHANGED",
+                                     f"Duplicate form submission in form_requests[{idx_f}].")
+                    seen_bfk.add(fk)
+            batch_replies = sorted(seen_brep)
+            batch_form_keys = list(seen_bfk)
         if form_key is not None and form_key in session.posted_forms:
             return _fail(req.call_id, "STATE_CHANGED",
                          "Identical form already dispatched. Observe the result; do not submit it again.")
@@ -390,6 +425,10 @@ async def handle(req: Request, ctx: Context) -> Result:
     # Reserve before awaiting dispatch. An uncertain response must not permit replay.
     if form_key is not None:
         session.posted_forms.add(form_key)
+    for rk in batch_replies:
+        session.replied.add(rk)
+    for fk in batch_form_keys:
+        session.posted_forms.add(fk)
     session.operations[a.operation_id] = "dispatched"
     session.pending_targets[a.target] = a
     act_payload = _base_payload("act", a.target, channel, record_id, element_id,
@@ -413,6 +452,10 @@ async def handle(req: Request, ctx: Context) -> Result:
                 session.replied.discard(reply_id)
             if form_key is not None:
                 session.posted_forms.discard(form_key)
+            for rk in batch_replies:
+                session.replied.discard(rk)
+            for fk in batch_form_keys:
+                session.posted_forms.discard(fk)
             return _fail(req.call_id, exc.code, str(exc), retryable=False)
         return _fail(req.call_id, "UNKNOWN_EFFECT", f"uncertain ui.act result: {exc}", retryable=False,
                      evidence=[f"dispatched {a.operation_id} on {a.target}; effect unconfirmed"])
