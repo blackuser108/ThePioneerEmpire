@@ -305,5 +305,38 @@ class DataHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(forbidden.error.code, "INVALID_INPUT")
 
 
+
+    async def test_xlsx_read_lists_sheet_names_first_and_reads_web_att_csv(self):
+        self.write_workbook()
+        r_py = await self.call(
+            "data.run", engine="python", task="read workbook",
+            inputs=["/app/files/two.xlsx"], params={"operation": "read"},
+        )
+        self.assertTrue(r_py.success, r_py.error)
+        res_py = r_py.data["result"]
+        self.assertEqual(list(res_py.keys())[0], "sheet_names")
+        self.assertEqual(res_py["sheet_names"], ["First", "Keep"])
+        self.assertEqual(res_py["sheet_row_counts"], {"First": 2, "Keep": 1})
+
+        r_xl = await self.call(
+            "data.run", engine="excel", task="read workbook",
+            inputs=["/app/files/two.xlsx"], params={"operation": "read"},
+        )
+        self.assertTrue(r_xl.success, r_xl.error)
+        self.assertEqual(list(r_xl.data["result"].keys())[0], "sheet_names")
+        self.assertEqual(r_xl.data["result"]["sheet_names"], ["First", "Keep"])
+
+        # Web-downloaded CSV attachment in /tmp/web_att_*.csv must work with operation=read
+        tmp_dir = self.task_root / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        (tmp_dir / "web_att_deadbeef1234.csv").write_text("sku,qty\nA,5\n", encoding="utf-8")
+        r_att = await self.call(
+            "data.run", engine="python", task="read att",
+            inputs=["/tmp/web_att_deadbeef1234.csv"], params={"operation": "read"},
+        )
+        self.assertTrue(r_att.success, r_att.error)
+        self.assertEqual(r_att.data["result"]["header"], ["sku", "qty"])
+        self.assertEqual(r_att.data["result"]["rows"], [["A", "5"]])
+
 if __name__ == "__main__":
     unittest.main()

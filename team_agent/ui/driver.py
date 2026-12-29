@@ -298,7 +298,7 @@ def _http_req(url: str, *, method: str = "GET", headers: dict | None = None,
             return resp.status, resp.headers.get("Content-Type", ""), resp.read()
     except urllib.error.HTTPError as exc:
         with exc:
-            if (exc.code == 303 and method == "POST") or (exc.code in (301, 302, 303, 307) and method == "GET"):
+            if (exc.code in (301, 302, 303, 307, 308) and method == "POST") or (exc.code in (301, 302, 303, 307, 308) and method == "GET"):
                 return exc.code, exc.headers.get("Location", ""), b""
             try:
                 err_body = exc.read(8192)
@@ -583,20 +583,15 @@ def _handle_web(payload: dict, timeout: float) -> dict:
                 ihdr = dict(headers)
                 ihdr["Content-Type"] = "application/x-www-form-urlencoded"
                 ibody = urllib.parse.urlencode(fdata).encode("utf-8")
-                prepared_f.append((item_url, ihdr, ibody, item_parts.path))
+                prepared_f.append((item_url, ihdr, ibody, item_parts.path, fdata))
             fresults = []
-            for idx_r, (item_url, ihdr, ibody, rel_path) in enumerate(prepared_f):
+            for idx_r, (item_url, ihdr, ibody, rel_path, fdata_i) in enumerate(prepared_f):
                 try:
-                    st_i, rh_i, rb_i = _http_req(item_url, method="POST", headers=ihdr, body=ibody, timeout=timeout)
+                    st_i, loc_i, rb_i = _http_req(item_url, method="POST", headers=ihdr, body=ibody, timeout=timeout)
                 except (urllib.error.URLError, TimeoutError, OSError) as exc:
                     return _fail("UNKNOWN_EFFECT", f"form_requests transport error at item {idx_r} ({idx_r}/{len(prepared_f)} applied): {type(exc).__name__}", dispatched=(idx_r > 0))
                 if st_i in (301, 302, 303, 307, 308):
-                    loc = ""
-                    if rh_i:
-                        for hk, hv in rh_i.items():
-                            if hk.lower() == "location":
-                                loc = hv
-                                break
+                    loc = loc_i.strip() if isinstance(loc_i, str) else ""
                     if loc:
                         loc_url = urllib.parse.urljoin(item_url, loc)
                         if urllib.parse.urlsplit(loc_url).netloc != base_netloc:
@@ -608,7 +603,40 @@ def _handle_web(payload: dict, timeout: float) -> dict:
                     if idx_r == 0:
                         return _fail("VERIFY_FAILED", f"form_requests rejected HTTP {st_i} at item 0: {detail_i}", dispatched=False)
                     return _fail("UNKNOWN_EFFECT", f"form_requests rejected HTTP {st_i} at item {idx_r} ({idx_r}/{len(prepared_f)} applied): {detail_i}", dispatched=True)
-                fresults.append({"i": idx_r, "path": rel_path, "status": st_i})
+                item_res = {"i": idx_r, "path": rel_path, "status": st_i}
+                if st_i == 200 and rb_i and b"<" in rb_i[:200]:
+                    p2 = _DomParser()
+                    p2.feed(rb_i.decode("utf-8", errors="replace"))
+                    st2 = (p2.state or p2.title or "")[:120]
+                    if st2:
+                        item_res["state"] = st2
+                    confirm_fields = None
+                    for el in p2.elements:
+                        if el.get("role") == "form" and str(el.get("method", "GET")).upper() == "POST":
+                            f_act = urllib.parse.urlsplit(urllib.parse.urljoin(item_url, str(el.get("action") or rel_path))).path
+                            if f_act.rstrip("/") == rel_path.rstrip("/"):
+                                f_inputs = {
+                                    inp["name"]: str(inp.get("text", ""))
+                                    for inp in p2.elements
+                                    if inp.get("form") == el["id"] and isinstance(inp.get("name"), str) and inp["name"]
+                                }
+                                if f_inputs and (set(f_inputs) - set(fdata_i)):
+                                    confirm_fields = f_inputs
+                                    break
+                    if confirm_fields is not None:
+                        cjson = json.dumps(confirm_fields, ensure_ascii=False)[:300]
+                        if idx_r == 0:
+                            return _fail(
+                                "VERIFY_FAILED",
+                                f"form_requests[0] returned a 2-step confirmation page ({st2!r}) without committing — include all confirmation fields {cjson} in each item's data and retry",
+                                dispatched=False,
+                            )
+                        return _fail(
+                            "UNKNOWN_EFFECT",
+                            f"form_requests[{idx_r}] returned a 2-step confirmation page ({st2!r}) after {idx_r}/{len(prepared_f)} applied — include {cjson}",
+                            dispatched=True,
+                        )
+                fresults.append(item_res)
             return {
                 "ok": True,
                 "evidence": f"web form batch {len(fresults)}/{len(prepared_f)} applied",

@@ -629,5 +629,108 @@ class DriverTransportTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 ctx.cleanup()
 
+
+    async def test_web_form_requests_handles_303_redirect_and_2step_confirm(self):
+        import http.server, threading, urllib.parse
+
+        calls = []
+
+        class _FormHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+            def do_GET(self):
+                html = (
+                    "<html><head><title>Voucher PC-1</title></head><body>"
+                    "<div>Chờ duyệt</div>"
+                    "<form method='POST' action='/approve'>"
+                    "<input type='hidden' name='id' value='PC-1'/>"
+                    "<button type='submit'>Approve</button></form>"
+                    "</body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length).decode("utf-8")
+                qs = urllib.parse.parse_qs(raw)
+                calls.append((self.path, {k: v[0] for k, v in qs.items()}))
+                if qs.get("confirm", [""])[0] == "1":
+                    self.send_response(303)
+                    self.send_header("Location", "/voucher/PC-1")
+                    self.end_headers()
+                else:
+                    html = (
+                        "<html><head><title>Confirm Action</title></head><body>"
+                        "<form method='POST' action='/approve'>"
+                        f"<input type='hidden' name='id' value='{qs.get('id', [''])[0]}'/>"
+                        "<input type='hidden' name='confirm' value='1'/>"
+                        "<button type='submit'>Confirm</button></form>"
+                        "</body></html>"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(html)))
+                    self.end_headers()
+                    self.wfile.write(html)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FormHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base_map = json.dumps({"shop": f"http://127.0.0.1:{srv.server_address[1]}"})
+                ctx = SubprocessDriverContext(
+                    env_overrides={"TEAM_WEB_BASE_URLS": base_map, "PATH": ""},
+                    allowed_channels={"shop"},
+                    allowed_hosts={"127.0.0.1"},
+                )
+                try:
+                    core = Core(ctx)
+                    obs = await core.call(tool="ui.observe", target="shop:/voucher/PC-1")
+                    self.assertTrue(obs.success, obs.error)
+
+                    # Step 1 without confirm=1 must fail cleanly with dispatched=False and surface confirm field
+                    r1 = await core.call(
+                        tool="ui.act",
+                        target="shop:/voucher/PC-1",
+                        action="click",
+                        value=json.dumps({"form_requests": [
+                            {"path": "/approve", "method": "POST", "data": {"id": "PC-1"}},
+                            {"path": "/approve", "method": "POST", "data": {"id": "PC-2"}},
+                        ]}),
+                        expected_before=obs.data["state"],
+                        expected_after="screen_changed",
+                        operation_id="batch-no-confirm",
+                    )
+                    self.assertFalse(r1.success)
+                    self.assertEqual(r1.error.code, "VERIFY_FAILED")
+                    self.assertIn("confirm", r1.error.message)
+                    self.assertFalse(core.blocked)
+
+                    # Step 2 with confirm=1 returns HTTP 303 for both items and must succeed (no AttributeError!)
+                    r2 = await core.call(
+                        tool="ui.act",
+                        target="shop:/voucher/PC-1",
+                        action="click",
+                        value=json.dumps({"form_requests": [
+                            {"path": "/approve", "method": "POST", "data": {"id": "PC-1", "confirm": "1"}},
+                            {"path": "/approve", "method": "POST", "data": {"id": "PC-2", "confirm": "1"}},
+                        ]}),
+                        expected_before=obs.data["state"],
+                        expected_after="screen_changed",
+                        operation_id="batch-confirmed",
+                    )
+                    self.assertTrue(r2.success, r2.error)
+                    self.assertIn('"completed": 2', r2.data.get("api_response", ""))
+                    self.assertIn('"status": 303', r2.data.get("api_response", ""))
+                finally:
+                    ctx.cleanup()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 if __name__ == "__main__":
     unittest.main()

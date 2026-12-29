@@ -422,7 +422,13 @@ def _edit_xlsx(source, target, content):
 def _run_csv(operation, inputs, params):
     if not inputs:
         raise DataError("INVALID_INPUT", "this operation requires one CSV input")
-    path = _path(inputs[0])
+    att = _safe_att_path(inputs[0])
+    if att is not None:
+        path = att
+        _READ_SOURCES.add(inputs[0])
+    else:
+        path = _path(inputs[0])
+        _track_source(path)
     if path.suffix.lower() != ".csv":
         raise DataError("INVALID_INPUT", "operation requires a CSV input")
     header, rows = _csv(path)
@@ -1055,11 +1061,20 @@ def _run(args):
         if args.task == "transform":
             raise DataError("INVALID_INPUT", "transform requires params.code (Python code string assigning result)")
         if operation in ("read", "") and len(args.inputs) == 1 and args.inputs[0].lower().endswith(".xlsx"):
-            path = _path(args.inputs[0])
-            _track_source(path)
+            att = _safe_att_path(args.inputs[0])
+            if att is not None:
+                path = att
+                _READ_SOURCES.add(args.inputs[0])
+            else:
+                path = _path(args.inputs[0])
+                _track_source(path)
             archive, _, sheets = _xlsx(path)
             try:
-                return {"sheets": {name: {"rows": data[2][:_MAX_ROWS]} for name, data in sheets.items()}}
+                return {
+                    "sheet_names": list(sheets.keys()),
+                    "sheet_row_counts": {name: len(data[2]) for name, data in sheets.items()},
+                    "sheets": {name: {"rows": data[2][:_MAX_ROWS]} for name, data in sheets.items()},
+                }
             finally:
                 archive.close()
         if operation == "read" and len(args.inputs) == 1 and args.inputs[0].lower().endswith((".json", ".txt", ".log", ".md")):
@@ -1080,10 +1095,20 @@ def _run(args):
     if args.engine == "excel":
         if params.get("operation", "read") != "read" or len(args.inputs) != 1:
             raise DataError("INVALID_INPUT", "Excel run supports read of one workbook")
-        path = _path(args.inputs[0])
+        att = _safe_att_path(args.inputs[0])
+        if att is not None:
+            path = att
+            _READ_SOURCES.add(args.inputs[0])
+        else:
+            path = _path(args.inputs[0])
+            _track_source(path)
         archive, _, sheets = _xlsx(path)
         try:
-            return {"sheets": {name: {"rows": data[2][:_MAX_ROWS]} for name, data in sheets.items()}}
+            return {
+                "sheet_names": list(sheets.keys()),
+                "sheet_row_counts": {name: len(data[2]) for name, data in sheets.items()},
+                "sheets": {name: {"rows": data[2][:_MAX_ROWS]} for name, data in sheets.items()},
+            }
         finally:
             archive.close()
     if args.engine == "sql":
