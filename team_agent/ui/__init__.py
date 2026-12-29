@@ -42,7 +42,7 @@ def _form_post_key(channel: str, record_id: str, spec: dict) -> bytes | None:
         if not isinstance(jbody, dict) or not jbody:
             return None
         ep_low = endpoint.path.lower()
-        if not any(tok in ep_low for tok in ("/outbox", "/mail", "/messages", "/email")):
+        if not any(tok in ep_low for tok in ("/outbox", "/mail", "/messages", "/email", "/lines")):
             return None
         payload = (channel, endpoint.path, endpoint.query, json.dumps(jbody, sort_keys=True, ensure_ascii=False))
         return sha256(json.dumps(payload).encode()).digest()
