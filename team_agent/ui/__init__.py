@@ -256,7 +256,7 @@ async def handle(req: Request, ctx: Context) -> Result:
 
     # Act: verify preconditions before single-shot dispatch, then read back independently.
     if a.expected_before == a.expected_after:
-        return _fail(req.call_id, "INVALID_INPUT", "expected_before and expected_after must differ", retryable=False)
+        return _fail(req.call_id, "INVALID_INPUT", "expected_before and expected_after must differ (pass the observed page state as expected_before, NEVER 'screen_changed')", retryable=False)
     if a.operation_id in session.operations:
         return _fail(req.call_id, "INVALID_INPUT", f"duplicate operation_id {a.operation_id!r}", retryable=False)
     if a.target in session.pending_targets:

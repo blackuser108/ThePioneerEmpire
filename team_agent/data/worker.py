@@ -1050,6 +1050,8 @@ def _transform(inputs, params):
         msg = f"transform {type(exc).__name__}: {str(exc)[:160]}"
         if ("'dict' object has no attribute 'split'" in msg or "'dict' object has no attribute 'strip'" in msg or "slice(" in msg):
             msg += " (Hint: read_file/inputs on .csv returns {'header':[...],'rows':[...]} dict, on .xlsx returns {sheet:[[...]]} dict — use d['rows'] or d['Sheet1']!)"
+        elif "'str' object has no attribute 'get'" in msg:
+            msg += " (Hint: JSON list API responses are dicts like {'items':[...]} — iterate data['items'], NOT data directly!)"
         elif "'list' object has no attribute 'get'" in msg and "html_tables" in code:
             msg += " (Hint: html_tables(html) returns list of tables [[row1_cells], [row2_cells], ...], NOT dicts — index rows by integer r[0], r[1]!)"
         raise DataError("INVALID_INPUT", msg) from exc

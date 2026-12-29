@@ -2187,5 +2187,21 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(any("ctrl+1" in e and "y<=38" in e for e in errs), errs)
 
 
+    def test_hybrid_compact_pins_last_4_data_runs_on_hard_trim(self):
+        from team_agent.core.hybrid import RunState, TaskProfile
+        st = RunState(TaskProfile.parse("Xử lý thư tại http://shop.local:8080 và ghi `/app/output/answer.json`."))
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "instr"}]
+        for i in range(1, 5):
+            msgs.append({"role": "assistant", "content": f"step {i}", "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "data_run", "arguments": "{}"}}]})
+            msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": json.dumps({"success": True, "data": {"result": {"tag": f"MAIL_BATCH_{i}", "pad": "a" * 80}}})})
+        for j in range(5, 25):
+            msgs.append({"role": "assistant", "content": "obs " + ("b" * 300), "tool_calls": [{"id": f"o{j}", "type": "function", "function": {"name": "ui_observe", "arguments": "{}"}}]})
+            msgs.append({"role": "tool", "tool_call_id": f"o{j}", "content": json.dumps({"success": True, "data": {"state": f"page-{j}", "elements": [], "text": "x" * 200}})})
+        out = st.compact(msgs, force=True)
+        joined = " ".join(str(m.get("content", "")) for m in out)
+        for i in range(1, 5):
+            self.assertIn(f"MAIL_BATCH_{i}", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

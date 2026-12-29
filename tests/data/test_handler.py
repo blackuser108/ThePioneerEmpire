@@ -361,5 +361,14 @@ class DataHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(bad.success)
         self.assertIn("ALREADY parsed", bad.error.message)
 
+
+    async def test_transform_str_get_hint_for_dict_api_iteration(self):
+        bad = await self.call(
+            "data.run", engine="python", task="iter dict", inputs=[],
+            params={"operation": "transform", "code": "d = {'items': [{'id': 1}]}\nresult = [x.get('id') for x in d]"},
+        )
+        self.assertFalse(bad.success)
+        self.assertIn("data['items']", bad.error.message)
+
 if __name__ == "__main__":
     unittest.main()

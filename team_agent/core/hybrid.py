@@ -378,7 +378,7 @@ class RunState:
 
         # Leave ~5.6k headroom below 64K for _OPENAI_TOOLS schema (~1.5k) and max_tokens (4k/8k).
         est_tokens = sum(_msg_tokens(m) for m in trimmed)
-        threshold = 18_000 if force else 35_000
+        threshold = 18_000 if force else 42_000
         if est_tokens < threshold and (force or len(trimmed) < 160):
             return trimmed
 
@@ -415,7 +415,7 @@ class RunState:
                 )
                 if len(raw_r) >= 40:
                     last_data_runs.append(raw_r[:2500])
-        for dr in last_data_runs[-2:]:
+        for dr in last_data_runs[-4:]:
             pinned_parts.append(f"[data_run] {dr}")
         note = f"Written {sorted(self.written)}. Verified {sorted(self.verified)}. Outstanding {sorted((self.written | self.profile.outputs) - self.verified)}. Re-observe missing evidence."
         if pinned_parts:
