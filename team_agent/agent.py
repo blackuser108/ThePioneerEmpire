@@ -553,7 +553,12 @@ class TeamAgent(BaseAgent):
                                     if _cx >= 1245 and _cy <= 36:
                                         raise ValueError(
                                             f"({_cx},{_cy}) is the top-right window close (X) button — clicking it closes Chromium and destroys the session! "
-                                            "Use in-app links, browser tabs at TOP (y=12..34, x<1200), or alt+left instead."
+                                            "Use action='key' value='ctrl+1' to return to Tab 1, or in-app links / alt+left instead."
+                                        )
+                                    if _cy <= 38:
+                                        raise ValueError(
+                                            f"({_cx},{_cy}) is on the Chromium tab bar (y<=38) where tab close (X) buttons can destroy the browser session! "
+                                            "NEVER click browser tabs — use action='key' value='ctrl+1' (or 'ctrl+2'/'ctrl+tab') to switch tabs, 'alt+left' to go back, or click web content below y=85."
                                         )
                                     if _cy >= 685:
                                         if args["expected_before"] not in taskbar_warned or taskbar_clicks >= 2:
@@ -561,7 +566,7 @@ class TeamAgent(BaseAgent):
                                             raise ValueError(
                                                 f"({_cx},{_cy}) is on the OS taskbar (y>=685), NOT inside the web page or browser tabs! "
                                                 "Clicking the taskbar minimizes Chromium or launches desktop apps (e.g. LibreOffice). "
-                                                "Browser tabs are at TOP (y=12..34); scroll down ('600,400,6' or 'Page_Down') to reach lower web buttons; "
+                                                "Switch browser tabs with 'ctrl+1'/'ctrl+tab'; scroll down ('600,400,6' or 'Page_Down') to reach lower web buttons; "
                                                 "use in-app links or 'alt+left' to go back. Only retry y>=685 on a genuinely blank desktop with no browser open."
                                             )
                                         taskbar_clicks += 1

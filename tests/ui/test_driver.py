@@ -732,5 +732,73 @@ class DriverTransportTests(unittest.IsolatedAsyncioTestCase):
             srv.shutdown()
             srv.server_close()
 
+
+    async def test_web_reply_rejects_unobserved_hallucinated_recipient_email(self):
+        import http.server, threading, urllib.parse
+        posts = []
+        class _MailHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_GET(self):
+                html = (
+                    "<html><head><title>Thu M-401</title></head><body>"
+                    "<div>Tu: moi.thau@dautu-khach.vn</div>"
+                    + ("<div>Da gui</div>" if "sent=1" in self.path else "")
+                    + "<form method='POST' action='/erp'>"
+                    "<input type='hidden' name='m' value='thu'/>"
+                    "<input type='text' name='MOI[DEN]' value=''/>"
+                    "<input type='text' name='MOI[TRA_LOI]' value='M-401'/>"
+                    "<textarea name='MOI[NOI_DUNG]'></textarea>"
+                    "<button type='submit'>Gui</button></form></body></html>"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+            def do_POST(self):
+                raw = self.rfile.read(int(self.headers.get("Content-Length") or "0")).decode("utf-8")
+                posts.append(urllib.parse.parse_qs(raw))
+                self.send_response(303)
+                self.send_header("Location", "/erp?m=thu&id=M-401&sent=1")
+                self.end_headers()
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MailHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            base_map = json.dumps({"mail": f"http://127.0.0.1:{srv.server_address[1]}"})
+            ctx = SubprocessDriverContext(
+                env_overrides={"TEAM_WEB_BASE_URLS": base_map, "PATH": ""},
+                allowed_channels={"mail"}, allowed_hosts={"127.0.0.1"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="mail:/erp?m=thu&id=M-401")
+                self.assertTrue(obs.success, obs.error)
+                bad = await core.call(
+                    tool="ui.act", target="mail:/erp?m=thu&id=M-401", action="click",
+                    value=json.dumps({"path": "/erp", "method": "POST", "data": {
+                        "m": "thu", "MOI[DEN]": "mai.thau@khach.vn", "MOI[TRA_LOI]": "M-401", "MOI[NOI_DUNG]": "ok"
+                    }}),
+                    expected_before=obs.data["state"], expected_after="screen_changed", operation_id="rep-typo",
+                )
+                self.assertFalse(bad.success)
+                self.assertEqual(bad.error.code, "INVALID_INPUT")
+                self.assertIn("moi.thau@dautu-khach.vn", bad.error.message)
+                self.assertEqual(len(posts), 0)
+
+                good = await core.call(
+                    tool="ui.act", target="mail:/erp?m=thu&id=M-401", action="click",
+                    value=json.dumps({"path": "/erp", "method": "POST", "data": {
+                        "m": "thu", "MOI[DEN]": "moi.thau@dautu-khach.vn", "MOI[TRA_LOI]": "M-401", "MOI[NOI_DUNG]": "ok"
+                    }}),
+                    expected_before=obs.data["state"], expected_after="screen_changed", operation_id="rep-ok",
+                )
+                self.assertTrue(good.success, good.error)
+                self.assertEqual(len(posts), 1)
+            finally:
+                ctx.cleanup()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 if __name__ == "__main__":
     unittest.main()

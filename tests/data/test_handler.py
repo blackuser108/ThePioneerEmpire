@@ -338,5 +338,28 @@ class DataHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_att.data["result"]["header"], ["sku", "qty"])
         self.assertEqual(r_att.data["result"]["rows"], [["A", "5"]])
 
+
+    async def test_list_files_missing_optional_dir_returns_empty_and_urllib_parse_and_read_file_hint(self):
+        self.write_csv("a.csv", "k,v\n1,2\n")
+        r = await self.call(
+            "data.run", engine="python", task="scan", inputs=["/app/files/a.csv"],
+            params={"operation": "transform", "code": (
+                "import urllib.parse\n"
+                "result = {'files': list_files('/app/files/'), 'missing': list_files('/app/chia_se/'), "
+                "'q': urllib.parse.quote('a b.pdf')}"
+            )},
+        )
+        self.assertTrue(r.success, r.error)
+        self.assertEqual(r.data["result"]["value"]["missing"], [])
+        self.assertEqual(r.data["result"]["value"]["q"], "a%20b.pdf")
+
+        # Calling read_file(inputs[0]) on already-parsed dict gives clear hint
+        bad = await self.call(
+            "data.run", engine="python", task="bad read_file", inputs=["/app/files/a.csv"],
+            params={"operation": "transform", "code": "result = read_file(inputs[0])"},
+        )
+        self.assertFalse(bad.success)
+        self.assertIn("ALREADY parsed", bad.error.message)
+
 if __name__ == "__main__":
     unittest.main()

@@ -27,6 +27,10 @@ class _UiSession:
     posted_forms: set[bytes] = field(default_factory=set)
     last_post_actions: dict[str, set[str]] = field(default_factory=dict)
     last_post_state: dict[str, str] = field(default_factory=dict)
+    observed_emails: set[str] = field(default_factory=set)
+
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
 _SESSIONS: WeakKeyDictionary[object, _UiSession] = WeakKeyDictionary()
@@ -215,6 +219,7 @@ async def handle(req: Request, ctx: Context) -> Result:
             session.pending_targets.pop(a.target, None)
         obs_data: dict = {"state": state, "elements": elements}
         if isinstance(raw.get("text"), str) and raw["text"].strip():
+            session.observed_emails.update(m.lower() for m in _EMAIL_RE.findall(raw["text"]))
             obs_data["text"] = redact(raw["text"])[:14000]
         if channel in ("gui.local", "xvfb") and isinstance(raw.get("path"), str) and raw["path"].startswith(("/tmp/", "/app/")):
             obs_data["screenshot_path"] = raw["path"]
@@ -281,6 +286,9 @@ async def handle(req: Request, ctx: Context) -> Result:
         return _fail(req.call_id, "STATE_CHANGED", f"target already in expected_after state {pre_state!r}", retryable=False)
     last_post_st = session.last_post_state.get(a.target)
     pre_text = pre_raw.get("text") if isinstance(pre_raw.get("text"), str) else ""
+    page_emails = {m.lower() for m in _EMAIL_RE.findall(pre_text)} if pre_text else set()
+    if page_emails:
+        session.observed_emails.update(page_emails)
     web_text_match = (
         channel in ("shop", "erp", "mail", "web")
         and bool(pre_text)
@@ -354,6 +362,11 @@ async def handle(req: Request, ctx: Context) -> Result:
                 recip_f = next((str(fdata[k]).strip().lower() for k in ("to", "to_addr", "toAddr", "MOI[DEN]", "nguoi_nhan", "recipient")
                                 if isinstance(fdata.get(k), str) and fdata[k].strip()), None)
                 if rep_f and recip_f:
+                    if page_emails and recip_f not in session.observed_emails:
+                        return _fail(
+                            req.call_id, "INVALID_INPUT",
+                            f"Recipient email {recip_f!r} in form_requests[{idx_f}] was not seen on any observed page — observed address(es) here: {sorted(page_emails)[:8]}. Copy the sender address verbatim!",
+                        )
                     rk = f"{channel}:{recip_f}:{rep_f}"
                     if rk in session.replied or rk in seen_brep:
                         return _fail(req.call_id, "STATE_CHANGED",
@@ -417,6 +430,11 @@ async def handle(req: Request, ctx: Context) -> Result:
                 recip = next((str(src[k]).strip().lower() for k in ("to", "to_addr", "toAddr", "MOI[DEN]", "nguoi_nhan", "recipient")
                               if isinstance(src.get(k), str) and src[k].strip()), None)
                 if rep and recip:
+                    if page_emails and recip not in session.observed_emails:
+                        return _fail(
+                            req.call_id, "INVALID_INPUT",
+                            f"Recipient email {recip!r} was not seen on any observed page — observed address(es) here: {sorted(page_emails)[:8]}. Copy the sender address verbatim!",
+                        )
                     reply_id = f"{channel}:{recip}:{rep}"
                     if reply_id in session.replied:
                         return _fail(req.call_id, "STATE_CHANGED",

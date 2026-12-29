@@ -690,6 +690,8 @@ def _safe_att_path(raw):
 
 
 def _transform_input(raw):
+    if isinstance(raw, (dict, list)):
+        raise DataError("INVALID_INPUT", "read_file() expects a file path string — inputs[0] is ALREADY parsed data, use inputs[0] directly without read_file()")
     att = _safe_att_path(raw)
     if att is not None:
         path = att
@@ -732,7 +734,12 @@ def _transform_input(raw):
 
 
 def _list_files_ro(dir_path):
-    res = _run_linux("list", [dir_path], {"recursive": True})
+    try:
+        res = _run_linux("list", [dir_path], {"recursive": True})
+    except DataError as exc:
+        if "does not exist" in str(exc):
+            return []
+        raise
     return [e["name"] for e in res["entries"] if not e.get("directory")]
 
 
@@ -782,6 +789,7 @@ _METHODS = set("""
     insert remove reverse clear value loads dumps fromisoformat
     sha256 md5 hexdigest encode decode b64decode b64encode
     fromstring find findall findtext iter attrib text tag
+    parse quote quote_plus unquote unquote_plus urlencode urlsplit urljoin
 """.split())
 class _TableParser(HTMLParser):
     def __init__(self):
@@ -860,7 +868,7 @@ def _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024):
                 raise ValueError("web response exceeds size limit")
             return data, ctype, cdisp
     except urllib.error.HTTPError as exc:
-        raise ValueError(f"HTTP {exc.code} for {parsed.path}") from exc
+        raise ValueError(f"HTTP {exc.code} for {parsed.path}" + (" (check /assets/app.js or observed HTML links once for exact URLs instead of guessing)" if exc.code == 404 else "")) from exc
 
 
 def _web_get(url):
@@ -970,7 +978,7 @@ def _transform(inputs, params):
             if soft == resource.RLIM_INFINITY or soft > limit:
                 resource.setrlimit(key, (limit, hard))
     try:
-        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal", "csv", "unicodedata", "string", "functools", "copy", "gzip", "io", "html", "html.parser", "hashlib", "xml.etree.ElementTree", "base64"})
+        _SAFE_MODS = frozenset({"math", "datetime", "re", "json", "collections", "itertools", "statistics", "decimal", "csv", "unicodedata", "string", "functools", "copy", "gzip", "io", "html", "html.parser", "hashlib", "xml.etree.ElementTree", "base64", "urllib.parse"})
         tree = ast.parse(code)
         defined_funcs = set()
         imported_names = set()
@@ -1006,7 +1014,7 @@ def _transform(inputs, params):
                         isinstance(node.func, ast.Name) and (node.func.id in _BUILTINS or node.func.id in defined_funcs or node.func.id in imported_names)):
                     fname = node.func.id if isinstance(node.func, ast.Name) else type(node.func).__name__
                     raise DataError("INVALID_INPUT", f"unsupported transform function: {fname} (use inputs[0], read_file('/app/...'), read_file('/tmp/web_att_...'), or web_get(url) for XML/HTML)")
-        _RUNTIME_SAFE_MODS = _SAFE_MODS | frozenset({"_strptime", "time", "locale", "calendar", "_locale", "zlib", "_compression", "encodings", "encodings.utf_8", "encodings.latin_1", "encodings.ascii", "xml", "xml.etree", "_hashlib", "_elementtree", "pyexpat"})
+        _RUNTIME_SAFE_MODS = _SAFE_MODS | frozenset({"_strptime", "time", "locale", "calendar", "_locale", "zlib", "_compression", "encodings", "encodings.utf_8", "encodings.latin_1", "encodings.ascii", "xml", "xml.etree", "_hashlib", "_elementtree", "pyexpat", "urllib"})
         def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
             if level != 0 or name not in _RUNTIME_SAFE_MODS:
                 raise ImportError(f"import not allowed: {name}")

@@ -1540,7 +1540,7 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
             return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
 
         # Alternating (411,416) <-> (100,22) with a brand-new screen hash every turn (like opening extra PDF tabs)
-        clicks = [("411,416", "s0"), ("100,22", "s1"), ("412,415", "s2"), ("99,23", "s3"), ("411,416", "s4")]
+        clicks = [("411,416", "s0"), ("100,122", "s1"), ("412,415", "s2"), ("99,123", "s3"), ("411,416", "s4")]
         responses = [resp("r0", calls=[mkc("c0", "ui_observe", {"target": "gui.local:desktop"})])] + [
             resp(f"r{i}", calls=[mkc(f"c{i}", "ui_act", {
                 "target": "gui.local:desktop", "action": "click", "value": xy,
@@ -2127,6 +2127,65 @@ class D5AutoHardeningTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(r2.success)
         self.assertEqual(r2.error.code, "STATE_CHANGED")
         self.assertEqual(len(calls), 1)
+
+
+    async def test_gui_local_blocks_chromium_tab_bar_clicks_y_le_38(self):
+        from types import SimpleNamespace
+        from team_agent.agent import TeamAgent
+        from team_agent.contracts import Result
+        from team_agent.core import Core
+
+        instr = "Mở hộp thư trên Chromium tại http://gui.local:8000 để xử lý và ghi `/app/output/answer.json`."
+        def resp(rid, calls=None, content=None):
+            return SimpleNamespace(
+                id=rid, model="fake-model", usage=SimpleNamespace(total_tokens=10),
+                choices=[SimpleNamespace(
+                    finish_reason="tool_calls" if calls else "stop",
+                    message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+                )],
+            )
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        responses = [
+            resp("r1", calls=[mkc("c1", "ui_observe", {"target": "gui.local:desktop"})]),
+            resp("r2", calls=[mkc("c2", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": "250,23",
+                "expected_before": "gui.local|screen:aaa", "expected_after": "screen_changed", "operation_id": "op-tab",
+            })]),
+            resp("r3", content="done"),
+        ]
+        executed = []
+        class FakeGW:
+            def __init__(self): self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs): return responses.pop(0) if responses else resp("r-end", content="done")
+        class FakeEnv:
+            async def exec(self, command, timeout_sec): return 0, "", ""
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                executed.append(req.args.value)
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": "gui.local|screen:bbb",
+                                    "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:aaa", "page_state": "gui.local|screen:aaa", "elements": []},
+                          evidence=["ok"], error=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            gw = FakeGW()
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: gw
+            agent.model_name = "fake-model"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"ui": fake_ui}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "fake-model"}, clear=False):
+                await agent.run(instr, FakeEnv(), SimpleNamespace())
+            self.assertEqual(executed, [])
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            errs = [str(e.get("result", "")) for e in evs if e.get("type") == "tool"]
+            self.assertTrue(any("ctrl+1" in e and "y<=38" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()
