@@ -383,6 +383,42 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(slp.await_args_list[0].args[0], 1.0)
         self.assertLessEqual(adapter._model_cooldown["v-pro"] - t0, 11.0)
 
+    async def test_api_timeout_rotates_through_all_three_models_without_skipping_vflash(self):
+        class APITimeoutError(Exception):
+            pass
+
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if kwargs["model"] in ("v-swift", "v-pro"):
+                raise APITimeoutError("hung")
+            return _ok_resp("ok-vflash-3rd", model="v-flash")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _ = self._adapter(gw, model="v-swift")
+        # Simulate v-flash having an older consec_429=1 whose cooldown already expired!
+        adapter._consec_429["v-flash"] = 1
+        adapter._model_cooldown["v-flash"] = time.monotonic() - 1.0
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            resp = await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=256)
+        self.assertEqual(resp.id, "ok-vflash-3rd")
+        self.assertEqual(seen, ["v-swift", "v-pro", "v-flash"])
+
+    def test_web_download_rejects_mistaken_destination_path_second_argument(self):
+        from team_agent.data.worker import WORKER
+        ns = {}
+        # Compile & inspect _web_download guard directly
+        import ast
+        tree = ast.parse(WORKER)
+        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_web_download")
+        mod = ast.Module(body=[fn], type_ignores=[])
+        exec(compile(mod, "<worker>", "exec"), ns)
+        with self.assertRaises(ValueError) as cm:
+            ns["_web_download"]("http://mail.local:8080/tep/a.pdf", "/app/output/a.pdf")
+        self.assertIn("RETURNS the saved", str(cm.exception))
+
     async def test_doc_extract_surfaces_exact_pdf_page_count_on_range_error(self):
         class FakeCtx:
             async def exec(self, command, timeout_ms):

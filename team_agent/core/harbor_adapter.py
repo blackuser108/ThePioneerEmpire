@@ -268,6 +268,7 @@ class HarborAdapter:
             # calls use the shared cooldown to select a healthy model independently.
             retry_after = {}
             bumped_429 = set()
+            call_errs = {}
             for attempt, delay in enumerate((1.0, 2.0, 3.5, 5.5, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, None)):
                 left = self.remaining_ms()
                 if left <= 0:
@@ -347,6 +348,8 @@ class HarborAdapter:
                     _is_transient = (name in _transient) or (_status in (429, 500, 502, 503, 504))
                     if not _is_429 and _is_transient:
                         non_429_errors += 1
+                        _err_m = kwargs.get("model", active_model)
+                        call_errs[_err_m] = call_errs.get(_err_m, 0) + 1
                     retryable = _is_429 or (_is_transient and non_429_errors <= 4)
                     if retryable and delay is not None:
                         wait = delay
@@ -419,13 +422,16 @@ class HarborAdapter:
                         ):
                             candidates = [m for m in fallbacks if m != cur_model] or list(fallbacks)
                             candidates.sort(key=lambda m: (
+                                call_errs.get(m, 0),
                                 1 if self._model_cooldown.get(m, 0.0) > now_r else 0,
                                 self._consec_429.get(m, 0),
                                 max(0.0, retry_after.get(m, 0.0) - now_r),
                                 _fallback_sort_key(m, has_img=has_img),
                             ))
                             kwargs["model"] = candidates[0]
-                            if kwargs["model"] != cur_model and self._model_cooldown.get(kwargs["model"], 0.0) <= now_r:
+                            if (kwargs["model"] != cur_model
+                                    and call_errs.get(kwargs["model"], 0) == 0
+                                    and self._model_cooldown.get(kwargs["model"], 0.0) <= now_r):
                                 wait = min(wait, random.uniform(0.35, 0.75))
                         wait = max(wait, retry_after.get(kwargs["model"], 0.0) - now_r)
                         if rem_ms > (wait + 8) * 1000:

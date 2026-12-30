@@ -889,6 +889,8 @@ def _web_get(url, params=None, headers=None, timeout=15.0):
 
 
 def _web_download(url, params=None, headers=None, timeout=15.0):
+    if isinstance(params, str):
+        raise ValueError("web_download(url) takes ONLY 1 argument (url) and RETURNS the saved '/tmp/web_att_<hash>.<ext>' path — capture its return value: p = web_download(url)")
     data, ctype, cdisp = _web_fetch_bytes(url, max_bytes=_MAX_FILE, params=params, headers=headers, timeout=timeout)
     ct = ctype.lower()
     hint = (url + " " + cdisp).lower()
