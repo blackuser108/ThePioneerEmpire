@@ -378,7 +378,7 @@ class RunState:
 
         # Leave ~5.6k headroom below 64K for _OPENAI_TOOLS schema (~1.5k) and max_tokens (4k/8k).
         est_tokens = sum(_msg_tokens(m) for m in trimmed)
-        threshold = 18_000 if force else 42_000
+        threshold = 18_000 if force else 26_000
         if est_tokens < threshold and (force or len(trimmed) < 160):
             return trimmed
 
@@ -417,11 +417,13 @@ class RunState:
                     last_data_runs.append(raw_r[:2500])
         for dr in last_data_runs[-4:]:
             pinned_parts.append(f"[data_run] {dr}")
-        note = f"Written {sorted(self.written)}. Verified {sorted(self.verified)}. Outstanding {sorted((self.written | self.profile.outputs) - self.verified)}. Re-observe missing evidence."
+        done_ops = sorted(self.actions)[-25:]
+        ops_str = f" Completed ops (DO NOT repeat): {done_ops}." if done_ops else ""
+        note = f"Written {sorted(self.written)}. Verified {sorted(self.verified)}. Outstanding {sorted((self.written | self.profile.outputs) - self.verified)}.{ops_str} Re-observe missing evidence."
         if pinned_parts:
-            pinned_blob = "\n".join(pinned_parts)[:(8500 if force else 20000)]
+            pinned_blob = "\n".join(pinned_parts)[:(8500 if force else 16000)]
             note += "\nPinned earlier facts (do NOT re-extract):\n" + pinned_blob
-        tail_sizes = (12, 8, 4, 2) if force else (28,)
+        tail_sizes = (12, 8, 4, 2) if force else (20,)
         result = trimmed
         for tail in tail_sizes:
             index = max(2, len(trimmed) - tail)

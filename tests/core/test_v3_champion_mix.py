@@ -622,5 +622,27 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
                 await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=256)
         self.assertEqual(seen, ["v-pro"])
 
+
+    def test_compact_triggers_at_26k_and_preserves_completed_ops_in_note(self):
+        from team_agent.core.hybrid import RunState, TaskProfile
+        prof = TaskProfile.parse("Duyệt trên http://shop.local:8080/erp và ghi /app/output/answer.json")
+        st = RunState(prof)
+        st.actions.update({"close_yc1671", "close_yc1675", "apply_promo_57398"})
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "usr"}]
+        for i in range(45):
+            tid = f"t{i}"
+            msgs.append({"role": "assistant", "content": f"Step {i} " + ("x" * 700), "tool_calls": [
+                {"id": tid, "type": "function", "function": {"name": "data_run", "arguments": "{}"}}
+            ]})
+            msgs.append({"role": "tool", "tool_call_id": tid, "content": json.dumps({
+                "success": True, "data": {"result": {"row": i, "payload": "z" * 1600}}
+            })})
+        out = st.compact(msgs)
+        self.assertLess(len(out), len(msgs))
+        note = out[2]["content"]
+        self.assertIn("Completed ops (DO NOT repeat)", note)
+        self.assertIn("close_yc1671", note)
+        self.assertIn("apply_promo_57398", note)
+
 if __name__ == "__main__":
     unittest.main()
