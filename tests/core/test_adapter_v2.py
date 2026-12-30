@@ -145,7 +145,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         async def create(**kwargs):
             seen.append(kwargs["model"])
             if len(seen) <= 2:
-                raise RateLimitError(retry_after=10 if len(seen) == 1 else 2)
+                raise RateLimitError(retry_after=16 if len(seen) == 1 else 2)
             return _ok_resp("recovered")
 
         gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
@@ -154,7 +154,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as sleep:
             await adapter.complete([{"role": "user", "content": "text"}], max_tokens=256)
         if seen[2] == "v-pro":
-            self.assertGreaterEqual(sum(a.args[0] for a in sleep.await_args_list), 9.9)
+            self.assertGreaterEqual(sum(a.args[0] for a in sleep.await_args_list), 15.9)
         else:
             self.assertGreaterEqual(sleep.await_args_list[-1].args[0], 2)
 
@@ -201,7 +201,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
 
         async def create(**kwargs):
             seen.append(dict(kwargs))
-            if len(seen) <= 3:
+            if len(seen) <= 2:
                 raise RateLimitError("429", retry_after=1)
             return _ok_resp("r-fb", model=None, tokens=50)
 
@@ -209,10 +209,10 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         adapter, _, trace = self._adapter(gw, model="v-pro", limit=100_000)
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=256)
-        # V3.0 retains v-pro on attempt 0 & 1 of a fresh 429, then rotates to v-flash (not v-swift).
-        self.assertEqual([s["model"] for s in seen], ["v-pro", "v-pro", "v-pro", "v-flash"])
+        # V3.1 retains v-pro once on attempt 0 of a fresh 429, then rotates to v-flash (not v-swift).
+        self.assertEqual([s["model"] for s in seen], ["v-pro", "v-pro", "v-flash"])
         self.assertEqual(seen[0].get("reasoning_effort"), "low")
-        self.assertNotIn("reasoning_effort", seen[3])
+        self.assertNotIn("reasoning_effort", seen[2])
         import json, pathlib
         events = json.loads((pathlib.Path(trace.path)).read_text("utf-8"))["events"]
         model_ev = next(e for e in events if e["type"] == "model")
@@ -387,7 +387,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             # Simulate the next turn after the cooldown rather than retrying during it.
             adapter._model_cooldown["v-pro"] = time.monotonic() - 1
             await adapter.complete([{"role": "user", "content": "burst2"}], max_tokens=128)
-            self.assertEqual(seen, ["v-pro", "v-pro", "v-pro", "v-flash", "v-pro", "v-flash"])
+            self.assertEqual(seen, ["v-pro", "v-pro", "v-flash", "v-pro", "v-flash"])
             cd_after_2 = adapter._model_cooldown["v-pro"] - t0
             self.assertGreaterEqual(cd_after_2, 14.5)
 
@@ -606,10 +606,10 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             t0 = time.monotonic()
             resp = await adapter.complete([{"role": "user", "content": "burst"}], max_tokens=128)
             self.assertEqual(resp.id, "ok-after-burst")
-            # Even though v-pro was retried multiple times inside this single burst, streak <= 1
+            # Even though v-pro was retried inside this single burst, streak <= 1 and cooldown <= 46s (minute boundary)
             self.assertLessEqual(adapter._consec_429.get("v-pro", 0), 1)
             if "v-pro" in adapter._model_cooldown:
-                self.assertLess(adapter._model_cooldown["v-pro"] - t0, 20.0)
+                self.assertLessEqual(adapter._model_cooldown["v-pro"] - t0, 46.0)
 
 if __name__ == "__main__":
     unittest.main()

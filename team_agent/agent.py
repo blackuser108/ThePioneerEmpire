@@ -649,6 +649,9 @@ class TeamAgent(BaseAgent):
                                         "STOP repeating these coordinates — use Ctrl+F for HTML text links, or return to the main Inbox/list page and scroll down to find the compose/action form."
                                     )
                                 if (len(recent_gui_clicks) >= 3
+                                        and (str(args["target"]).startswith("gui.local")
+                                             or visited_screens.get(args["expected_before"], 0) >= 2
+                                             or all(abs(_cx - _rx) <= 35 for _rx, _ry in recent_gui_clicks[-3:]))
                                         and all(abs(_cy - _ry) <= 6 and abs(_cx - _rx) <= 130 for _rx, _ry in recent_gui_clicks[-3:])):
                                     raise ValueError(
                                         f"SAME-Y CLICK LOOP: your last 3 clicks all stayed on y≈{_cy} ({recent_gui_clicks[-3:]}) without navigating! "

@@ -48,13 +48,13 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
         budget = TokenBudget(limit=limit, context_limit=64_000)
         return HarborAdapter(None, gateway, model, time.monotonic() + 200, budget, trace), trace
 
-    async def test_vpro_retains_on_brief_429_and_clears_cooldown_on_recovery(self):
+    async def test_vpro_clock_aligned_near_minute_rollover_waits_once_and_recovers(self):
         seen = []
 
         async def create(**kwargs):
             seen.append(kwargs["model"])
-            if len(seen) <= 2:
-                raise _RL429("429", retry_after=1, extra_headers={
+            if len(seen) == 1:
+                raise _RL429("429", extra_headers={
                     "x-ratelimit-remaining-requests": "0",
                     "x-request-id": "req-abc",
                     "authorization": "Bearer SECRET_MUST_NOT_LOG",
@@ -63,20 +63,105 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
 
         gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         adapter, trace = self._adapter(gw)
+        # 52.0s into the minute -> 8.5s until next minute bucket reset!
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}), \
+                patch("team_agent.core.harbor_adapter.time.time", return_value=1700000032.0), \
                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as slp:
             resp = await adapter.complete([{"role": "user", "content": "solve"}], max_tokens=256)
         self.assertEqual(resp.id, "ok-vpro")
-        self.assertEqual(seen, ["v-pro", "v-pro", "v-pro"])
+        self.assertEqual(seen, ["v-pro", "v-pro"])
         self.assertEqual(adapter._consec_429.get("v-pro"), 0)
         self.assertNotIn("v-pro", adapter._model_cooldown)
-        self.assertGreaterEqual(slp.await_args_list[0].args[0], 2.5)
-        self.assertGreaterEqual(slp.await_args_list[1].args[0], 6.0)
+        self.assertGreaterEqual(slp.await_args_list[0].args[0], 8.0)
         raw_trace = Path(trace.path).read_text(encoding="utf-8")
         self.assertNotIn("SECRET_MUST_NOT_LOG", raw_trace)
         err_ev = next(e for e in json.loads(raw_trace)["events"] if e["type"] == "model_error")
         self.assertEqual(err_ev["status_code"], 429)
         self.assertEqual(err_ev["rate_limit_headers"]["x-request-id"], "req-abc")
+
+    async def test_vpro_mid_minute_429_cools_to_minute_boundary_and_rotates_to_vflash(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if kwargs["model"] == "v-pro":
+                raise _RL429("429")
+            return _ok_resp("ok-flash", model="v-flash")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _ = self._adapter(gw)
+        # 20s into the minute -> 40.5s until reset: retries v-pro once after ~1.5s, then cools ~40.5s and uses v-flash.
+        t0 = time.monotonic()
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}), \
+                patch("team_agent.core.harbor_adapter.time.time", return_value=1700000000.0), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as slp:
+            resp = await adapter.complete([{"role": "user", "content": "mid"}], max_tokens=256)
+        self.assertEqual(resp.id, "ok-flash")
+        self.assertEqual(seen, ["v-pro", "v-pro", "v-flash"])
+        self.assertGreaterEqual(slp.await_args_list[0].args[0], 1.5)
+        self.assertLess(slp.await_args_list[0].args[0], 4.0)
+        self.assertGreaterEqual(adapter._model_cooldown["v-pro"] - t0, 38.0)
+        self.assertLessEqual(adapter._model_cooldown["v-pro"] - t0, 46.0)
+
+    async def test_api_timeout_error_rotates_immediately_to_vflash_on_attempt_zero(self):
+        class APITimeoutError(Exception):
+            pass
+
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if kwargs["model"] == "v-pro":
+                raise APITimeoutError("timed out")
+            return _ok_resp("ok-fast-flash", model="v-flash")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _ = self._adapter(gw)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            resp = await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=256)
+        self.assertEqual(resp.id, "ok-fast-flash")
+        self.assertEqual(seen, ["v-pro", "v-flash"])
+
+    async def test_same_y_allows_horizontal_sheet_tabs_on_fresh_screens(self):
+        instr = "Mở LibreOffice Calc trên xvfb:99:current và duyệt đơn."
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        # 4 clicks on bottom horizontal sheet tabs (y=753) with distinct X coordinates and fresh screens -> ALL allowed!
+        clicks = [("58,753", "s0"), ("143,753", "s1"), ("220,753", "s2"), ("40,753", "s3")]
+        responses = [_ok_resp("r0", calls=[mkc("c0", "ui_observe", {"target": "xvfb:99:current"})])] + [
+            _ok_resp(f"r{i}", calls=[mkc(f"c{i}", "ui_act", {
+                "target": "xvfb:99:current", "action": "click", "value": xy,
+                "expected_before": f"window:1|screen:{sh}", "expected_after": "screen_changed", "operation_id": f"op{i}",
+            })])
+            for i, (xy, sh) in enumerate(clicks, 1)
+        ] + [_ok_resp("r-end", content="done")]
+        dispatched = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else _ok_resp("r-stop", content="done")
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                dispatched.append(req.args.operation_id)
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": f"window:1|screen:s{len(dispatched)}",
+                                    "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "window:1|screen:s0", "elements": [{"id": "d", "role": "window", "text": "x"}]},
+                          evidence=["ok"], error=None)
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "v-pro"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"ui": fake_ui}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+                await agent.run(instr, SimpleNamespace(), SimpleNamespace())
+        self.assertEqual(dispatched, ["op1", "op2", "op3", "op4"])
 
     async def test_fallback_sort_key_always_prefers_vflash_over_vswift(self):
         for has_img in (False, True):

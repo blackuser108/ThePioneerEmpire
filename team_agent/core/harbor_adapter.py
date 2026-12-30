@@ -374,13 +374,18 @@ class HarborAdapter:
                                 bumped_429.add(cur_model)
                                 self._consec_429[cur_model] = self._consec_429.get(cur_model, 0) + 1
                             streak = self._consec_429.get(cur_model, 1)
-                        # Retain v-pro across brief bursts (up to 2 retries: ~2.5s then ~6.0s)
-                        # instead of downgrading to weaker models on the very first 429.
-                        _pro_wait = 2.5 if attempt == 0 else 6.0
+                        # Clock-aligned v-pro 429 retention: VNPT v-pro RPM/TPM resets at the
+                        # 60s minute boundary without sending Retry-After.
+                        # - If <=16s to the next minute boundary: wait once for the clean bucket.
+                        # - If mid-minute (>16s left): retry v-pro once after 1.5s (brief dip);
+                        #   if still 429, cool v-pro until the minute rollover (<=45s) and switch to v-flash.
+                        sec_to_min = 60.5 - (time.time() % 60.0)
+                        _near_reset = sec_to_min <= 16.0
+                        _pro_wait = sec_to_min if _near_reset else 1.5
                         _retain_pro = (
                             _is_429 and _is_pro
                             and streak <= 1
-                            and attempt < 2
+                            and attempt == 0
                             and (ra_sec is None or ra_sec < 15.0)
                             and rem_ms > int((max(wait, _pro_wait) + 25) * 1000)
                         )
@@ -388,8 +393,11 @@ class HarborAdapter:
                             wait = max(wait, _pro_wait)
                         elif _is_429:
                             if _is_pro:
-                                _pro_cds = (10.0, 15.0, 25.0, 45.0, 65.0, 90.0)
-                                base_cd = _pro_cds[min(max(streak - 1, 0), len(_pro_cds) - 1)]
+                                if streak <= 1:
+                                    base_cd = min(45.0, max(10.0, sec_to_min))
+                                else:
+                                    _pro_cds = (15.0, 25.0, 45.0, 65.0, 90.0)
+                                    base_cd = _pro_cds[min(max(streak - 2, 0), len(_pro_cds) - 1)]
                             else:
                                 base_cd = min(60.0, 8.0 * (2 ** min(streak - 1, 3)))
                             self._model_cooldown[cur_model] = now_r + max(ra_sec or 0.0, wait, base_cd)
@@ -401,7 +409,7 @@ class HarborAdapter:
                         )
                         if fallbacks and _is_transient and not _retain_pro and (
                             attempt >= 1
-                            or name in ("APIConnectionError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError")
+                            or name in ("APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError")
                             or _status in (500, 502, 503, 504)
                             or (_is_429 and (
                                 ready_alternative or self._consec_429.get(cur_model, 0) >= 2
