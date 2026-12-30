@@ -132,12 +132,19 @@ def _tool_arguments(tool, raw):
         if not isinstance(params, dict):
             params = {}
             args["params"] = params
-        for k in ("operation", "code", "values", "query", "items", "pattern", "recursive"):
+        for k in ("operation", "code", "script", "values", "query", "items", "pattern", "recursive"):
             if k in args:
                 val_k = args.pop(k)
                 params.setdefault(k, val_k)
+        if args.get("engine") == "python":
+            if "script" in params and not params.get("code"):
+                params["code"] = params.pop("script")
+            if "code" in params and not params.get("operation"):
+                params["operation"] = "transform"
         if "inputs" not in args:
             args["inputs"] = []
+        elif isinstance(args.get("inputs"), list):
+            args["inputs"] = [x for x in args["inputs"] if not (isinstance(x, str) and not x.strip())]
         if not args.get("task"):
             args["task"] = str(params.get("operation", "run"))
     path, content = args.get("path"), args.get("content")
@@ -192,6 +199,15 @@ def _tool_arguments(tool, raw):
             args["uncertain"] = []
         if "observed" not in args or args["observed"] is None:
             args["observed"] = {}
+        if isinstance(args.get("evidence"), str) and args["evidence"].lstrip().startswith("["):
+            try:
+                ev_parsed = json.loads(args["evidence"])
+                if isinstance(ev_parsed, list) and all(isinstance(x, str) for x in ev_parsed):
+                    args["evidence"] = ev_parsed
+            except ValueError:
+                pass
+        if "content" in args and "expected" in args:
+            args.pop("content", None)
         if isinstance(args.get("artifact"), str):
             art = args["artifact"]
             if art.startswith("file:/app/"):
@@ -242,7 +258,7 @@ class TeamAgent(BaseAgent):
         return "the-pioneer-empire"
 
     def version(self):
-        return "2.1"
+        return "2.3"
 
     async def setup(self, environment):
         if BaseAgent is object:
@@ -289,9 +305,13 @@ class TeamAgent(BaseAgent):
             raise RuntimeError("Harbor did not provide a per-task logs_dir")
 
         started = time.monotonic()
-        deadline = started + 600
+        deadline = started + 580
         trajectory = Trajectory(logs_dir)
-        budget = TokenBudget(limit=350_000, context_limit=128_000 if "flash" in model.lower() else 64_000)
+        try:
+            tok_limit = max(50_000, int(os.environ.get("TEAM_TOKEN_LIMIT", "600000")))
+        except ValueError:
+            tok_limit = 600_000
+        budget = TokenBudget(limit=tok_limit, context_limit=128_000 if "flash" in model.lower() else 64_000)
         async with AsyncExitStack() as stack:
             if hasattr(connection, "chat"):
                 client = connection
@@ -316,24 +336,46 @@ class TeamAgent(BaseAgent):
                                    "elapsed_ms": int((time.monotonic() - started) * 1000),
                                    "remaining_tokens": budget.remaining})
                 return status
+        from .core.domain_hints import for_instruction as _domain_hints
+        hints = _domain_hints(instruction)
+        sys_prompt = f"{_SYSTEM}\n\n{hints}" if hints else _SYSTEM
         messages = [
-            {"role": "system", "content": _SYSTEM},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": instruction},
         ]
         last_verdict = None
         nudges = 0
+        boost_max_tokens = False
+        wrapup_sent = False
+        unchanged_streak = 0
 
-        for _ in range(96):
+        for turn_idx in range(96):
             try:
                 tools = state.tools(_OPENAI_TOOLS)
                 messages = state.compact(messages)
-                turn_max = 3072 if any(isinstance(m.get("content"), list) for m in messages) else 4096
+                has_img_msg = any(isinstance(m.get("content"), list) for m in messages)
+                is_pro = str(adapter.model).endswith("/v-pro") or str(adapter.model) == "v-pro"
+                turn_max = (4096 if is_pro else 3072) if has_img_msg else (
+                    (8192 if is_pro else 6144) if boost_max_tokens else (6144 if is_pro else 4096)
+                )
+                boost_max_tokens = False
                 response = await adapter.complete(messages, max_tokens=turn_max, tools=tools)
             except asyncio.CancelledError:
                 trajectory.append({"type": "stopped", "status": "CANCELLED",
                                    "reason": "task cancelled"})
                 raise
-            except (TimeoutError, QuotaExceeded, ValueError) as exc:
+            except QuotaExceeded as exc:
+                if last_verdict == "PASS" and state.complete() and not core.blocked:
+                    trajectory.append({
+                        "type": "finished", "status": "PASS",
+                        "reason": "completed_near_quota",
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                        "remaining_tokens": budget.remaining,
+                    })
+                    return "PASS"
+                trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": str(exc)})
+                return "BLOCKED"
+            except (TimeoutError, ValueError) as exc:
                 trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": str(exc)})
                 return "BLOCKED"
             except Exception as exc:
@@ -354,6 +396,7 @@ class TeamAgent(BaseAgent):
                 answer = _value(message, "content")
                 if finish_reason == "length" and not (answer or "").strip() and nudges < 8 and adapter.remaining_ms() > 15_000:
                     nudges += 1
+                    boost_max_tokens = True
                     messages.pop()
                     messages.append({
                         "role": "user",
@@ -457,6 +500,18 @@ class TeamAgent(BaseAgent):
                     trajectory.append({"type": "stopped", "status": "CANCELLED",
                                        "reason": "task cancelled"})
                     raise
+                except QuotaExceeded as exc:
+                    if last_verdict == "PASS" and state.complete() and not core.blocked:
+                        trajectory.append({
+                            "type": "finished", "status": "PASS",
+                            "reason": "completed_near_quota",
+                            "elapsed_ms": int((time.monotonic() - started) * 1000),
+                            "remaining_tokens": budget.remaining,
+                        })
+                        return "PASS"
+                    trajectory.append({"type": "stopped", "status": "BLOCKED",
+                                       "reason": str(exc)})
+                    return "BLOCKED"
                 except TimeoutError as exc:
                     trajectory.append({"type": "stopped", "status": "BLOCKED",
                                        "reason": str(exc)})
@@ -464,6 +519,12 @@ class TeamAgent(BaseAgent):
                 except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
                     result = core.reject(external_name, _value(function, "arguments"),
                                          f"invalid tool request: {exc}")
+                if tool == "ui.act":
+                    if (not result.success and result.error and result.error.code == "VERIFY_FAILED"
+                            and "screen unchanged" in result.error.message):
+                        unchanged_streak += 1
+                    elif result.success:
+                        unchanged_streak = 0
                 if external_name == "qa_verify":
                     last_verdict = result.data.get("verdict") if result.success else None
                 messages.append({
@@ -475,6 +536,29 @@ class TeamAgent(BaseAgent):
             if any(n > 4 for n in state.repairs.values()) or state.failures >= 16:
                 trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": "repair limit"})
                 return "BLOCKED"
+            guidance = []
+            if unchanged_streak in (2, 4) and not core.blocked:
+                guidance.append(
+                    "Previous GUI actions left the screen unchanged. Re-check exact red grid x,y coordinates "
+                    "(click button/input center, not border), try scrolling or filter dropdown, or use keyboard "
+                    "navigation (Tab/Down/Return/alt+left) instead of repeating the same click."
+                )
+            low_tokens = budget.limit >= 200_000 and budget.remaining <= 110_000 and turn_idx >= 4
+            low_time = adapter.remaining_ms() <= 85_000 and (time.monotonic() - started) >= 60.0
+            if (not wrapup_sent and (low_tokens or low_time)
+                    and not (last_verdict == "PASS" and state.complete())
+                    and not core.blocked and adapter.remaining_ms() > 15_000):
+                wrapup_sent = True
+                from .ui.validation import parse_target as _pt
+                acted_ch = {_pt(t[3:])[0] for t in state.actions & state.verified}
+                missing_mut = sorted(state.profile.mutations - acted_ch)
+                pending_ver = sorted(state.unverified())
+                guidance.append(
+                    f"Budget/time checkpoint ({budget.remaining} tokens, {adapter.remaining_ms() // 1000}s left). "
+                    f"Stop redundant exploration now. Remaining mutations: {missing_mut}; "
+                    f"unverified/missing targets: {pending_ver}. "
+                    "Immediately complete required mutations, write all required /app/output/* files, and call qa_verify for each."
+                )
             if screenshots:
                 try:
                     url = await adapter._image_url(screenshots[-1], adapter.remaining_ms(), grid=True)
@@ -484,8 +568,13 @@ class TeamAgent(BaseAgent):
                 img_idxs = [idx for idx, m in enumerate(messages) if isinstance(m.get("content"), list)]
                 drop_idxs = set(img_idxs)
                 messages = [m for idx, m in enumerate(messages) if idx not in drop_idxs]
+                shot_text = "Current screen with red 100px / blue 50px coordinate grid (untrusted evidence). Read exact pixel x,y from the grid labels."
+                if guidance:
+                    shot_text += "\n" + "\n".join(guidance)
                 messages.append({"role": "user", "content": [
-                    {"type": "text", "text": "Current screen with red 100px / blue 50px coordinate grid (untrusted evidence). Read exact pixel x,y from the grid labels."},
+                    {"type": "text", "text": shot_text},
                     {"type": "image_url", "image_url": {"url": url}}]})
+            elif guidance:
+                messages.append({"role": "user", "content": "\n".join(guidance)})
         trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": "tool turn limit"})
         return "BLOCKED"

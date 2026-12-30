@@ -660,9 +660,37 @@ def _read_pdf_text(path):
     return ""
 
 
+def _web_att_path(raw):
+    if not isinstance(raw, str) or not raw.startswith("/tmp/web_att_"):
+        raise DataError("INVALID_INPUT", "path must be inside /app")
+    parts = PurePosixPath(raw).parts
+    if (len(parts) != 3 or parts[:2] != ("/", "tmp") or ".." in parts
+            or "\\" in raw or "\0" in raw or str(PurePosixPath(raw)) != raw
+            or _private_name(parts[2])):
+        raise DataError("INVALID_INPUT", "path traversal is not allowed")
+    root = _FS_ROOT / "tmp"
+    target = root / parts[2]
+    try:
+        if _linked(root) or _linked(target):
+            raise DataError("INVALID_INPUT", "symbolic-link paths are not allowed")
+        base = root.resolve(strict=True)
+        resolved = target.resolve(strict=True)
+        resolved.relative_to(base)
+        if not resolved.is_file():
+            raise DataError("INVALID_INPUT", "path must be a regular file")
+        return resolved
+    except ValueError as exc:
+        raise DataError("INVALID_INPUT", "path escapes the permitted directory") from exc
+    except FileNotFoundError as exc:
+        raise DataError("INVALID_INPUT", "file or parent directory does not exist") from exc
+
+
 def _transform_input(raw):
-    path = _path(raw)
-    _track_source(path)
+    if isinstance(raw, str) and raw.startswith("/tmp/web_att_"):
+        path = _web_att_path(raw)
+    else:
+        path = _path(raw)
+        _track_source(path)
     low = path.name.lower()
     suffix = path.suffix.lower()
     if low.endswith((".tar.gz", ".tgz", ".tar")):
@@ -805,18 +833,30 @@ def _safe_web_url(url):
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, safe_path, safe_query, "")), parsed
 
 
-def _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024):
+def _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024, params=None, headers=None, timeout=15.0):
+    if isinstance(params, dict) and params:
+        q = urllib.parse.urlencode(params, doseq=True)
+        if q:
+            url = f"{url}&{q}" if "?" in url else f"{url}?{q}"
     safe_url, parsed = _safe_web_url(url)
-    headers = {}
+    req_headers = {}
+    if isinstance(headers, dict):
+        for hk, hv in headers.items():
+            if isinstance(hk, str) and isinstance(hv, str) and hk.lower() in {"accept", "accept-language", "user-agent", "x-requested-with"}:
+                req_headers[hk] = hv[:256]
     sess = _FS_ROOT / "app" / ".session"
     if sess.is_file():
         cookie = sess.read_text(encoding="utf-8", errors="replace").strip()
         if cookie:
-            headers["Cookie"] = cookie
-    req = urllib.request.Request(safe_url, headers=headers, method="GET")
+            req_headers["Cookie"] = cookie
+    try:
+        req_timeout = min(max(float(timeout), 1.0), 25.0)
+    except (TypeError, ValueError):
+        req_timeout = 15.0
+    req = urllib.request.Request(safe_url, headers=req_headers, method="GET")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with opener.open(req, timeout=15.0) as resp:
+        with opener.open(req, timeout=req_timeout) as resp:
             ctype = resp.headers.get("Content-Type", "")
             data = resp.read(max_bytes + 1)
             if len(data) > max_bytes:
@@ -826,14 +866,15 @@ def _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024):
         raise ValueError(f"HTTP {exc.code} for {parsed.path}") from exc
 
 
-def _web_get(url):
-    data, _ = _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024)
+def _web_get(url, params=None, headers=None, timeout=15.0):
+    data, _ = _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024, params=params, headers=headers, timeout=timeout)
     return data.decode("utf-8", errors="replace")
 
 
-def _web_download(url):
-    data, ctype = _web_fetch_bytes(url, max_bytes=_MAX_FILE)
+def _web_download(url, params=None, headers=None, timeout=15.0):
+    data, ctype = _web_fetch_bytes(url, max_bytes=_MAX_FILE, params=params, headers=headers, timeout=timeout)
     ct = ctype.lower()
+    url_low = url.lower().split("?", 1)[0]
     if data.startswith(b"%PDF-") or "application/pdf" in ct:
         ext = ".pdf"
     elif data.startswith(b"\x89PNG\r\n\x1a\n") or "image/png" in ct:
@@ -842,6 +883,16 @@ def _web_download(url):
         ext = ".jpg"
     elif data.lstrip().startswith(b"<") and ("xml" in ct or ".xml" in url.lower()):
         ext = ".xml"
+    elif "spreadsheetml" in ct or url_low.endswith(".xlsx"):
+        ext = ".xlsx"
+    elif "wordprocessingml" in ct or url_low.endswith(".docx"):
+        ext = ".docx"
+    elif "text/csv" in ct or url_low.endswith(".csv"):
+        ext = ".csv"
+    elif "application/json" in ct or url_low.endswith(".json"):
+        ext = ".json"
+    elif "text/plain" in ct or url_low.endswith(".txt"):
+        ext = ".txt"
     else:
         ext = ".bin"
     sha = hashlib.sha256(data).hexdigest()[:12]
@@ -852,12 +903,20 @@ def _web_download(url):
     return f"/tmp/web_att_{sha}{ext}"
 
 
-def _re_findall(pattern, text):
-    return re.findall(pattern, text)
+def _re_findall(pattern, text, flags=0):
+    return re.findall(pattern, text, flags)
 
 
-def _re_sub(pattern, repl, text):
-    return re.sub(pattern, repl, text)
+def _re_sub(pattern, repl, text, count=0, flags=0):
+    return re.sub(pattern, repl, text, count=count, flags=flags)
+
+
+def _re_search(pattern, text, flags=0):
+    return re.search(pattern, text, flags)
+
+
+def _re_match(pattern, text, flags=0):
+    return re.match(pattern, text, flags)
 
 
 def _json_loads(text):
@@ -889,9 +948,10 @@ _BUILTINS.update({
     "ZeroDivisionError": ZeroDivisionError,
     "Exception": Exception,
     "re_findall": _re_findall,
+    "re_find": _re_findall,
     "re_sub": _re_sub,
-    "re_search": (lambda pat, txt: re.search(pat, txt)),
-    "re_match": (lambda pat, txt: re.match(pat, txt)),
+    "re_search": _re_search,
+    "re_match": _re_match,
     "json_loads": _json_loads,
     "json_dumps": (lambda obj: json.dumps(obj, ensure_ascii=False)),
     "repr": repr,
@@ -958,14 +1018,34 @@ def _transform(inputs, params):
             if level != 0 or name not in _SAFE_MODS:
                 raise ImportError(f"import not allowed: {name}")
             return __import__(name, globals, locals, fromlist, level)
+        _printed = []
+        def _capture_print(*args_p, **kwargs_p):
+            if len(_printed) < 64:
+                sep = kwargs_p.get("sep", " ")
+                _printed.append(sep.join(str(x) for x in args_p)[:4096])
+
         builtins_copy = _BUILTINS.copy()
         builtins_copy["__import__"] = _safe_import
+        builtins_copy["print"] = _capture_print
         scope = {"__builtins__": builtins_copy, "inputs": [_transform_input(p) for p in inputs],
                  "values": params.get("values", {})}
         exec(compile(tree, "<transform>", "exec"), scope, scope)
         if "result" not in scope:
-            raise DataError("INVALID_INPUT", "assign a JSON value to result")
-        raw = json.dumps(scope["result"], allow_nan=False, ensure_ascii=False)
+            if "res" in scope:
+                scope["result"] = scope["res"]
+            elif _printed:
+                joined = "\n".join(_printed).strip()
+                try:
+                    scope["result"] = json.loads(joined)
+                except ValueError:
+                    scope["result"] = joined
+            else:
+                raise DataError("INVALID_INPUT", "assign a JSON value to result")
+        def _json_default(obj):
+            if isinstance(obj, re.Match):
+                return obj.group(0)
+            raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+        raw = json.dumps(scope["result"], allow_nan=False, ensure_ascii=False, default=_json_default)
         nbytes = len(raw.encode("utf-8"))
         if nbytes > 64 * 1024:
             val = scope["result"]

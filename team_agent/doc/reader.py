@@ -4,8 +4,10 @@ READER = r'''
 import json, os, shutil, subprocess, sys
 from pathlib import Path
 
-def stop(code):
-    print(json.dumps({"error": code}))
+def stop(code, **extra):
+    payload = {"error": code}
+    payload.update(extra)
+    print(json.dumps(payload))
     raise SystemExit(0)
 
 def prepare_pdf(path):
@@ -101,10 +103,10 @@ def main():
         stop("format")
     count, read = prepare_pdf(path)
     if not requested and count > 6:
-        stop("range")
+        stop("range", count=count)
     pages = requested or list(range(1,count+1))
     if not pages or max(pages) > count:
-        stop("page")
+        stop("page", count=count)
     os.mkdir(folder, mode=0o700)
     result = []
     try:

@@ -189,16 +189,23 @@ class RunState:
                     obj = _json.loads(m["content"])
                     data = obj.get("data") if isinstance(obj, dict) else None
                     if isinstance(data, dict) and "elements" in data:
+                        if i >= html_cutoff:
+                            continue
                         is_script = str(data.get("state", "")).startswith("script:")
-                        keep_text = 13800 if is_script else 400
-                        if is_script and len(data.get("text") or "") <= keep_text:
-                            continue
-                        if not is_script and i >= html_cutoff:
-                            continue
+                        text_val = data.get("text") or ""
+                        if is_script:
+                            if len(text_val) <= 4000:
+                                continue
+                            new_text = text_val[:2200] + "\n...[truncated]...\n" + text_val[-1200:]
+                        else:
+                            keep_text = 400
+                            if len(text_val) <= keep_text and len(data.get("elements") or []) <= 6:
+                                continue
+                            new_text = text_val[:keep_text] + ("...[truncated]" if len(text_val) > keep_text else "")
                         compact_data = {
                             "state": data.get("state"),
                             "elements": (data.get("elements") or [])[:6],
-                            "text": (data.get("text") or "")[:keep_text] + "...[truncated]",
+                            "text": new_text,
                         }
                         obj = dict(obj, data=compact_data)
                         trimmed[i] = dict(m, content=_json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
@@ -223,5 +230,29 @@ class RunState:
             index += 1
         if index == len(trimmed):
             return trimmed
+        policy_notes = []
+        prior_blocks = []
+        for j in range(2, index):
+            mj = trimmed[j]
+            cj = mj.get("content")
+            if mj.get("role") == "user" and isinstance(cj, str) and "Preserved extracted document excerpts:" in cj:
+                idx_m = cj.find("\nPreserved ")
+                if idx_m != -1:
+                    prior_blocks.append(cj[idx_m + 1:])
+            elif mj.get("role") == "tool" and isinstance(cj, str) and '"values"' in cj:
+                try:
+                    oj = _json.loads(cj)
+                    vals = (oj.get("data") or {}).get("values")
+                    if isinstance(vals, dict) and oj.get("success"):
+                        ev_tag = ",".join((oj.get("evidence") or [])[:2])
+                        full_s = _json.dumps(vals, ensure_ascii=False, separators=(",", ":"))
+                        snip = (full_s[:1500] + "...[truncated]..." + full_s[-650:]) if len(full_s) > 2200 else full_s
+                        policy_notes.append(f"[{ev_tag}] {snip}")
+                except Exception:
+                    pass
         note = f"Written {sorted(self.written)}. Verified {sorted(self.verified)}. Outstanding {sorted((self.written | self.profile.outputs) - self.verified)}. Re-observe missing evidence."
+        if prior_blocks:
+            note += "\n" + prior_blocks[-1][:2600]
+        if policy_notes:
+            note += "\nPreserved extracted document excerpts:\n" + "\n".join(policy_notes[:2])
         return trimmed[:2] + [{"role": "user", "content": note}] + trimmed[index:]

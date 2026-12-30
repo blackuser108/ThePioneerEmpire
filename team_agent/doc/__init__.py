@@ -129,6 +129,9 @@ async def handle(req: Request, ctx: Context) -> Result:
         if isinstance(payload, dict) and payload.get("error") == "path":
             return fail("INVALID_INPUT", f"document does not exist: {path}; use list_files() for exact paths")
         if isinstance(payload, dict) and payload.get("error") in ("page", "format", "range"):
+            cnt = payload.get("count")
+            if payload.get("error") in ("page", "range") and isinstance(cnt, int) and cnt >= 0:
+                return fail("INVALID_INPUT", f"document has {cnt} page(s); select pages within 1..{cnt} (up to 6 per call)")
             return fail("INVALID_INPUT", "check document and select up to six pages")
         pages, count = _pages(payload, a.pages, pdf)
     except (ValueError, KeyError, TypeError, RecursionError):
