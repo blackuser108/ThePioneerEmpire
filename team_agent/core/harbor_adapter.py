@@ -276,7 +276,12 @@ class HarborAdapter:
                     raise TimeoutError("task deadline exhausted")
                 has_img = any(isinstance(m.get("content"), list) for m in messages)
                 cur_try = kwargs.get("model", active_model)
-                base_t = 34.0 if _is_model_role(cur_try, "v-pro") else (24.0 if tools else 30.0)
+                if _is_model_role(cur_try, "v-pro"):
+                    base_t = 36.0 if has_img else 55.0
+                elif has_img:
+                    base_t = 28.0 if tools else 32.0
+                else:
+                    base_t = 35.0 if tools else 45.0
                 if fallbacks and left > 25_000 and attempt == 0:
                     req_timeout = min(base_t, max(18.0, (left / 1000) - 12.0))
                 else:
@@ -396,7 +401,7 @@ class HarborAdapter:
                         _retain_pro = (
                             _is_429 and _is_pro
                             and not has_img
-                            and sec_to_min <= 10.0
+                            and sec_to_min <= 15.0
                             and streak <= 1
                             and attempt == 0
                             and (ra_sec is None or ra_sec < 15.0)
@@ -407,7 +412,7 @@ class HarborAdapter:
                         elif _is_429:
                             if _is_pro:
                                 if streak <= 1:
-                                    base_cd = 10.0 if has_img else min(20.0, max(10.0, sec_to_min))
+                                    base_cd = 10.0 if has_img else min(12.0, max(10.0, sec_to_min))
                                 else:
                                     _pro_cds = (15.0, 25.0, 45.0, 65.0, 90.0)
                                     base_cd = _pro_cds[min(max(streak - 2, 0), len(_pro_cds) - 1)]

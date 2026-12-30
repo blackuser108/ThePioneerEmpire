@@ -99,8 +99,8 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resp.id, "ok-flash")
         self.assertEqual(seen, ["v-pro", "v-flash"])
         self.assertLess(slp.await_args_list[0].args[0], 1.0)
-        self.assertGreaterEqual(adapter._model_cooldown["v-pro"] - t0, 19.0)
-        self.assertLessEqual(adapter._model_cooldown["v-pro"] - t0, 21.0)
+        self.assertGreaterEqual(adapter._model_cooldown["v-pro"] - t0, 11.0)
+        self.assertLessEqual(adapter._model_cooldown["v-pro"] - t0, 13.5)
 
     async def test_api_timeout_error_rotates_immediately_to_vflash_on_attempt_zero(self):
         class APITimeoutError(Exception):
@@ -643,6 +643,97 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Completed ops (DO NOT repeat)", note)
         self.assertIn("close_yc1671", note)
         self.assertIn("apply_promo_57398", note)
+
+
+    async def test_v312_vpro_text_timeout_55s_and_gui_timeout_36s(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append((kwargs["model"], kwargs["timeout"]))
+            return _ok_resp(f"ok-{len(seen)}", model=kwargs["model"])
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _ = self._adapter(gw)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}):
+            await adapter.complete([{"role": "user", "content": "write python"}], max_tokens=256)
+            await adapter.complete([{"role": "user", "content": [{"type": "text", "text": "gui"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}], max_tokens=256)
+        self.assertEqual(seen[0], ("v-pro", 55.0))
+        self.assertEqual(seen[1], ("v-pro", 36.0))
+
+    async def test_v312_vpro_text_retains_at_14s_before_minute_reset_and_short_streak1_cooldown(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if len(seen) == 1:
+                raise _RL429("429")
+            return _ok_resp("ok-retained", model="v-pro")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _ = self._adapter(gw)
+        # 46.5s into minute -> 14.0s until reset -> text turn MUST wait & retain v-pro!
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}),                 patch("team_agent.core.harbor_adapter.time.time", return_value=1700000026.5),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as slp:
+            resp = await adapter.complete([{"role": "user", "content": "compute ledger"}], max_tokens=256)
+        self.assertEqual(resp.id, "ok-retained")
+        self.assertEqual(seen, ["v-pro", "v-pro"])
+        self.assertGreaterEqual(slp.await_args_list[0].args[0], 13.5)
+
+        # Single-429 mid-minute cooldown stays short (<=13.5s) while persistent streak 6 caps at 90s
+        async def always_429_pro(**kwargs):
+            if kwargs["model"] == "v-pro":
+                raise _RL429("429")
+            return _ok_resp("ok-fb", model=kwargs["model"])
+
+        gw2 = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=always_429_pro)))
+        adapter2, _ = self._adapter(gw2)
+        t0 = time.monotonic()
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}),                 patch("team_agent.core.harbor_adapter.time.time", return_value=1700000000.0),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            await adapter2.complete([{"role": "user", "content": "mid"}], max_tokens=256)
+        self.assertLessEqual(adapter2._model_cooldown["v-pro"] - t0, 13.5)
+
+    async def test_v312_ocr_prompt_requires_numeric_vs_vietnamese_words_crosscheck(self):
+        prompts_seen = []
+
+        class FakeCtx:
+            async def exec(self, cmd, timeout_ms):
+                return 0, json.dumps({"pages": [[1, "", True]], "count": 1}), ""
+
+            async def infer(self, prompt, images, timeout_ms):
+                prompts_seen.append(prompt)
+                return "[Page 1]\nSố tiền: 110.000 đ (Một trăm mười nghìn đồng)"
+
+        req = Request(
+            version="2.1",
+            call_id="ocr-v312",
+            timeout_ms=10_000,
+            args={"tool": "doc.extract", "path": "/app/files/phieu_thu.png", "fields": ["text"]},
+        )
+        res = await doc.handle(req, FakeCtx())
+        self.assertTrue(res.success)
+        self.assertTrue(prompts_seen)
+        self.assertIn("Viết bằng chữ", prompts_seen[0])
+        self.assertIn("drop a zero", prompts_seen[0])
+
+    def test_v312_domain_hints_cover_backup_date_sort_config_completeness_cutoff_and_quotes(self):
+        h_cfg = for_instruction("Cập nhật cấu hình /app/config/ và khôi phục sao lưu .tar.gz từ /app/backup/")
+        self.assertIn("DD/MM/YYYY", h_cfg)
+        self.assertIn("unchanged", h_cfg)
+        h_inv = for_instruction("Kiểm kê tồn kho và điều chỉnh chốt sổ ngày kiểm kê")
+        self.assertIn("post_cutoff_inbound", h_inv)
+        h_xls = for_instruction("Tổng hợp sổ chi trong /app/files/data.xlsx và kiểm tra chi hộ")
+        self.assertIn("chi hộ", h_xls)
+        self.assertIn("VND", h_xls)
+        h_mail = for_instruction("Trả lời thư báo giá qua mail.local và đối chiếu đơn hàng")
+        self.assertIn("quote-only", h_mail)
+
+    def test_v312_base_prompt_requires_programmatic_consistency_and_stays_under_5000(self):
+        from team_agent.core.hybrid import TaskProfile
+        from team_agent.core.prompts import build_system_prompt
+        prof = TaskProfile.parse("Đọc /app/files/data.csv và ghi /app/output/answer.json")
+        prompt = build_system_prompt(prof)
+        self.assertIn("self-contradictions", prompt)
+        self.assertIn("all required/unchanged files", prompt)
+        self.assertLess(len(prompt), 5000)
 
 if __name__ == "__main__":
     unittest.main()

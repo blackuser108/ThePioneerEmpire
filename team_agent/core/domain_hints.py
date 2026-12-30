@@ -19,8 +19,8 @@ _DOMAINS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         ),
         "[Domain checklist — Pricing / Inventory / Vouchers] "
         "Compute all pricing formulas, VAT, margin/markup, and rounding rules in Python before acting; "
-        "verify EVERY in-scope SKU. For inventory/cutoff tasks, reconcile opening + inbound - outbound "
-        "strictly by exact cutoff timestamp/date and exclude cancelled/draft/unposted movements. "
+        "verify EVERY in-scope SKU. For inventory/cutoff tasks, roll back post-cutoff movements strictly in Python "
+        "(ton_so = current_stock - post_cutoff_inbound + post_cutoff_outbound) by exact cutoff date and exclude cancelled/draft/unposted movements. "
         "Inspect current record states before creating/updating vouchers or orders so no qualifying item is skipped or duplicated.",
     ),
     (
@@ -34,8 +34,9 @@ _DOMAINS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "[Domain checklist — Spreadsheets / Finance / HR] "
         "Load ALL sheets, notes, and policy rules in one data_run Python call before computing. "
         "For payroll/tax/allowances, follow policy order strictly for gross, insurance caps, dependents, prorated days, and rounding. "
-        "For ledgers, revenue, grades, or split orders, join on exact keys + date windows, filter cancelled/draft/0-value bonus lines per policy, "
-        "and verify exact sorting/tie-breaks. When editing an existing .xlsx, pass source=... with only modified cells.",
+        "For ledgers, revenue, grades, or split orders, strip currency suffixes (' đ', ' VND') and thousand dots when parsing text numbers, "
+        "evaluate every note carefully (exclude 'chi hộ' unless negated, 'tạm ứng chưa quyết toán'/'chờ hoàn ứng', and cancelled vouchers), "
+        "join on exact keys + date windows, and verify exact sorting/tie-breaks. When editing an existing .xlsx, pass source=... with only modified cells.",
     ),
     (
         "logs_backup_config",
@@ -48,9 +49,11 @@ _DOMAINS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         "[Domain checklist — Logs / Backups / Config / PII] "
         "Normalize EVERY timestamp format (UTC/Z, +00:00, +07:00, naive local, epoch) to the target timezone "
         "(typically UTC+7) BEFORE filtering time windows or correlating events across files. "
-        "For backups, trace the chronological chain (full -> differential/incremental), honoring deletions, checksums, "
-        "and corrupt-archive exclusions, and extract in batch via tar_extract_batch. "
-        "Scan directories recursively with list_files()+read_file() in one Python call; redact PII/secrets strictly by rule without altering unrelated lines.",
+        "For backups, archive filenames are NOT chronological — ALWAYS parse dates (DD/MM/YYYY -> YYYY-MM-DD) and replay valid chains "
+        "(full -> incremental <= target_date) in strict ascending date order (never letting an older full backup overwrite a newer chain), "
+        "honoring deletions, checksums, and suspended/corrupt exclusions via tar_extract_batch. "
+        "When exporting config/output directories, verify in Python that EVERY valid source file (including unchanged files) exists in /app/output/<dir>/ before qa_verify. "
+        "Scan directories recursively with list_files()+read_file() in one Python call; apply dictionary date-overlap priority (latest start date, earliest end date) strictly.",
     ),
     (
         "documents_ocr",
@@ -77,7 +80,7 @@ _DOMAINS: tuple[tuple[str, re.Pattern[str], str], ...] = (
         ),
         "[Domain checklist — Email / Multi-Source Reconciliation] "
         "Before finishing, verify EVERY required deliverable: output file(s) with exact schema/sort order, "
-        "ALL required ERP/Shop mutations, AND ALL required reply/notification emails (recipient, thread/subject, required codes/totals). "
+        "ALL required ERP/Shop mutations, AND ALL required reply/notification emails (including quote-only/price-inquiry emails when required, without creating orders for quote-only or postponed requests). "
         "Read EVERY message in each email thread (later revisions override earlier ones) and ALL attachments "
         "(web_get for text/CSV/XML/JSON; web_download + doc_extract for PDF/images). "
         "Compute 3-way matches (PO/GRN/Invoice), per-warehouse quotes, tender disqualifications, and warranty eligibility in Python before deciding.",
