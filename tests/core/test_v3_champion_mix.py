@@ -127,8 +127,8 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
         def mkc(cid, name, args):
             return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
 
-        # 4 clicks on bottom horizontal sheet tabs (y=753) with distinct X coordinates and fresh screens -> ALL allowed!
-        clicks = [("58,753", "s0"), ("143,753", "s1"), ("220,753", "s2"), ("40,753", "s3")]
+        # 4 clicks alternating horizontal desktop tabs (y=747) even when revisiting tab screens -> ALL allowed!
+        clicks = [("155,747", "s0"), ("39,747", "s1"), ("155,747", "s0"), ("39,747", "s1")]
         responses = [_ok_resp("r0", calls=[mkc("c0", "ui_observe", {"target": "xvfb:99:current"})])] + [
             _ok_resp(f"r{i}", calls=[mkc(f"c{i}", "ui_act", {
                 "target": "xvfb:99:current", "action": "click", "value": xy,

@@ -665,7 +665,6 @@ class TeamAgent(BaseAgent):
                                     )
                                 if (len(recent_gui_clicks) >= 3
                                         and (str(args["target"]).startswith("gui.local")
-                                             or visited_screens.get(args["expected_before"], 0) >= 2
                                              or all(abs(_cx - _rx) <= 35 for _rx, _ry in recent_gui_clicks[-3:]))
                                         and all(abs(_cy - _ry) <= 6 and abs(_cx - _rx) <= 130 for _rx, _ry in recent_gui_clicks[-3:])):
                                     raise ValueError(
