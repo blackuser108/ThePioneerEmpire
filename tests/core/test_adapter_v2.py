@@ -207,16 +207,19 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
 
         gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         adapter, _, trace = self._adapter(gw, model="v-pro", limit=100_000)
-        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+        # Mid-minute (>10s to reset): fails over immediately v-pro -> v-flash -> v-swift (never traps on v-swift first)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
+                patch("team_agent.core.harbor_adapter.time.time", return_value=1700000000.0), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=256)
-        # V3.1 retains v-pro once on attempt 0 of a fresh 429, then rotates to v-flash (not v-swift).
-        self.assertEqual([s["model"] for s in seen], ["v-pro", "v-pro", "v-flash"])
+        self.assertEqual([s["model"] for s in seen], ["v-pro", "v-flash", "v-swift"])
         self.assertEqual(seen[0].get("reasoning_effort"), "low")
+        self.assertNotIn("reasoning_effort", seen[1])
         self.assertNotIn("reasoning_effort", seen[2])
         import json, pathlib
         events = json.loads((pathlib.Path(trace.path)).read_text("utf-8"))["events"]
         model_ev = next(e for e in events if e["type"] == "model")
-        self.assertEqual(model_ev["model"], "v-flash")
+        self.assertEqual(model_ev["model"], "v-swift")
 
     async def test_semaphore_limits_to_4_and_releases_before_sleep(self):
         active = 0
@@ -379,7 +382,9 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
 
         gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
-        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
+                patch("team_agent.core.harbor_adapter.time.time", return_value=1700000000.0), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             t0 = time.monotonic()
             await adapter.complete([{"role": "user", "content": "burst"}], max_tokens=128)
             self.assertEqual(adapter._consec_429["v-pro"], 1)
@@ -387,7 +392,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             # Simulate the next turn after the cooldown rather than retrying during it.
             adapter._model_cooldown["v-pro"] = time.monotonic() - 1
             await adapter.complete([{"role": "user", "content": "burst2"}], max_tokens=128)
-            self.assertEqual(seen, ["v-pro", "v-pro", "v-flash", "v-pro", "v-flash"])
+            self.assertEqual(seen, ["v-pro", "v-flash", "v-pro", "v-flash"])
             cd_after_2 = adapter._model_cooldown["v-pro"] - t0
             self.assertGreaterEqual(cd_after_2, 14.5)
 

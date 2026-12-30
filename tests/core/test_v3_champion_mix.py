@@ -90,18 +90,17 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
 
         gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         adapter, _ = self._adapter(gw)
-        # 20s into the minute -> 40.5s until reset: retries v-pro once after ~1.5s, then cools ~40.5s and uses v-flash.
+        # Mid-minute (40.5s until reset): fails over IMMEDIATELY to v-flash (<1s sleep) with short <=20s v-pro cooldown.
         t0 = time.monotonic()
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}), \
                 patch("team_agent.core.harbor_adapter.time.time", return_value=1700000000.0), \
                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as slp:
             resp = await adapter.complete([{"role": "user", "content": "mid"}], max_tokens=256)
         self.assertEqual(resp.id, "ok-flash")
-        self.assertEqual(seen, ["v-pro", "v-pro", "v-flash"])
-        self.assertGreaterEqual(slp.await_args_list[0].args[0], 1.5)
-        self.assertLess(slp.await_args_list[0].args[0], 4.0)
-        self.assertGreaterEqual(adapter._model_cooldown["v-pro"] - t0, 38.0)
-        self.assertLessEqual(adapter._model_cooldown["v-pro"] - t0, 46.0)
+        self.assertEqual(seen, ["v-pro", "v-flash"])
+        self.assertLess(slp.await_args_list[0].args[0], 1.0)
+        self.assertGreaterEqual(adapter._model_cooldown["v-pro"] - t0, 19.0)
+        self.assertLessEqual(adapter._model_cooldown["v-pro"] - t0, 21.0)
 
     async def test_api_timeout_error_rotates_immediately_to_vflash_on_attempt_zero(self):
         class APITimeoutError(Exception):
@@ -373,14 +372,16 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
             {"type": "text", "text": "screen"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
         ]}]
-        # 48.0s into minute -> 12.5s left: >8s GUI threshold so does NOT wait 12.5s; retries once at 1.5s then v-flash!
+        # GUI turn (has_img=True): NEVER stalls on v-pro 429 even when 5s from minute reset; instant <1s failover to v-flash + 10s cooldown!
+        t0 = time.monotonic()
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}), \
-                patch("team_agent.core.harbor_adapter.time.time", return_value=1700000028.0), \
+                patch("team_agent.core.harbor_adapter.time.time", return_value=1700000035.0), \
                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as slp:
             resp = await adapter.complete(vis_msgs, max_tokens=256)
         self.assertEqual(resp.id, "ok-flash")
-        self.assertEqual(seen, ["v-pro", "v-pro", "v-flash"])
-        self.assertLess(slp.await_args_list[0].args[0], 4.0)
+        self.assertEqual(seen, ["v-pro", "v-flash"])
+        self.assertLess(slp.await_args_list[0].args[0], 1.0)
+        self.assertLessEqual(adapter._model_cooldown["v-pro"] - t0, 11.0)
 
     async def test_doc_extract_surfaces_exact_pdf_page_count_on_range_error(self):
         class FakeCtx:

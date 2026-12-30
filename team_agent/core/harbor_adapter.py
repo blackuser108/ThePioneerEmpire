@@ -374,32 +374,33 @@ class HarborAdapter:
                                 bumped_429.add(cur_model)
                                 self._consec_429[cur_model] = self._consec_429.get(cur_model, 0) + 1
                             streak = self._consec_429.get(cur_model, 1)
-                        # Clock-aligned v-pro 429 retention: VNPT v-pro RPM/TPM resets at the
-                        # 60s minute boundary without sending Retry-After.
-                        # - If <=16s to the next minute boundary: wait once for the clean bucket.
-                        # - If mid-minute (>16s left): retry v-pro once after 1.5s (brief dip);
-                        #   if still 429, cool v-pro until the minute rollover (<=45s) and switch to v-flash.
+                        # Zero-regression V3.3 429 policy:
+                        # - GUI turns (has_img=True): NEVER stall waiting on v-pro; failover in ~0.5s
+                        #   to v-flash (preserves D6 17/17 speed) with a short 10s v-pro cooldown.
+                        # - Text/code turns (has_img=False): if <=10s to the 60s minute reset, wait
+                        #   once for the fresh v-pro bucket; mid-minute (>10s), failover immediately
+                        #   to v-flash (not v-swift) with a short <=20s cooldown so v-pro returns fast.
                         sec_to_min = 60.5 - (time.time() % 60.0)
-                        _near_reset = sec_to_min <= (8.0 if has_img else 14.0)
-                        _pro_wait = sec_to_min if _near_reset else 1.5
                         _retain_pro = (
                             _is_429 and _is_pro
+                            and not has_img
+                            and sec_to_min <= 10.0
                             and streak <= 1
                             and attempt == 0
                             and (ra_sec is None or ra_sec < 15.0)
-                            and rem_ms > int((max(wait, _pro_wait) + 25) * 1000)
+                            and rem_ms > int((max(wait, sec_to_min) + 25) * 1000)
                         )
                         if _retain_pro:
-                            wait = max(wait, _pro_wait)
+                            wait = max(wait, sec_to_min)
                         elif _is_429:
                             if _is_pro:
                                 if streak <= 1:
-                                    base_cd = min(45.0, max(10.0, sec_to_min))
+                                    base_cd = 10.0 if has_img else min(20.0, max(10.0, sec_to_min))
                                 else:
                                     _pro_cds = (15.0, 25.0, 45.0, 65.0, 90.0)
                                     base_cd = _pro_cds[min(max(streak - 2, 0), len(_pro_cds) - 1)]
                             else:
-                                base_cd = min(60.0, 8.0 * (2 ** min(streak - 1, 3)))
+                                base_cd = min(45.0, 6.0 * (2 ** min(streak - 1, 3)))
                             self._model_cooldown[cur_model] = now_r + max(ra_sec or 0.0, wait, base_cd)
                         # Jitter must not shorten Retry-After or v-pro retention wait when throttled.
                         wait = max(wait if _is_429 else 1.0, wait * random.uniform(0.75, 1.35))
