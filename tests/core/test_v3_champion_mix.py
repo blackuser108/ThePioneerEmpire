@@ -580,5 +580,47 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("document has 9 page(s)", res.error.message)
 
 
+
+    async def test_transient_virtual_key_expired_400_retries_and_fails_over(self):
+        class BadRequestError(Exception):
+            status_code = 400
+
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if len(seen) <= 2:
+                raise BadRequestError(
+                    'Error code: 400 - {"error":{"code":"IDG-00000418","message":"Virtual key expired","type":"PolicyViolationError"}}'
+                )
+            return _ok_resp("ok-after-vkey", model=kwargs["model"])
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _ = self._adapter(gw)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as slp:
+            resp = await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=256)
+        self.assertEqual(resp.id, "ok-after-vkey")
+        self.assertEqual(seen, ["v-pro", "v-flash", "v-swift"])
+        self.assertTrue(all(call.args[0] <= 1.0 for call in slp.await_args_list))
+
+    async def test_real_400_bad_request_is_not_retried(self):
+        class BadRequestError(Exception):
+            status_code = 400
+
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            raise BadRequestError("Error code: 400 - maximum context length exceeded")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _ = self._adapter(gw)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
+            with self.assertRaises(BadRequestError):
+                await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=256)
+        self.assertEqual(seen, ["v-pro"])
+
 if __name__ == "__main__":
     unittest.main()

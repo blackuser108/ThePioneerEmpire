@@ -264,6 +264,7 @@ class HarborAdapter:
             ]
             fallbacks.sort(key=lambda m: _fallback_sort_key(m, has_img=has_img))
             non_429_errors = 0
+            vkey_errors = 0
             # Preserve server delays across rotations of this request. Concurrent
             # calls use the shared cooldown to select a healthy model independently.
             retry_after = {}
@@ -344,13 +345,21 @@ class HarborAdapter:
                             err_event["rate_limit_headers"] = _rl_hdrs
                     self.trajectory.append(err_event)
                     _transient = {"RateLimitError", "APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError"}
+                    _exc_msg = f"{exc} {getattr(exc, 'body', '')}".lower()
+                    _is_vkey_err = (
+                        (name == "BadRequestError" or _status == 400)
+                        and ("virtual key expired" in _exc_msg or "idg-00000418" in _exc_msg)
+                    )
                     _is_429 = (name == "RateLimitError") or (_status == 429)
-                    _is_transient = (name in _transient) or (_status in (429, 500, 502, 503, 504))
+                    _is_transient = (name in _transient) or (_status in (429, 500, 502, 503, 504)) or _is_vkey_err
                     if not _is_429 and _is_transient:
-                        non_429_errors += 1
+                        if _is_vkey_err:
+                            vkey_errors += 1
+                        else:
+                            non_429_errors += 1
                         _err_m = kwargs.get("model", active_model)
                         call_errs[_err_m] = call_errs.get(_err_m, 0) + 1
-                    retryable = _is_429 or (_is_transient and non_429_errors <= 4)
+                    retryable = _is_429 or (_is_vkey_err and vkey_errors <= 10) or (_is_transient and not _is_vkey_err and non_429_errors <= 4)
                     if retryable and delay is not None:
                         wait = delay
                         ra_sec = None
@@ -415,6 +424,7 @@ class HarborAdapter:
                             attempt >= 1
                             or name in ("APIConnectionError", "APITimeoutError", "InternalServerError", "ServiceUnavailableError", "AuthenticationError")
                             or _status in (500, 502, 503, 504)
+                            or _is_vkey_err
                             or (_is_429 and (
                                 ready_alternative or self._consec_429.get(cur_model, 0) >= 2
                                 or rem_ms <= int((wait + 15) * 1000)
@@ -429,7 +439,9 @@ class HarborAdapter:
                                 _fallback_sort_key(m, has_img=has_img),
                             ))
                             kwargs["model"] = candidates[0]
-                            if (kwargs["model"] != cur_model
+                            if _is_vkey_err:
+                                wait = min(wait, random.uniform(0.35, 0.90))
+                            elif (kwargs["model"] != cur_model
                                     and call_errs.get(kwargs["model"], 0) == 0
                                     and self._model_cooldown.get(kwargs["model"], 0.0) <= now_r):
                                 wait = min(wait, random.uniform(0.35, 0.75))
