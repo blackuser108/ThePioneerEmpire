@@ -29,7 +29,10 @@ out_dir = pathlib.Path(os.environ.get("OUT_DIR", "dist"))
 code_zip = out_dir / "code.zip"
 image_tag = os.environ.get("IMAGE_TAG", "harness:v1")
 
-include_files = ["Dockerfile", ".dockerignore", "requirements.txt", "submission.json", "README.md"]
+include_files = ["Dockerfile", ".dockerignore", "requirements.txt", "submission.json", "README.md", "bao_cao_ky_thuat.pdf"]
+for req_f in ("submission.json", "Dockerfile", "requirements.txt", "README.md", "bao_cao_ky_thuat.pdf"):
+    if not pathlib.Path(req_f).is_file():
+        raise SystemExit(f"MISSING MANDATORY BTC FILE: {req_f}")
 include_dirs = ["team_agent"]
 secret_re = re.compile(rb"(sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|BEGIN [A-Z ]*PRIVATE KEY|api_key\s*=\s*[\x27\x22][^\x27\x22]{16,}[\x27\x22])")
 
