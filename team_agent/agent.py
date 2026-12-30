@@ -382,6 +382,7 @@ class TeamAgent(BaseAgent):
         recent_gui_clicks = []
         last_ui_state = {}
         seen_gui_ops = {}
+        doc_extract_counts = {}
 
         for turn_idx in range(96):
             try:
@@ -552,6 +553,19 @@ class TeamAgent(BaseAgent):
                     if tool is None or external_name not in {item["function"]["name"] for item in tools}:
                         raise ValueError(f"unsupported tool: {external_name}")
                     state.profile.guard(tool, args)
+                    if tool == "doc.extract" and isinstance(args.get("path"), str):
+                        _de_pages = tuple(args.get("pages") or ())
+                        _de_paths = [args["path"]] + [
+                            _ep for _ep in (args.get("extra_paths") or [])
+                            if isinstance(_ep, str) and _ep != args["path"]
+                        ]
+                        _over = [_p for _p in _de_paths if doc_extract_counts.get((_p, _de_pages), 0) >= 2]
+                        if _over:
+                            raise ValueError(
+                                f"REPEATED DOC_EXTRACT BLOCKED: you ALREADY extracted {_over[:3]} twice — "
+                                "STOP re-extracting the same files! Use the extracted text already in context, "
+                                "compute in data_run python, write /app/output/*, and call qa_verify."
+                            )
                     if tool == "data.write" and isinstance(args.get("path"), str) and args["path"].lower().endswith(".xlsx") and not args.get("source"):
                         base_name = args["path"].rsplit("/", 1)[-1].lower()
                         matching_src = next((s for s in sorted(adapter.sources) if not s.startswith("/app/output/") and s.lower().endswith("/" + base_name)), None)
@@ -758,10 +772,14 @@ class TeamAgent(BaseAgent):
                             for _p in args["inputs"]:
                                 _add_src(_p)
                         elif tool == "doc.extract":
+                            _de_pages_ok = tuple(args.get("pages") or ())
                             _add_src(args["path"])
+                            doc_extract_counts[(args["path"], _de_pages_ok)] = doc_extract_counts.get((args["path"], _de_pages_ok), 0) + 1
                             if isinstance(args.get("extra_paths"), list):
                                 for _p in args["extra_paths"]:
                                     _add_src(_p)
+                                    if isinstance(_p, str) and _p != args["path"]:
+                                        doc_extract_counts[(_p, _de_pages_ok)] = doc_extract_counts.get((_p, _de_pages_ok), 0) + 1
                         else:
                             _add_src(args["path"])
                         if tool == "data.run" and isinstance(result.data.get("sources"), list):

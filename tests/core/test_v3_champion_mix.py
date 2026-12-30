@@ -326,6 +326,62 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(len(wrapups), 1)
 
+    async def test_repeated_doc_extract_blocked_after_second_extraction_of_same_file(self):
+        instr = "Đọc hóa đơn và ghi `/app/output/answer.json`."
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+        responses = [
+            _ok_resp("r1", calls=[mkc("c1", "doc_extract", {"path": "/app/files/a.png", "fields": ["text"]})]),
+            _ok_resp("r2", calls=[mkc("c2", "doc_extract", {"path": "/app/files/a.png", "fields": ["total"]})]),
+            _ok_resp("r3", calls=[mkc("c3", "doc_extract", {"path": "/app/files/a.png", "fields": ["blur"]})]),
+            _ok_resp("r4", content="done"),
+        ]
+        dispatched = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else _ok_resp("r-stop", content="done")
+        async def fake_doc(req, ctx):
+            dispatched.append(req.args.path)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"values": {req.args.fields[0]: "ok"}, "uncertain": []},
+                          evidence=[req.args.path + "#p1"], error=None)
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "v-pro"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"doc": fake_doc}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+                await agent.run(instr, SimpleNamespace(), SimpleNamespace())
+            self.assertEqual(len(dispatched), 2)
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
+            self.assertTrue(any("REPEATED DOC_EXTRACT BLOCKED" in m for m in errs), errs)
+
+    async def test_gui_429_mid_reset_12s_does_not_stall_12s_unlike_text(self):
+        seen = []
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if kwargs["model"] == "v-pro":
+                raise _RL429("429")
+            return _ok_resp("ok-flash", model="v-flash")
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _ = self._adapter(gw)
+        vis_msgs = [{"role": "user", "content": [
+            {"type": "text", "text": "screen"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        ]}]
+        # 48.0s into minute -> 12.5s left: >8s GUI threshold so does NOT wait 12.5s; retries once at 1.5s then v-flash!
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}), \
+                patch("team_agent.core.harbor_adapter.time.time", return_value=1700000028.0), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as slp:
+            resp = await adapter.complete(vis_msgs, max_tokens=256)
+        self.assertEqual(resp.id, "ok-flash")
+        self.assertEqual(seen, ["v-pro", "v-pro", "v-flash"])
+        self.assertLess(slp.await_args_list[0].args[0], 4.0)
+
     async def test_doc_extract_surfaces_exact_pdf_page_count_on_range_error(self):
         class FakeCtx:
             async def exec(self, command, timeout_ms):

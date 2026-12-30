@@ -274,7 +274,7 @@ class HarborAdapter:
                     raise TimeoutError("task deadline exhausted")
                 has_img = any(isinstance(m.get("content"), list) for m in messages)
                 cur_try = kwargs.get("model", active_model)
-                base_t = 50.0 if _is_model_role(cur_try, "v-pro") else (35.0 if tools else 45.0)
+                base_t = 34.0 if _is_model_role(cur_try, "v-pro") else (24.0 if tools else 30.0)
                 if fallbacks and left > 25_000 and attempt == 0:
                     req_timeout = min(base_t, max(18.0, (left / 1000) - 12.0))
                 else:
@@ -380,7 +380,7 @@ class HarborAdapter:
                         # - If mid-minute (>16s left): retry v-pro once after 1.5s (brief dip);
                         #   if still 429, cool v-pro until the minute rollover (<=45s) and switch to v-flash.
                         sec_to_min = 60.5 - (time.time() % 60.0)
-                        _near_reset = sec_to_min <= 16.0
+                        _near_reset = sec_to_min <= (8.0 if has_img else 14.0)
                         _pro_wait = sec_to_min if _near_reset else 1.5
                         _retain_pro = (
                             _is_429 and _is_pro
