@@ -377,6 +377,8 @@ class TeamAgent(BaseAgent):
         ctrlf_on_screen = {}
         visited_screens = {}
         web_obs_count = {}
+        web_api_act_count = {}
+        typed_gui_bodies = {}
         taskbar_warned = set()
         taskbar_clicks = 0
         ctrlw_warned = set()
@@ -693,6 +695,17 @@ class TeamAgent(BaseAgent):
                                 "To return from a PDF/attachment tab to Tab 1 (the main app), press 'ctrl+1' (NEVER click tab close X). "
                                 "To return from an email/record page, click the in-app nav link or press 'alt+left'."
                             )
+                        elif (str(args["target"]).startswith("gui.local")
+                                and args.get("action") == "type"
+                                and isinstance(args.get("value"), str)
+                                and not args["value"].lstrip().startswith("{")
+                                and len(args["value"].strip()) >= 40):
+                            _bkey = " ".join(args["value"].strip().split())[:60]
+                            if typed_gui_bodies.get(_bkey, 0) >= 1:
+                                raise ValueError(
+                                    "REPEATED BODY TYPE BLOCKED: you ALREADY typed this exact body text into the compose box "
+                                    "(long text simply scrolls inside the textarea)! STOP scrolling/re-typing — click the Send/Submit button immediately!"
+                                )
                         elif (str(args["target"]).startswith(("gui.local", "xvfb"))
                                 and args.get("action") == "drag"
                                 and isinstance(args.get("expected_before"), str)):
@@ -756,6 +769,13 @@ class TeamAgent(BaseAgent):
                                     "STOP repeating the same click or Ctrl+F! Use 'ctrl+1' if on a PDF tab, 'alt+left' to go back, "
                                     "a genuinely different coordinate from the red 100px grid, or proceed to mutations and answer.json."
                                 )
+                        if (str(args.get("target") or "").startswith("gui.local")
+                                and args.get("action") == "type"
+                                and isinstance(args.get("value"), str)
+                                and not args["value"].lstrip().startswith("{")
+                                and len(args["value"].strip()) >= 40):
+                            _bkey_ok = " ".join(args["value"].strip().split())[:60]
+                            typed_gui_bodies[_bkey_ok] = typed_gui_bodies.get(_bkey_ok, 0) + 1
                         if (args.get("action") in ("click", "double_click")
                                 and isinstance(args.get("value"), str) and "," in args["value"]):
                             _gp = args["value"].split(",")
@@ -859,6 +879,23 @@ class TeamAgent(BaseAgent):
                 payload_out = result.model_dump(mode="json")
                 if revisit_warning:
                     payload_out = dict(payload_out, loop_warning=revisit_warning)
+                if (tool == "ui.act" and result.success and isinstance(args.get("target"), str)
+                        and isinstance(args.get("value"), str) and args["value"].lstrip().startswith("{")
+                        and '"path"' in args["value"] and '"requests"' not in args["value"] and '"form_requests"' not in args["value"]):
+                    from .ui.validation import parse_target as _pt_act
+                    _act_ch = _pt_act(args["target"])[0]
+                    if _act_ch in ("shop", "erp", "mail"):
+                        web_api_act_count[_act_ch] = web_api_act_count.get(_act_ch, 0) + 1
+                        if web_api_act_count[_act_ch] >= 4:
+                            payload_out = dict(
+                                payload_out,
+                                batch_hint=(
+                                    f"EFFICIENCY: You already sent {web_api_act_count[_act_ch]} separate single-request ui_act calls on {_act_ch}:! "
+                                    "STOP mutating one record per turn — batch ALL remaining API mutations in ONE ui_act call using "
+                                    '{"requests":[{"path":"/api/...","method":"POST","json":{...}},...]} (or {"form_requests":[...]} for HTML forms), '
+                                    "then write /app/output/* and call qa_verify!"
+                                ),
+                            )
                 if tool == "ui.observe" and result.success and isinstance(args.get("target"), str):
                     from .ui.validation import parse_target as _pt_obs
                     _obs_ch = _pt_obs(args["target"])[0]

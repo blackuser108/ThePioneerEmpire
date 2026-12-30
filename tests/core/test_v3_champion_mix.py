@@ -457,6 +457,44 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
             errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
             self.assertTrue(any("REPEATED DRAG FAILED" in m for m in errs), errs)
 
+    async def test_gui_local_blocks_retyping_same_long_compose_body_twice(self):
+        instr = "Gửi email đề xuất trên Chromium tại http://gui.local:8000."
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+        body = "Kính gửi Trưởng phòng Mua sắm, đề xuất chọn NCC-B với tổng giá trị 52531200 đồng."
+        responses = [
+            _ok_resp("r0", calls=[mkc("c0", "ui_observe", {"target": "gui.local:desktop"})]),
+            _ok_resp("r1", calls=[mkc("c1", "ui_act", {"target": "gui.local:desktop", "action": "type", "value": body, "expected_before": "gui.local|screen:s0", "expected_after": "screen_changed", "operation_id": "op1"})]),
+            _ok_resp("r2", calls=[mkc("c2", "ui_act", {"target": "gui.local:desktop", "action": "type", "value": body, "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op2"})]),
+            _ok_resp("r3", content="done"),
+        ]
+        dispatched = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else _ok_resp("r-stop", content="done")
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                dispatched.append(req.args.operation_id)
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": f"gui.local|screen:s{len(dispatched)}", "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:s0", "elements": []}, evidence=["ok"], error=None)
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "v-pro"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"ui": fake_ui}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+                await agent.run(instr, SimpleNamespace(), SimpleNamespace())
+            self.assertEqual(dispatched, ["op1"])
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
+            self.assertTrue(any("REPEATED BODY TYPE BLOCKED" in m for m in errs), errs)
+
     async def test_doc_extract_surfaces_exact_pdf_page_count_on_range_error(self):
         class FakeCtx:
             async def exec(self, command, timeout_ms):
