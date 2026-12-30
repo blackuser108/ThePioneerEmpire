@@ -698,13 +698,13 @@ class TeamAgent(BaseAgent):
                         elif (str(args["target"]).startswith("gui.local")
                                 and args.get("action") == "type"
                                 and isinstance(args.get("value"), str)
-                                and not args["value"].lstrip().startswith("{")
                                 and len(args["value"].strip()) >= 40):
-                            _bkey = " ".join(args["value"].strip().split())[:60]
+                            _raw_tv = " ".join(args["value"].strip().split())
+                            _bkey = _raw_tv[:120] if _raw_tv.startswith("{") else _raw_tv[:60]
                             if typed_gui_bodies.get(_bkey, 0) >= 1:
                                 raise ValueError(
-                                    "REPEATED BODY TYPE BLOCKED: you ALREADY typed this exact body text into the compose box "
-                                    "(long text simply scrolls inside the textarea)! STOP scrolling/re-typing — click the Send/Submit button immediately!"
+                                    "REPEATED BODY TYPE BLOCKED: you ALREADY typed this exact form/body text into the compose box "
+                                    "(long text simply scrolls inside the textarea)! STOP scrolling/re-typing — visually verify fields and click the Send/Submit button immediately!"
                                 )
                         elif (str(args["target"]).startswith(("gui.local", "xvfb"))
                                 and args.get("action") == "drag"
@@ -772,11 +772,13 @@ class TeamAgent(BaseAgent):
                         if (str(args.get("target") or "").startswith("gui.local")
                                 and args.get("action") == "type"
                                 and isinstance(args.get("value"), str)
-                                and not args["value"].lstrip().startswith("{")
                                 and len(args["value"].strip()) >= 40):
-                            _bkey_ok = " ".join(args["value"].strip().split())[:60]
+                            _raw_tv_ok = " ".join(args["value"].strip().split())
+                            _bkey_ok = _raw_tv_ok[:120] if _raw_tv_ok.startswith("{") else _raw_tv_ok[:60]
                             typed_gui_bodies[_bkey_ok] = typed_gui_bodies.get(_bkey_ok, 0) + 1
-                        if (args.get("action") in ("click", "double_click")
+                        if args.get("action") in ("type", "scroll"):
+                            recent_gui_clicks.clear()
+                        elif (args.get("action") in ("click", "double_click")
                                 and isinstance(args.get("value"), str) and "," in args["value"]):
                             _gp = args["value"].split(",")
                             if len(_gp) == 2 and _gp[0].strip().isdigit() and _gp[1].strip().isdigit():

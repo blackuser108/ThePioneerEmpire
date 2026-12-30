@@ -526,6 +526,47 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
                 await agent.run(instr, SimpleNamespace(), SimpleNamespace())
         self.assertTrue(any("instruction:" in s and "Call qa_verify directly" in s for s in seen_tool_msgs), seen_tool_msgs)
 
+    async def test_gui_local_blocks_duplicate_fields_json_macro_and_resets_click_loop_after_type(self):
+        instr = "Gửi email đề xuất trên Chromium tại http://gui.local:8000."
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+        macro = json.dumps({"fields": [{"x": 495, "y": 425, "text": "truong.phong@hoabinh.vn"}, {"x": 495, "y": 470, "text": "Re: [M-501]"}]})
+        responses = [
+            _ok_resp("r0", calls=[mkc("c0", "ui_observe", {"target": "gui.local:desktop"})]),
+            _ok_resp("r1", calls=[mkc("c1", "ui_act", {"target": "gui.local:desktop", "action": "type", "value": macro, "expected_before": "gui.local|screen:s0", "expected_after": "screen_changed", "operation_id": "op1"})]),
+            _ok_resp("r2", calls=[mkc("c2", "ui_act", {"target": "gui.local:desktop", "action": "type", "value": macro, "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op2"})]),
+            _ok_resp("r3", calls=[mkc("c3", "ui_act", {"target": "gui.local:desktop", "action": "click", "value": "628,500", "expected_before": "gui.local|screen:s1", "expected_after": "screen_changed", "operation_id": "op3"})]),
+            _ok_resp("r4", calls=[mkc("c4", "ui_act", {"target": "gui.local:desktop", "action": "type", "value": "M-501", "expected_before": "gui.local|screen:s2", "expected_after": "screen_changed", "operation_id": "op4"})]),
+            _ok_resp("r5", calls=[mkc("c5", "ui_act", {"target": "gui.local:desktop", "action": "click", "value": "628,500", "expected_before": "gui.local|screen:s3", "expected_after": "screen_changed", "operation_id": "op5"})]),
+            _ok_resp("r6", calls=[mkc("c6", "ui_act", {"target": "gui.local:desktop", "action": "type", "value": "M-502", "expected_before": "gui.local|screen:s4", "expected_after": "screen_changed", "operation_id": "op6"})]),
+            _ok_resp("r7", calls=[mkc("c7", "ui_act", {"target": "gui.local:desktop", "action": "click", "value": "628,500", "expected_before": "gui.local|screen:s5", "expected_after": "screen_changed", "operation_id": "op7"})]),
+            _ok_resp("r8", content="done"),
+        ]
+        dispatched = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else _ok_resp("r-stop", content="done")
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                dispatched.append(req.args.operation_id)
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": f"gui.local|screen:s{len(dispatched)}", "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:s0", "elements": []}, evidence=["ok"], error=None)
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "v-pro"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"ui": fake_ui}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+                await agent.run(instr, SimpleNamespace(), SimpleNamespace())
+            # op2 blocked as duplicate macro, while op3/op5/op7 clicks with type in between all succeed!
+            self.assertEqual(dispatched, ["op1", "op3", "op4", "op5", "op6", "op7"])
+
     async def test_doc_extract_surfaces_exact_pdf_page_count_on_range_error(self):
         class FakeCtx:
             async def exec(self, command, timeout_ms):
