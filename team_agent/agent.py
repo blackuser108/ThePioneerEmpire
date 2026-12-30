@@ -933,6 +933,13 @@ class TeamAgent(BaseAgent):
                         _sha = str(_ev0).split("sha256=", 1)[1].split()[0].strip() if "sha256=" in str(_ev0) else ""
                         if _sha:
                             payload_out = dict(payload_out, status_hint=f"Call qa_verify directly with artifact={args['path']!r}, expected={{'sha256':{_sha!r}}}, observed={{}}, evidence=[{args['source']!r}], uncertain=[].")
+                    else:
+                        from .qa import sample_instruction_evidence as _sample_ev_w
+                        _vev = sorted(s for s in adapter.sources if s.startswith(("/app/", "/tmp/web_att_")) and not s.startswith("/app/output/") and "/." not in s)[:4]
+                        _sev = _sample_ev_w(adapter)
+                        _ev_use = _vev if _vev else ([_sev] if _sev else [])
+                        if _ev_use:
+                            payload_out = dict(payload_out, status_hint=f"File verified on disk. Call qa_verify directly with artifact={args['path']!r}, observed={{}}, evidence={_ev_use!r}, uncertain=[].")
                 if external_name == "qa_verify" and last_verdict == "PASS" and not core.blocked:
                     if state.complete():
                         if adapter.remaining_ms() < 60_000:

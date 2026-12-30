@@ -495,6 +495,37 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
             errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
             self.assertTrue(any("REPEATED BODY TYPE BLOCKED" in m for m in errs), errs)
 
+    async def test_data_write_emits_valid_evidence_status_hint_for_qa_verify(self):
+        instr = "Chọn một nhà cung cấp hợp lệ có tổng giá thấp nhất và ghi `/app/output/answer.json`."
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+        seen_tool_msgs = []
+        responses = [
+            _ok_resp("r1", calls=[mkc("c1", "data_write", {"path": "/app/output/answer.json", "content": {"de_xuat": "NCC-B"}})]),
+            _ok_resp("r2", content="done"),
+        ]
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                for m in kwargs["messages"]:
+                    if m.get("role") == "tool":
+                        seen_tool_msgs.append(m["content"])
+                return responses.pop(0) if responses else _ok_resp("r-stop", content="done")
+        async def fake_data(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"path": "/app/output/answer.json", "verified": True},
+                          evidence=["Read back answer.json; output verified"], error=None)
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "v-pro"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"data": fake_data}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+                await agent.run(instr, SimpleNamespace(), SimpleNamespace())
+        self.assertTrue(any("instruction:" in s and "Call qa_verify directly" in s for s in seen_tool_msgs), seen_tool_msgs)
+
     async def test_doc_extract_surfaces_exact_pdf_page_count_on_range_error(self):
         class FakeCtx:
             async def exec(self, command, timeout_ms):
