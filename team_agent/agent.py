@@ -373,6 +373,7 @@ class TeamAgent(BaseAgent):
         last_screenshot = None
         clicked_on_screen = {}
         missed_on_screen = {}
+        missed_drags_on_screen = {}
         ctrlf_on_screen = {}
         visited_screens = {}
         web_obs_count = {}
@@ -694,6 +695,15 @@ class TeamAgent(BaseAgent):
                                 "To return from an email/record page, click the in-app nav link or press 'alt+left'."
                             )
                         elif (str(args["target"]).startswith(("gui.local", "xvfb"))
+                                and args.get("action") == "drag"
+                                and isinstance(args.get("expected_before"), str)):
+                            if missed_drags_on_screen.get(args["expected_before"], 0) >= 2:
+                                raise ValueError(
+                                    "REPEATED DRAG FAILED: 2 drags on this exact screen produced no change — STOP dragging! "
+                                    "To view clipped table columns/rows on desktop apps, click a row to inspect details in the side/detail panel, "
+                                    "click inside the table and press key 'Right'/'Left'/'Page_Down'/'Page_Up', or click the scrollbar track directly instead of dragging."
+                                )
+                        elif (str(args["target"]).startswith(("gui.local", "xvfb"))
                                 and args.get("action") == "key"
                                 and isinstance(args.get("value"), str) and "ctrl+f" in args["value"].lower()
                                 and isinstance(args.get("expected_before"), str)):
@@ -820,6 +830,9 @@ class TeamAgent(BaseAgent):
                                 click_missed = True
                                 if isinstance(args.get("expected_before"), str):
                                     missed_on_screen.setdefault(args["expected_before"], []).append(click_mark)
+                        elif (args.get("action") == "drag"
+                                and isinstance(args.get("expected_before"), str)):
+                            missed_drags_on_screen[args["expected_before"]] = missed_drags_on_screen.get(args["expected_before"], 0) + 1
                         elif (args.get("action") == "key"
                                 and isinstance(args.get("value"), str) and "ctrl+f" in args["value"].lower()
                                 and isinstance(args.get("expected_before"), str)):

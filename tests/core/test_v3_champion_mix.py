@@ -419,6 +419,44 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
             ns["_web_download"]("http://mail.local:8080/tep/a.pdf", "/app/output/a.pdf")
         self.assertIn("RETURNS the saved", str(cm.exception))
 
+    async def test_repeated_unchanged_gui_drag_blocked_after_second_miss(self):
+        instr = "Duyệt phiếu chi trên xvfb:99:current."
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+        responses = [
+            _ok_resp("r0", calls=[mkc("c0", "ui_observe", {"target": "xvfb:99:current"})]),
+            _ok_resp("r1", calls=[mkc("c1", "ui_act", {"target": "xvfb:99:current", "action": "drag", "value": "700,755->950,755", "expected_before": "window:1|screen:s0", "expected_after": "screen_changed", "operation_id": "op1"})]),
+            _ok_resp("r2", calls=[mkc("c2", "ui_act", {"target": "xvfb:99:current", "action": "drag", "value": "700,758->950,758", "expected_before": "window:1|screen:s0", "expected_after": "screen_changed", "operation_id": "op2"})]),
+            _ok_resp("r3", calls=[mkc("c3", "ui_act", {"target": "xvfb:99:current", "action": "drag", "value": "700,760->950,760", "expected_before": "window:1|screen:s0", "expected_after": "screen_changed", "operation_id": "op3"})]),
+            _ok_resp("r4", content="done"),
+        ]
+        dispatched = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else _ok_resp("r-stop", content="done")
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                dispatched.append(req.args.operation_id)
+                from team_agent.contracts import Failure
+                return Result(version="2.1", call_id=req.call_id, success=False,
+                              data={}, evidence=[], error=Failure(code="VERIFY_FAILED", message="screen unchanged after GUI drag", retryable=False))
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "window:1|screen:s0", "elements": []}, evidence=["ok"], error=None)
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "v-pro"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"ui": fake_ui}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+                await agent.run(instr, SimpleNamespace(), SimpleNamespace())
+            self.assertEqual(dispatched, ["op1", "op2"])
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
+            self.assertTrue(any("REPEATED DRAG FAILED" in m for m in errs), errs)
+
     async def test_doc_extract_surfaces_exact_pdf_page_count_on_range_error(self):
         class FakeCtx:
             async def exec(self, command, timeout_ms):

@@ -1060,10 +1060,14 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
         coords = _parse_drag(val)
         if not coords:
             return _fail("INVALID_INPUT", "invalid xvfb drag coordinates")
-        cmds.append([xdotool, "mousemove", "--sync", str(coords[0]), str(coords[1]),
-                     "mousedown", "1", "sleep", "0.05",
-                     "mousemove", "--sync", str(coords[2]), str(coords[3]),
-                     "sleep", "0.05", "mouseup", "1"])
+        _x1, _y1, _x2, _y2 = coords
+        _drag_cmd = [xdotool, "mousemove", "--sync", str(_x1), str(_y1), "mousedown", "1", "sleep", "0.05"]
+        for _step in (1, 2, 3, 4):
+            _ix = int(round(_x1 + (_x2 - _x1) * _step / 4.0))
+            _iy = int(round(_y1 + (_y2 - _y1) * _step / 4.0))
+            _drag_cmd.extend(["mousemove", "--sync", str(_ix), str(_iy), "sleep", "0.03"])
+        _drag_cmd.extend(["sleep", "0.04", "mouseup", "1"])
+        cmds.append(_drag_cmd)
     elif action == "type":
         raw_t = val.strip()
         handled_macro = False
