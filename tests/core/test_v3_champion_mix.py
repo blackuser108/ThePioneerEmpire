@@ -1,0 +1,258 @@
+"""TDD tests for V3.0 Champion Mix (v-pro retention, OCR routing, domain_hints, ping-pong fix, wrapup, doc count, worker params)."""
+import json
+import os
+import tempfile
+import time
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from team_agent.agent import TeamAgent
+from team_agent.contracts import Request, Result
+from team_agent.core import Core
+from team_agent.core.budget import TokenBudget
+from team_agent.core.domain_hints import for_instruction
+from team_agent.core.harbor_adapter import HarborAdapter, _fallback_sort_key
+from team_agent.core.trajectory import Trajectory
+from team_agent import doc
+
+
+def _ok_resp(rid, model="v-pro", tokens=60, content="ok", calls=None):
+    return SimpleNamespace(
+        id=rid,
+        model=model,
+        usage=SimpleNamespace(total_tokens=tokens),
+        choices=[SimpleNamespace(
+            finish_reason="tool_calls" if calls else "stop",
+            message=SimpleNamespace(content=content, tool_calls=list(calls or [])),
+        )],
+    )
+
+
+class _RL429(Exception):
+    def __init__(self, msg="429", retry_after=None, extra_headers=None):
+        super().__init__(msg)
+        self.status_code = 429
+        hdrs = dict(extra_headers or {})
+        if retry_after is not None:
+            hdrs["retry-after"] = str(retry_after)
+        self.response = SimpleNamespace(status_code=429, headers=hdrs)
+
+
+class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
+    def _adapter(self, gateway, model="v-pro", limit=100_000):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        trace = Trajectory(tmp.name)
+        budget = TokenBudget(limit=limit, context_limit=64_000)
+        return HarborAdapter(None, gateway, model, time.monotonic() + 200, budget, trace), trace
+
+    async def test_vpro_retains_on_brief_429_and_clears_cooldown_on_recovery(self):
+        seen = []
+
+        async def create(**kwargs):
+            seen.append(kwargs["model"])
+            if len(seen) <= 2:
+                raise _RL429("429", retry_after=1, extra_headers={
+                    "x-ratelimit-remaining-requests": "0",
+                    "x-request-id": "req-abc",
+                    "authorization": "Bearer SECRET_MUST_NOT_LOG",
+                })
+            return _ok_resp("ok-vpro", model="v-pro")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, trace = self._adapter(gw)
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}), \
+                patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None) as slp:
+            resp = await adapter.complete([{"role": "user", "content": "solve"}], max_tokens=256)
+        self.assertEqual(resp.id, "ok-vpro")
+        self.assertEqual(seen, ["v-pro", "v-pro", "v-pro"])
+        self.assertEqual(adapter._consec_429.get("v-pro"), 0)
+        self.assertNotIn("v-pro", adapter._model_cooldown)
+        self.assertGreaterEqual(slp.await_args_list[0].args[0], 2.5)
+        self.assertGreaterEqual(slp.await_args_list[1].args[0], 6.0)
+        raw_trace = Path(trace.path).read_text(encoding="utf-8")
+        self.assertNotIn("SECRET_MUST_NOT_LOG", raw_trace)
+        err_ev = next(e for e in json.loads(raw_trace)["events"] if e["type"] == "model_error")
+        self.assertEqual(err_ev["status_code"], 429)
+        self.assertEqual(err_ev["rate_limit_headers"]["x-request-id"], "req-abc")
+
+    async def test_fallback_sort_key_always_prefers_vflash_over_vswift(self):
+        for has_img in (False, True):
+            ranked = sorted(["v-swift", "v-flash", "v-pro"], key=lambda m: _fallback_sort_key(m, has_img=has_img))
+            self.assertEqual(ranked, ["v-pro", "v-flash", "v-swift"])
+
+    async def test_infer_routes_small_ocr_to_vpro_and_large_to_vflash_with_temperature_zero(self):
+        calls = []
+
+        async def create(**kwargs):
+            calls.append(dict(kwargs))
+            return _ok_resp(f"ocr-{len(calls)}", model=kwargs["model"], content="extracted")
+
+        gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        adapter, _ = self._adapter(gw)
+        async def fake_img(path, timeout_ms, **kw):
+            return "data:image/png;base64,AA=="
+        adapter._image_url = fake_img
+        with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}):
+            await adapter.infer("read invoice", ["/app/files/1.png", "/app/files/2.png"], 5000)
+            await adapter.infer("read batch", ["/app/files/1.png", "/app/files/2.png", "/app/files/3.png"], 5000)
+        self.assertEqual(calls[0]["model"], "v-pro")
+        self.assertEqual(calls[0].get("reasoning_effort"), "low")
+        self.assertNotIn("temperature", calls[0])
+        self.assertIn("crossed-out vs valid entries", calls[0]["messages"][0]["content"])
+        self.assertEqual(calls[1]["model"], "v-flash")
+        self.assertEqual(calls[1].get("temperature"), 0.0)
+        self.assertNotIn("reasoning_effort", calls[1])
+
+    async def test_domain_hints_selection_and_system_prompt_injection(self):
+        self.assertEqual(for_instruction("short"), "")
+        h = for_instruction("Đối chiếu 3 chiều PO, phiếu nhận hàng và hóa đơn viết tay bằng chữ rồi gửi email phản hồi.")
+        self.assertIn("[Domain checklist", h)
+        self.assertLessEqual(h.count("[Domain checklist"), 2)
+
+        seen_sys = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                seen_sys.append(kwargs["messages"][0]["content"])
+                return _ok_resp("r0", content="done")
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "v-pro"
+            agent.logs_dir = Path(td)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+                await agent.run("Phân tích nhật ký .log theo múi giờ UTC+7 và ghi /app/output/answer.json", SimpleNamespace(), SimpleNamespace())
+        self.assertIn("Logs / Backups / Config / PII", seen_sys[0])
+
+    async def test_ping_pong_allows_body_batch_list_clicks_on_fresh_screens_but_blocks_revisited_screens(self):
+        instr = "Duyệt đơn nghỉ phép trên Chromium tại http://gui.local:8000."
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+
+        # 5 alternating clicks in body (y > 135) on 5 BRAND-NEW screen hashes -> must ALL succeed!
+        clicks = [("300,260", "s0"), ("520,480", "s1"), ("301,261", "s2"), ("521,479", "s3"), ("300,260", "s4")]
+        responses = [_ok_resp("r0", calls=[mkc("c0", "ui_observe", {"target": "gui.local:desktop"})])] + [
+            _ok_resp(f"r{i}", calls=[mkc(f"c{i}", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": xy,
+                "expected_before": f"gui.local|screen:{sh}", "expected_after": "screen_changed", "operation_id": f"op{i}",
+            })])
+            for i, (xy, sh) in enumerate(clicks, 1)
+        ] + [_ok_resp("r-end", content="done")]
+        dispatched = []
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses.pop(0) if responses else _ok_resp("r-stop", content="done")
+        async def fake_ui(req, ctx):
+            if req.args.tool == "ui.act":
+                dispatched.append(req.args.operation_id)
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": f"gui.local|screen:s{len(dispatched)}",
+                                    "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:s0", "elements": [{"id": "d", "role": "window", "text": "x"}]},
+                          evidence=["ok"], error=None)
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "v-pro"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"ui": fake_ui}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+                await agent.run(instr, SimpleNamespace(), SimpleNamespace())
+        self.assertEqual(dispatched, ["op1", "op2", "op3", "op4", "op5"])
+
+        # Same body clicks but revisiting the EXACT same 2 screen hashes -> must BLOCK on op5!
+        revisit_clicks = [("300,260", "sA"), ("520,480", "sB"), ("300,260", "sA"), ("520,480", "sB"), ("300,260", "sA")]
+        responses2 = [_ok_resp("r0", calls=[mkc("c0", "ui_observe", {"target": "gui.local:desktop"})])] + [
+            _ok_resp(f"r{i}", calls=[mkc(f"c{i}", "ui_act", {
+                "target": "gui.local:desktop", "action": "click", "value": xy,
+                "expected_before": f"gui.local|screen:{sh}", "expected_after": "screen_changed", "operation_id": f"op{i}",
+            })])
+            for i, (xy, sh) in enumerate(revisit_clicks, 1)
+        ] + [_ok_resp("r-end", content="done")]
+        dispatched2 = []
+        class FakeGW2:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                return responses2.pop(0) if responses2 else _ok_resp("r-stop", content="done")
+        async def fake_ui2(req, ctx):
+            if req.args.tool == "ui.act":
+                dispatched2.append(req.args.operation_id)
+                nxt = "sB" if len(dispatched2) % 2 == 1 else "sA"
+                return Result(version="2.1", call_id=req.call_id, success=True,
+                              data={"state": "screen_changed", "page_state": f"gui.local|screen:{nxt}",
+                                    "operation_id": req.args.operation_id, "verified": True},
+                              evidence=["ok"], error=None)
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"state": "gui.local|screen:sA", "elements": [{"id": "d", "role": "window", "text": "x"}]},
+                          evidence=["ok"], error=None)
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW2()
+            agent.model_name = "v-pro"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"ui": fake_ui2}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro"}):
+                await agent.run(instr, SimpleNamespace(), SimpleNamespace())
+            self.assertEqual(dispatched2, ["op1", "op2", "op3", "op4"])
+            evs = json.loads((Path(td) / "trajectory.json").read_text(encoding="utf-8"))["events"]
+            errs = [e["result"]["error"]["message"] for e in evs if e.get("type") == "tool" and not e["result"]["success"]]
+            self.assertTrue(any("PING-PONG LOOP" in m for m in errs), errs)
+
+    async def test_wrapup_checkpoint_emits_once_when_budget_low(self):
+        instr = "Tính tổng dữ liệu và ghi `/app/output/answer.json`."
+        def mkc(cid, name, args):
+            return SimpleNamespace(id=cid, type="function", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+        seen_msgs = []
+        turn = {"n": 0}
+        class FakeGW:
+            def __init__(self):
+                self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+            async def create(self, **kwargs):
+                turn["n"] += 1
+                seen_msgs.append(list(kwargs["messages"]))
+                if turn["n"] <= 6:
+                    return _ok_resp(f"r{turn['n']}", tokens=40_000, calls=[
+                        mkc(f"c{turn['n']}", "data_inspect", {"path": "/app/files/a.csv"})
+                    ])
+                return _ok_resp("r-done", tokens=100, content="done")
+        async def fake_data(req, ctx):
+            return Result(version="2.1", call_id=req.call_id, success=True,
+                          data={"summary": "ok", "sample": []}, evidence=["ok"], error=None)
+        with tempfile.TemporaryDirectory() as td:
+            agent = TeamAgent.__new__(TeamAgent)
+            agent._connection = lambda: FakeGW()
+            agent.model_name = "v-pro"
+            agent.logs_dir = Path(td)
+            agent._new_core = lambda adapter, trajectory: Core(adapter, {"data": fake_data}, trajectory=trajectory)
+            with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro", "TEAM_TOKEN_LIMIT": "350000"}):
+                await agent.run(instr, SimpleNamespace(), SimpleNamespace())
+        wrapups = [
+            m["content"] for m in seen_msgs[-1]
+            if m.get("role") == "user" and isinstance(m.get("content"), str) and "Budget/time checkpoint" in m["content"]
+        ]
+        self.assertEqual(len(wrapups), 1)
+
+    async def test_doc_extract_surfaces_exact_pdf_page_count_on_range_error(self):
+        class FakeCtx:
+            async def exec(self, command, timeout_ms):
+                return 0, json.dumps({"error": "range", "count": 9}), ""
+            async def infer(self, prompt, images, timeout_ms):
+                return "{}"
+        req = Request(version="2.1", call_id="c1", timeout_ms=5000,
+                      args={"tool": "doc.extract", "path": "/app/files/long.pdf", "fields": ["text"]})
+        res = await doc.handle(req, FakeCtx())
+        self.assertFalse(res.success)
+        self.assertIn("document has 9 page(s)", res.error.message)
+
+
+if __name__ == "__main__":
+    unittest.main()

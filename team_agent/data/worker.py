@@ -849,18 +849,30 @@ def _safe_web_url(url):
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, safe_path, safe_query, "")), parsed
 
 
-def _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024):
+def _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024, params=None, headers=None, timeout=15.0):
+    if isinstance(params, dict) and params:
+        q = urllib.parse.urlencode(params, doseq=True)
+        if q:
+            url = f"{url}&{q}" if "?" in url else f"{url}?{q}"
     safe_url, parsed = _safe_web_url(url)
-    headers = {}
+    req_headers = {}
+    if isinstance(headers, dict):
+        for hk, hv in headers.items():
+            if isinstance(hk, str) and isinstance(hv, str) and hk.lower() in {"accept", "accept-language", "user-agent", "x-requested-with"}:
+                req_headers[hk] = hv[:256]
     sess = _FS_ROOT / "app" / ".session"
     if sess.is_file():
         cookie = sess.read_text(encoding="utf-8", errors="replace").strip()
         if cookie:
-            headers["Cookie"] = cookie
-    req = urllib.request.Request(safe_url, headers=headers, method="GET")
+            req_headers["Cookie"] = cookie
+    try:
+        req_timeout = min(max(float(timeout), 1.0), 25.0)
+    except (TypeError, ValueError):
+        req_timeout = 15.0
+    req = urllib.request.Request(safe_url, headers=req_headers, method="GET")
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
     try:
-        with opener.open(req, timeout=15.0) as resp:
+        with opener.open(req, timeout=req_timeout) as resp:
             ctype = resp.headers.get("Content-Type", "")
             cdisp = resp.headers.get("Content-Disposition", "")
             data = resp.read(max_bytes + 1)
@@ -871,13 +883,13 @@ def _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024):
         raise ValueError(f"HTTP {exc.code} for {parsed.path}" + (" (check /assets/app.js or observed HTML links once for exact URLs instead of guessing)" if exc.code == 404 else "")) from exc
 
 
-def _web_get(url):
-    data, _, _ = _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024)
+def _web_get(url, params=None, headers=None, timeout=15.0):
+    data, _, _ = _web_fetch_bytes(url, max_bytes=2 * 1024 * 1024, params=params, headers=headers, timeout=timeout)
     return data.decode("utf-8", errors="replace")
 
 
-def _web_download(url, _unused=None):
-    data, ctype, cdisp = _web_fetch_bytes(url, max_bytes=_MAX_FILE)
+def _web_download(url, params=None, headers=None, timeout=15.0):
+    data, ctype, cdisp = _web_fetch_bytes(url, max_bytes=_MAX_FILE, params=params, headers=headers, timeout=timeout)
     ct = ctype.lower()
     hint = (url + " " + cdisp).lower()
     if data.startswith(b"%PDF-") or "application/pdf" in ct:

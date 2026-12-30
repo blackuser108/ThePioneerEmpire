@@ -27,6 +27,7 @@ else:
         from harbor.agents.terminus_2.terminus_2 import Terminus2
         _SPEC = Terminus2.MODEL_CONNECTION
 
+from .core.domain_hints import for_instruction as _domain_hints
 from .core.hybrid import TaskProfile, RunState
 from .core.prompts import build_system_prompt
 from .core import Core
@@ -358,13 +359,17 @@ class TeamAgent(BaseAgent):
                                    "elapsed_ms": int((time.monotonic() - started) * 1000),
                                    "remaining_tokens": budget.remaining})
                 return status
+        base_sys = build_system_prompt(state.profile)
+        hints = _domain_hints(instruction)
+        sys_prompt = f"{base_sys}\n\n{hints}" if hints else base_sys
         messages = [
-            {"role": "system", "content": build_system_prompt(state.profile)},
+            {"role": "system", "content": sys_prompt},
             {"role": "user", "content": instruction},
         ]
         last_verdict = None
         nudges = 0
         boost_max = False
+        wrapup_sent = False
         last_screenshot = None
         clicked_on_screen = {}
         missed_on_screen = {}
@@ -378,7 +383,7 @@ class TeamAgent(BaseAgent):
         last_ui_state = {}
         seen_gui_ops = {}
 
-        for _ in range(96):
+        for turn_idx in range(96):
             try:
                 tools = state.tools(_OPENAI_TOOLS)
                 messages = state.compact(messages)
@@ -651,6 +656,8 @@ class TeamAgent(BaseAgent):
                                         'use Ctrl+F {"sequence":["ctrl+f","ctrl+a","backspace","type:<exact link text>","escape","return"]} for HTML text links, or press "alt+left" to go back.'
                                     )
                                 if (len(recent_gui_clicks) >= 4
+                                        and (visited_screens.get(args["expected_before"], 0) >= 2
+                                             or min(_cy, recent_gui_clicks[-1][1]) <= 135)
                                         and abs(_cx - recent_gui_clicks[-2][0]) <= 10 and abs(_cy - recent_gui_clicks[-2][1]) <= 10
                                         and abs(_cx - recent_gui_clicks[-4][0]) <= 10 and abs(_cy - recent_gui_clicks[-4][1]) <= 10
                                         and abs(recent_gui_clicks[-1][0] - recent_gui_clicks[-3][0]) <= 10
@@ -712,14 +719,24 @@ class TeamAgent(BaseAgent):
                         if isinstance(_st_v, str) and _st_v and _st_v != "screen_changed":
                             last_ui_state[args["target"]] = _st_v
                     if (tool == "ui.act" and result.success
-                            and str(args.get("target") or "").startswith(("gui.local", "xvfb"))
-                            and args.get("action") in ("click", "double_click")
-                            and isinstance(args.get("value"), str) and "," in args["value"]):
-                        _gp = args["value"].split(",")
-                        if len(_gp) == 2 and _gp[0].strip().isdigit() and _gp[1].strip().isdigit():
-                            recent_gui_clicks.append((int(_gp[0].strip()), int(_gp[1].strip())))
-                            if len(recent_gui_clicks) > 12:
-                                del recent_gui_clicks[:-12]
+                            and str(args.get("target") or "").startswith(("gui.local", "xvfb"))):
+                        _ps_track = (result.data or {}).get("page_state")
+                        if isinstance(_ps_track, str) and _ps_track:
+                            visited_screens[_ps_track] = visited_screens.get(_ps_track, 0) + 1
+                            _is_cf_t = args.get("action") == "key" and "ctrl+f" in str(args.get("value") or "").lower()
+                            if visited_screens[_ps_track] >= 3 and (args.get("action") in ("click", "double_click") or _is_cf_t):
+                                revisit_warning = (
+                                    f"LOOP WARNING: you landed on this EXACT screen {visited_screens[_ps_track]} times! "
+                                    "STOP repeating the same click or Ctrl+F! Use 'ctrl+1' if on a PDF tab, 'alt+left' to go back, "
+                                    "a genuinely different coordinate from the red 100px grid, or proceed to mutations and answer.json."
+                                )
+                        if (args.get("action") in ("click", "double_click")
+                                and isinstance(args.get("value"), str) and "," in args["value"]):
+                            _gp = args["value"].split(",")
+                            if len(_gp) == 2 and _gp[0].strip().isdigit() and _gp[1].strip().isdigit():
+                                recent_gui_clicks.append((int(_gp[0].strip()), int(_gp[1].strip())))
+                                if len(recent_gui_clicks) > 12:
+                                    del recent_gui_clicks[:-12]
                     if tool in ("data.write", "ui.act") and (
                         result.success
                         or not result.error
@@ -770,17 +787,7 @@ class TeamAgent(BaseAgent):
                                 and isinstance(args.get("expected_before"), str)):
                             _cf_key = (args["expected_before"], " ".join(args["value"].strip().lower().split()))
                             ctrlf_on_screen[_cf_key] = ctrlf_on_screen.get(_cf_key, 0) + 1
-                        if tool == "ui.act" and str(args.get("target") or "").startswith(("gui.local", "xvfb")):
-                            _ps = result.data.get("page_state")
-                            if isinstance(_ps, str) and _ps:
-                                visited_screens[_ps] = visited_screens.get(_ps, 0) + 1
-                                _is_cf = args.get("action") == "key" and "ctrl+f" in str(args.get("value") or "").lower()
-                                if visited_screens[_ps] >= 3 and (args.get("action") in ("click", "double_click") or _is_cf):
-                                    revisit_warning = (
-                                        f"LOOP WARNING: you landed on this EXACT screen {visited_screens[_ps]} times! "
-                                        "STOP repeating the same click or Ctrl+F! Use 'ctrl+1' if on a PDF tab, 'alt+left' to go back, "
-                                        "a genuinely different coordinate from the red 100px grid, or proceed to mutations and answer.json."
-                                    )
+                        pass
                     elif (tool == "ui.act" and not result.success and result.error
                           and "screen unchanged" in (result.error.message or "")
                           and str(args.get("target") or "").startswith(("gui.local", "xvfb"))):
@@ -887,6 +894,25 @@ class TeamAgent(BaseAgent):
             if any(n > 4 for n in state.repairs.values()) or state.failures >= 16:
                 trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": "repair limit"})
                 return "BLOCKED"
+            wrapup_note = None
+            low_tokens = budget.limit >= 300_000 and budget.remaining <= 150_000 and turn_idx >= 4
+            low_time = adapter.remaining_ms() <= 85_000 and (time.monotonic() - started) >= 60.0
+            if (not wrapup_sent and (low_tokens or low_time)
+                    and not (last_verdict == "PASS" and state.complete())
+                    and not core.blocked and adapter.remaining_ms() > 15_000):
+                wrapup_sent = True
+                from .ui.validation import parse_target as _pt_w
+                acted_ch = ({_pt_w(t[3:])[0] for t in state.actions}
+                            & {_pt_w(t[3:])[0] for t in state.verified if t.startswith("ui:")})
+                missing_mut = sorted(state.profile.mutations - acted_ch)
+                missing_out = sorted(state.profile.outputs - state.written)
+                pending_ver = sorted(state.unverified())
+                wrapup_note = (
+                    f"Budget/time checkpoint ({budget.remaining} tokens, {adapter.remaining_ms() // 1000}s left). "
+                    f"Stop redundant exploration now. Missing mutations: {missing_mut}; "
+                    f"missing outputs: {missing_out}; unverified targets: {pending_ver}. "
+                    "Immediately complete required mutations, write all required /app/output/* files, and call qa_verify for each."
+                )
             if screenshots or (click_missed and last_screenshot):
                 img_path = screenshots[-1] if screenshots else last_screenshot
                 mark_pt = click_mark
@@ -917,6 +943,8 @@ class TeamAgent(BaseAgent):
                     )
                 if revisit_warning:
                     img_prompt = revisit_warning + " " + img_prompt
+                if wrapup_note:
+                    img_prompt = wrapup_note + " " + img_prompt
                 img_prompt += getattr(adapter, "_screen_hint", "")
                 parts = [
                     {"type": "text", "text": img_prompt},
@@ -928,5 +956,7 @@ class TeamAgent(BaseAgent):
                         {"type": "image_url", "image_url": {"url": detail}},
                     ])
                 messages.append({"role": "user", "content": parts})
+            elif wrapup_note:
+                messages.append({"role": "user", "content": wrapup_note})
         trajectory.append({"type": "stopped", "status": "BLOCKED", "reason": "tool turn limit"})
         return "BLOCKED"

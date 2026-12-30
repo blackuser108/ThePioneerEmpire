@@ -201,7 +201,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
 
         async def create(**kwargs):
             seen.append(dict(kwargs))
-            if len(seen) <= 2:
+            if len(seen) <= 3:
                 raise RateLimitError("429", retry_after=1)
             return _ok_resp("r-fb", model=None, tokens=50)
 
@@ -209,13 +209,10 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         adapter, _, trace = self._adapter(gw, model="v-pro", limit=100_000)
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             await adapter.complete([{"role": "user", "content": "hi"}], max_tokens=256)
-        # Each 429 should route to a model that has not just been throttled.
-        self.assertEqual(seen[0]["model"], "v-pro")
+        # V3.0 retains v-pro on attempt 0 & 1 of a fresh 429, then rotates to v-flash (not v-swift).
+        self.assertEqual([s["model"] for s in seen], ["v-pro", "v-pro", "v-pro", "v-flash"])
         self.assertEqual(seen[0].get("reasoning_effort"), "low")
-        self.assertEqual(seen[1]["model"], "v-swift")
-        self.assertNotIn("reasoning_effort", seen[1])
-        self.assertEqual(seen[2]["model"], "v-flash")
-        self.assertNotIn("reasoning_effort", seen[2])
+        self.assertNotIn("reasoning_effort", seen[3])
         import json, pathlib
         events = json.loads((pathlib.Path(trace.path)).read_text("utf-8"))["events"]
         model_ev = next(e for e in events if e["type"] == "model")
@@ -286,14 +283,19 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
 
         async def create(**kwargs):
             seen.append(kwargs["model"])
-            return _ok_resp("rv", model=kwargs["model"], tokens=20, content="text")
+            return _ok_resp(f"rv-{len(seen)}", model=kwargs["model"], tokens=20, content="text")
 
         gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
+        async def fake_img_url(path, timeout_ms, **kw):
+            return "data:image/png;base64,AA=="
+        adapter._image_url = fake_img_url
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}):
-            out = await adapter.infer("ocr", [], 5000)
-        self.assertEqual(out, "text")
-        self.assertEqual(seen, ["v-flash"])
+            out1 = await adapter.infer("ocr", ["/app/files/a.png"], 5000)
+            out3 = await adapter.infer("ocr", ["/app/files/a.png", "/app/files/b.png", "/app/files/c.png"], 5000)
+        self.assertEqual(out1, "text")
+        self.assertEqual(out3, "text")
+        self.assertEqual(seen, ["v-pro", "v-flash"])
 
 
     async def test_ratelimit_cooldown_skips_throttled_vpro_on_next_turn(self):
@@ -310,11 +312,11 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             await adapter.complete([{"role": "user", "content": "t1"}], max_tokens=128)
-            self.assertEqual(seen, ["v-pro", "v-swift"])
+            self.assertEqual(seen, ["v-pro", "v-flash"])
             # Turn 2 must skip cooled v-pro immediately (0 wasted v-pro 429s!).
             seen.clear()
             await adapter.complete([{"role": "user", "content": "t2"}], max_tokens=128)
-        self.assertEqual(seen, ["v-swift"])
+        self.assertEqual(seen, ["v-flash"])
 
 
     async def test_tight_deadline_switches_to_fallback_instead_of_aborting_at_19s(self):
@@ -331,23 +333,23 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         adapter.deadline = time.monotonic() + 19.0
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             await adapter.complete([{"role": "user", "content": "final"}], max_tokens=128)
-        self.assertEqual(seen, ["v-pro", "v-swift"])
+        self.assertEqual(seen, ["v-pro", "v-flash"])
 
     async def test_sustained_429_streak_rotates_immediately_without_double_hitting_vpro(self):
         seen = []
 
         async def create(**kwargs):
             seen.append(kwargs["model"])
-            if kwargs["model"] in ("v-pro", "v-swift"):
+            if kwargs["model"] in ("v-pro", "v-flash"):
                 raise RateLimitError("429", retry_after=1)
-            return _ok_resp("ok-flash", model=kwargs["model"], tokens=20)
+            return _ok_resp("ok-swift", model=kwargs["model"], tokens=20)
 
         gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
         adapter._consec_429["v-pro"] = 2  # Cooldown expired, but v-pro is still in a 429 streak.
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             await adapter.complete([{"role": "user", "content": "streak"}], max_tokens=128)
-        self.assertEqual(seen, ["v-pro", "v-swift", "v-flash"])
+        self.assertEqual(seen, ["v-pro", "v-flash", "v-swift"])
 
 
     async def test_very_tight_deadline_3_5s_fails_over_to_vswift_instead_of_aborting(self):
@@ -364,7 +366,7 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
         adapter.deadline = time.monotonic() + 3.5
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}),                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             await adapter.complete([{"role": "user", "content": "final-done"}], max_tokens=128)
-        self.assertEqual(seen, ["v-pro", "v-swift"])
+        self.assertEqual(seen, ["v-pro", "v-flash"])
 
     async def test_exponential_429_cooldown_scales_with_streak(self):
         seen = []
@@ -381,13 +383,13 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             t0 = time.monotonic()
             await adapter.complete([{"role": "user", "content": "burst"}], max_tokens=128)
             self.assertEqual(adapter._consec_429["v-pro"], 1)
-            self.assertGreaterEqual(adapter._model_cooldown["v-pro"] - t0, 12.0)
+            self.assertGreaterEqual(adapter._model_cooldown["v-pro"] - t0, 9.5)
             # Simulate the next turn after the cooldown rather than retrying during it.
             adapter._model_cooldown["v-pro"] = time.monotonic() - 1
             await adapter.complete([{"role": "user", "content": "burst2"}], max_tokens=128)
-            self.assertEqual(seen, ["v-pro", "v-swift", "v-pro", "v-swift"])
+            self.assertEqual(seen, ["v-pro", "v-pro", "v-pro", "v-flash", "v-pro", "v-flash"])
             cd_after_2 = adapter._model_cooldown["v-pro"] - t0
-            self.assertGreaterEqual(cd_after_2, 20.0)
+            self.assertGreaterEqual(cd_after_2, 14.5)
 
     async def test_vision_turn_fallback_prefers_vflash_over_vswift(self):
         seen = []
@@ -439,14 +441,14 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
 
         gw = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         adapter, _, _ = self._adapter(gw, model="v-pro", limit=100_000)
-        adapter._consec_429["v-pro"] = 4
+        adapter._consec_429["v-pro"] = 5
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-flash,v-swift,v-pro"}), \
                 patch("team_agent.core.harbor_adapter.asyncio.sleep", return_value=None):
             t0 = time.monotonic()
             await adapter.complete([{"role": "user", "content": "quota"}], max_tokens=128)
             cd = adapter._model_cooldown["v-pro"] - t0
-            self.assertGreaterEqual(cd, 80.0)
-            self.assertLessEqual(cd, 125.0)
+            self.assertGreaterEqual(cd, 85.0)
+            self.assertLessEqual(cd, 95.0)
 
     async def test_api_connection_error_after_429_streak_retries_and_rotates_fallback(self):
         class APIConnectionError(Exception):
@@ -572,8 +574,8 @@ class AdapterV2Tests(unittest.IsolatedAsyncioTestCase):
             t0 = time.monotonic()
             await adapter.complete([{"role": "user", "content": "burst"}], max_tokens=128)
             cd = adapter._model_cooldown["v-pro"] - t0
-            self.assertGreaterEqual(cd, 40.0)
-            self.assertLessEqual(cd, 125.0)
+            self.assertGreaterEqual(cd, 24.0)
+            self.assertLessEqual(cd, 30.0)
 
     async def test_near_deadline_caps_primary_timeout_leaving_room_for_fallback(self):
         seen_timeouts = []
