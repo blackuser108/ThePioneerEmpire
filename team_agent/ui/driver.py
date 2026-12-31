@@ -1169,14 +1169,29 @@ def _handle_xvfb(payload: dict, timeout: float) -> dict:
             elif isinstance(obj, dict) and isinstance(obj.get("keys"), list):
                 parts = [str(k).strip() for k in obj["keys"] if str(k).strip()]
             elif isinstance(obj, dict) and isinstance(obj.get("key"), str):
-                parts = [p.strip() for p in re.split(r"[+\s]+", obj["key"].strip()) if p.strip()]
+                parts = [p.strip() for p in obj["key"].strip().split() if p.strip()]
             else:
                 return _fail("INVALID_INPUT", "unsupported xvfb key JSON shape (use keys, key, or sequence)")
         if not handled_seq:
-            if not parts:
-                parts = [p.strip() for p in re.split(r"[+\s]+", raw_k) if p.strip()]
-            mapped = [_x11_map.get(p.lower(), p) for p in parts]
-            cmds.append([xdotool, "key", "--", "+".join(mapped)])
+            _mods = {"ctrl", "control", "alt", "shift", "super", "super_l", "meta"}
+            raw_items = parts if parts is not None else [p.strip() for p in raw_k.split() if p.strip()]
+            if not raw_items or len(raw_items) > 10:
+                return _fail("INVALID_INPUT", "xvfb key list must contain 1..10 entries")
+            if len(raw_items) == 1:
+                chord = _map_x11_chord(raw_items[0])
+                if not chord:
+                    return _fail("INVALID_INPUT", f"invalid xvfb key value: {val!r}")
+                cmds.append([xdotool, "key", "--", chord])
+            elif all("+" not in it and _x11_map.get(it.lower(), it).lower() in _mods for it in raw_items[:-1]):
+                mapped = [_x11_map.get(p.lower(), p) for p in raw_items]
+                cmds.append([xdotool, "key", "--", "+".join(mapped)])
+            else:
+                for item in raw_items:
+                    chord = _map_x11_chord(item)
+                    if not chord:
+                        return _fail("INVALID_INPUT", f"invalid xvfb key value: {item!r}")
+                    cmds.append([xdotool, "key", "--", chord])
+                step_delay = 0.12
     elif action == "scroll":
         raw_s = val.strip()
         sx, sy, dy = None, None, 3

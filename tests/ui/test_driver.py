@@ -890,5 +890,71 @@ class DriverTransportTests(unittest.IsolatedAsyncioTestCase):
             srv.shutdown()
             srv.server_close()
 
+
+    async def test_xvfb_v313_key_list_and_space_keys_split_while_modifier_chords_stay_joined(self):
+        with tempfile.TemporaryDirectory() as td_dir:
+            td_path = Path(td_dir)
+            bin_dir = td_path / "bin"
+            bin_dir.mkdir()
+            state_file = td_path / "xvfb_state.json"
+            state_file.write_text(json.dumps({"win_id": "2097715", "win_name": "TkApp", "screen_tag": 1, "actions": []}), encoding="utf-8")
+            _install_xvfb_shims(bin_dir, state_file)
+            ctx = SubprocessDriverContext(
+                env_overrides={"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}", "TEAM_UI_TMP_DIR": "/tmp"},
+                allowed_channels={"xvfb"},
+            )
+            try:
+                core = Core(ctx)
+                obs = await core.call(tool="ui.observe", target="xvfb:99:current")
+                self.assertTrue(obs.success, obs.error)
+
+                # Non-modifier keys JSON must dispatch separately, NEVER Home+Down+Return
+                r1 = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value=json.dumps({"keys": ["Home", "Down", "Return"]}),
+                    expected_before=obs.data["state"], expected_after="screen_changed",
+                    operation_id="xvfb-v313-1",
+                )
+                self.assertTrue(r1.success, r1.error)
+
+                # Space-separated non-modifier keys must also dispatch separately
+                r2 = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value="Down Return",
+                    expected_before=r1.data["page_state"], expected_after="screen_changed",
+                    operation_id="xvfb-v313-2",
+                )
+                self.assertTrue(r2.success, r2.error)
+
+                # Modifier chords (list or '+' string) must stay joined as a single chord
+                r3 = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value=json.dumps(["ctrl", "a"]),
+                    expected_before=r2.data["page_state"], expected_after="screen_changed",
+                    operation_id="xvfb-v313-3",
+                )
+                self.assertTrue(r3.success, r3.error)
+
+                r4 = await core.call(
+                    tool="ui.act", target="xvfb:99:current", action="key",
+                    value="ctrl+shift+s",
+                    expected_before=r3.data["page_state"], expected_after="screen_changed",
+                    operation_id="xvfb-v313-4",
+                )
+                self.assertTrue(r4.success, r4.error)
+
+                st = json.loads(state_file.read_text(encoding="utf-8"))
+                self.assertEqual(st["actions"], [
+                    ["key", "--", "Home"],
+                    ["key", "--", "Down"],
+                    ["key", "--", "Return"],
+                    ["key", "--", "Down"],
+                    ["key", "--", "Return"],
+                    ["key", "--", "ctrl+a"],
+                    ["key", "--", "ctrl+shift+s"],
+                ])
+            finally:
+                ctx.cleanup()
+
 if __name__ == "__main__":
     unittest.main()

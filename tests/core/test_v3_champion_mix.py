@@ -645,7 +645,7 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("apply_promo_57398", note)
 
 
-    async def test_v312_vpro_text_timeout_55s_and_gui_timeout_36s(self):
+    async def test_v313_vpro_text_timeout_70s_and_gui_timeout_50s(self):
         seen = []
 
         async def create(**kwargs):
@@ -657,8 +657,8 @@ class V3ChampionMixTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"VNPTAI_MODELS": "v-pro,v-flash,v-swift"}):
             await adapter.complete([{"role": "user", "content": "write python"}], max_tokens=256)
             await adapter.complete([{"role": "user", "content": [{"type": "text", "text": "gui"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]}], max_tokens=256)
-        self.assertEqual(seen[0], ("v-pro", 55.0))
-        self.assertEqual(seen[1], ("v-pro", 36.0))
+        self.assertEqual(seen[0], ("v-pro", 70.0))
+        self.assertEqual(seen[1], ("v-pro", 50.0))
 
     async def test_v312_vpro_text_retains_at_14s_before_minute_reset_and_short_streak1_cooldown(self):
         seen = []
